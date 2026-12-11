@@ -20,6 +20,9 @@ public static class Program
         {
             "endpoint" => EndpointProbeCommand.Run(rest, Console.Out),
             "smb-fault" => await SmbFaultCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "scan-memory" => ScanMemoryCommand.Run(rest, Console.Out),
+            "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
+            "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
             "journal" => await JournalFaultCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "journal-crash-worker" => await JournalCrashWorker.Run(rest).ConfigureAwait(false),
             "--help" or "-h" or "help" => Help(Console.Out),
@@ -49,6 +52,7 @@ public static class Program
         writer.WriteLine("实验:");
         writer.WriteLine("  endpoint --root <路径> [--out <文件>]  端点能力探测（本地或 UNC）");
         writer.WriteLine("  smb-fault --unc-server <主机> --unc-share <共享>  SMB 断线/重连/权限变化/凭据失效");
+        writer.WriteLine("  scan-memory --root <目录> --files <N[,N...]>     大规模流式扫描与内存曲线");
         writer.WriteLine("  journal --root <路径> [--out <文件>]  Journal 半写与崩溃恢复");
     }
 }
