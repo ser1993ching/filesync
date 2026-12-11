@@ -1,0 +1,19 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Host</RootNamespace>
+    <AssemblyName>FileSync.Host</AssemblyName>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+    <ProjectReference Include="..\FileSync.Engine\FileSync.Engine.csproj" />
+    <ProjectReference Include="..\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
+    <ProjectReference Include="..\FileSync.Storage\FileSync.Storage.csproj" />
+  </ItemGroup>
+
+</Project>

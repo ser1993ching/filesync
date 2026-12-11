@@ -1,0 +1,34 @@
+namespace FileSync.Abstractions.Endpoints;
+
+/// <summary>
+/// 端点能力标志位。探测结果必须带版本与探测时间；能力未知按保守策略处理。
+/// </summary>
+[Flags]
+public enum EndpointCapabilities
+{
+    None = 0,
+    /// <summary>支持 USN Journal 增量（仅本地 NTFS 可依赖）。</summary>
+    UsnJournal = 1 << 0,
+    /// <summary>支持 SMB Change Notification / 文件系统监控提示。</summary>
+    ChangeNotification = 1 << 1,
+    /// <summary>支持以不覆盖方式原子创建文件。</summary>
+    AtomicCreate = 1 << 2,
+    /// <summary>支持同目录内原子重命名。</summary>
+    SameDirectoryRename = 1 << 3,
+    /// <summary>支持原子替换已存在文件。</summary>
+    AtomicReplace = 1 << 4,
+    /// <summary>Flush 后服务端保证持久化。</summary>
+    DurableFlush = 1 << 5,
+    /// <summary>文件名大小写敏感。</summary>
+    CaseSensitiveNames = 1 << 6,
+    /// <summary>文件 ID 在端点生命周期内稳定。</summary>
+    StableFileId = 1 << 7,
+    /// <summary>文件 ID 在重启后仍然有效。</summary>
+    PersistentFileId = 1 << 8,
+    /// <summary>端点当前只读。</summary>
+    ReadOnly = 1 << 9,
+    /// <summary>支持回收区语义（移动到受控目录而非直接删除）。</summary>
+    RecycleBin = 1 << 10,
+    /// <summary>可信的租约文件语义（原子创建 + 可校验持有者）。</summary>
+    ReliableLease = 1 << 11,
+}

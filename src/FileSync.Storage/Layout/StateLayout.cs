@@ -1,0 +1,45 @@
+using FileSync.Abstractions.Paths;
+
+namespace FileSync.Storage.Layout;
+
+/// <summary>
+/// 状态数据磁盘布局（v3 低内存存储 §2.1）。
+/// data 根目录必须可配置，且必须位于所有同步 root 之外。
+/// </summary>
+public sealed record StateLayout
+{
+    public required string DataRoot { get; init; }
+
+    public string ManifestPath => Path.Combine(DataRoot, "manifest.json");
+
+    public string JournalDirectory => Path.Combine(DataRoot, "journal");
+
+    public string SnapshotDirectory => Path.Combine(DataRoot, "snapshots");
+
+    public string OperationsDirectory => Path.Combine(DataRoot, "operations");
+
+    public string ConflictsDirectory => Path.Combine(DataRoot, "conflicts");
+
+    public string TrashDirectory => Path.Combine(DataRoot, "trash");
+
+    public string LogsDirectory => Path.Combine(DataRoot, "logs");
+
+    public string JournalSegmentPath(int segment) =>
+        Path.Combine(JournalDirectory, $"segment-{segment:D6}.log");
+
+    public string SnapshotPath(long sequence) =>
+        Path.Combine(SnapshotDirectory, $"baseline-{sequence:D6}.idx");
+
+    public string InflightOperationsPath => Path.Combine(OperationsDirectory, "inflight.log");
+
+    /// <summary>校验 data 根目录未与任一同步根目录重叠。</summary>
+    public static bool IsOverlapping(string dataRoot, string syncRoot)
+    {
+        var data = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
+        var sync = Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot));
+
+        return string.Equals(data, sync, StringComparison.OrdinalIgnoreCase)
+            || data.StartsWith(sync + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            || sync.StartsWith(data + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+}

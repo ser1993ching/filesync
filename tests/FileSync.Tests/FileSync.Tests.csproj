@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>FileSync.Tests</RootNamespace>
+    <AssemblyName>FileSync.Tests</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Core\FileSync.Core.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Engine\FileSync.Engine.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Host\FileSync.Host.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Storage\FileSync.Storage.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Ui\FileSync.Ui.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- 分层门禁需要读取各项目的 csproj 以校验依赖方向。 -->
+  <ItemGroup>
+    <None Include="..\..\src\*\*.csproj"
+          Link="ProjectFiles\%(RecursiveDir)%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

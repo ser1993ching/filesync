@@ -1,0 +1,12 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>FileSync.Storage</RootNamespace>
+    <AssemblyName>FileSync.Storage</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>

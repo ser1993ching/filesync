@@ -1,0 +1,88 @@
+namespace FileSync.Abstractions.State;
+
+/// <summary>状态记录类型。</summary>
+public enum StateRecordType
+{
+    Unknown = 0,
+    OperationStarted,
+    OperationCompleted,
+    OperationFailed,
+    BaseEntryUpserted,
+    BaseEntryRemoved,
+    TombstoneRecorded,
+    ConflictRecorded,
+    ScanCheckpoint,
+    TaskMetadata,
+}
+
+/// <summary>
+/// 追加式状态记录（v3 低内存存储 §2.2）。序列号单调递增，尾部半写可截断到最后一条完整记录。
+/// </summary>
+public sealed record StateRecord
+{
+    public required long Sequence { get; init; }
+
+    public required StateRecordType Type { get; init; }
+
+    public required string TaskId { get; init; }
+
+    /// <summary>载荷字节；结构由记录类型决定。</summary>
+    public required ReadOnlyMemory<byte> Payload { get; init; }
+
+    /// <summary>CRC32C 或等效校验。</summary>
+    public required uint Checksum { get; init; }
+
+    public required DateTimeOffset WrittenAtUtc { get; init; }
+}
+
+/// <summary>快照信息。</summary>
+public sealed record StateSnapshotInfo
+{
+    public required long Sequence { get; init; }
+
+    public required string FilePath { get; init; }
+
+    public required long LengthBytes { get; init; }
+
+    public required uint Checksum { get; init; }
+
+    public required DateTimeOffset CreatedAtUtc { get; init; }
+}
+
+/// <summary>重放/恢复报告。</summary>
+public sealed record StateRecoveryReport
+{
+    public required bool Healthy { get; init; }
+
+    public required long LastCompleteSequence { get; init; }
+
+    /// <summary>尾部被截断的字节数（半写记录）。</summary>
+    public required long TruncatedBytes { get; init; }
+
+    /// <summary>中间损坏位置；非空表示进入只读诊断模式。</summary>
+    public long? CorruptAtSequence { get; init; }
+
+    public IReadOnlyList<string> Diagnostics { get; init; } = [];
+}
+
+/// <summary>
+/// 状态存储契约：纯托管 Journal + Snapshot，不引入 SQLite。
+/// 状态提交者串行追加；扫描器、哈希器、传输 Worker 不得直接写 Base。
+/// </summary>
+public interface IStateStore
+{
+    ValueTask InitializeAsync(CancellationToken ct);
+
+    /// <summary>追加一条记录。必须串行调用，不得并发写入。</summary>
+    ValueTask AppendAsync(StateRecord record, CancellationToken ct);
+
+    /// <summary>从指定序号之后重放记录。</summary>
+    IAsyncEnumerable<StateRecord> ReplayAsync(long fromSequenceExclusive, CancellationToken ct);
+
+    ValueTask<StateSnapshotInfo> WriteSnapshotAsync(IAsyncEnumerable<StateRecord> records, CancellationToken ct);
+
+    ValueTask<StateSnapshotInfo?> GetCurrentSnapshotAsync(CancellationToken ct);
+
+    /// <summary>校验 journal 与 snapshot 一致性，并报告需要恢复的操作。</summary>
+    ValueTask<StateRecoveryReport> RecoverAsync(CancellationToken ct);
+}

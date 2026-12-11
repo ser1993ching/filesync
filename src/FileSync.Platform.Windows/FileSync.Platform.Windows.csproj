@@ -1,0 +1,12 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>FileSync.Platform.Windows</RootNamespace>
+    <AssemblyName>FileSync.Platform.Windows</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>

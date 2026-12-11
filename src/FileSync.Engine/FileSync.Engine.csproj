@@ -1,0 +1,15 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>FileSync.Engine</RootNamespace>
+    <AssemblyName>FileSync.Engine</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+    <ProjectReference Include="..\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
+    <ProjectReference Include="..\FileSync.Storage\FileSync.Storage.csproj" />
+  </ItemGroup>
+
+</Project>

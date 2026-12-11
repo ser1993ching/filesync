@@ -1,0 +1,8 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>FileSync.Abstractions</RootNamespace>
+    <AssemblyName>FileSync.Abstractions</AssemblyName>
+  </PropertyGroup>
+
+</Project>
