@@ -1,0 +1,295 @@
+using FileSync.Abstractions.Tasks;
+using FileSync.Core.Model;
+
+namespace FileSync.Core.Merge;
+
+/// <summary>两端内容比较结果。</summary>
+public enum ContentComparison
+{
+    /// <summary>缺少完整指纹，无法证明内容是否相同。</summary>
+    Unknown = 0,
+    Same,
+    Different,
+}
+
+/// <summary>三方判定结果。</summary>
+public sealed record MergeResult
+{
+    public required SyncDecision Decision { get; init; }
+
+    /// <summary>判定依据，必须能对应到判定表的一行。</summary>
+    public required string Reason { get; init; }
+
+    /// <summary>是否是破坏性动作（删除），需要熔断保护。</summary>
+    public required bool IsDestructive { get; init; }
+
+    /// <summary>是否必须把冲突双方的版本都保留为可恢复副本。</summary>
+    public required bool RequiresConflictCopy { get; init; }
+
+    /// <summary>是否因无法判定而必须停止自动处理。</summary>
+    public bool IsUnknown => Decision == SyncDecision.Unknown;
+}
+
+/// <summary>
+/// 三方判定（v3 同步引擎 §5）。
+///
+/// 规则要点：
+/// 1. 先排除扫描不完整、端点不可用、名称冲突等情况，再执行判定表；
+/// 2. "已变"必须由完整指纹证明，时间戳差异不代表内容变化；
+/// 3. 指纹缺失或无法计算时状态为 Unknown，不得猜测。
+/// </summary>
+public static class ThreeWayMerge
+{
+    public static MergeResult Decide(PathState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+
+        if (state.HasNameConflict)
+        {
+            return Unknown("两端名称折叠冲突，停止该路径的自动写入");
+        }
+
+        var aMissing = !state.A.Exists;
+        var bMissing = !state.B.Exists;
+
+        // 未扫描到不能写成不存在。
+        if (aMissing && state.A.Confidence != ObservationConfidence.Complete)
+        {
+            return Unknown($"A 端未观察到该路径，但本轮观察为 {state.A.Confidence}，不能判定为删除");
+        }
+
+        if (bMissing && state.B.Confidence != ObservationConfidence.Complete)
+        {
+            return Unknown($"B 端未观察到该路径，但本轮观察为 {state.B.Confidence}，不能判定为删除");
+        }
+
+        var baseExists = state.Base is { Exists: true };
+
+        if (!baseExists)
+        {
+            return DecideWithoutBase(state, aMissing, bMissing);
+        }
+
+        return DecideWithBase(state, aMissing, bMissing);
+    }
+
+    private static MergeResult DecideWithoutBase(PathState state, bool aMissing, bool bMissing)
+    {
+        if (aMissing && bMissing)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.NoAction,
+                Reason = "Base、A、B 三端都不存在",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        if (aMissing)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.CreateOnA,
+                Reason = "Base 不存在，B 存在 → B → A 新建",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        if (bMissing)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.CreateOnB,
+                Reason = "Base 不存在，A 存在 → A → B 新建",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        var comparison = CompareContent(state.A, state.B);
+        if (comparison == ContentComparison.Unknown)
+        {
+            return Unknown("Base 不存在且两端都存在，但缺少完整指纹，无法证明内容是否相同");
+        }
+
+        return comparison == ContentComparison.Same
+            ? new MergeResult
+            {
+                Decision = SyncDecision.AdoptAsBase,
+                Reason = "Base 不存在，A、B 内容相同 → 接纳为共同初始内容并更新 Base",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            }
+            : new MergeResult
+            {
+                Decision = SyncDecision.KeepBothConflict,
+                Reason = "Base 不存在，A、B 内容不同 → 首轮/新增冲突，默认 KeepBoth",
+                IsDestructive = false,
+                RequiresConflictCopy = true,
+            };
+    }
+
+    private static MergeResult DecideWithBase(PathState state, bool aMissing, bool bMissing)
+    {
+        if (aMissing && bMissing)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.DeleteBoth,
+                Reason = "Base 存在，A、B 均已删除 → 确认墓碑后清理 Base 记录",
+                IsDestructive = true,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        if (aMissing)
+        {
+            var bChangedOnly = IsChanged(state.B, state.Base);
+            if (bChangedOnly is null)
+            {
+                return Unknown("Base 存在且 A 已删除，但缺少完整指纹，无法判断 B 是否也变化");
+            }
+
+            return bChangedOnly == true
+                ? new MergeResult
+                {
+                    Decision = SyncDecision.DeleteModifyConflict,
+                    Reason = "Base 存在，A 已删除、B 已修改 → 删除/修改冲突，保留修改版并提示",
+                    IsDestructive = false,
+                    RequiresConflictCopy = true,
+                }
+                : new MergeResult
+                {
+                    Decision = SyncDecision.DeleteOnB,
+                    Reason = "Base 存在，A 已删除、B 未变 → 删除 B（先回收），记录墓碑",
+                    IsDestructive = true,
+                    RequiresConflictCopy = false,
+                };
+        }
+
+        if (bMissing)
+        {
+            var aChangedOnly = IsChanged(state.A, state.Base);
+            if (aChangedOnly is null)
+            {
+                return Unknown("Base 存在且 B 已删除，但缺少完整指纹，无法判断 A 是否也变化");
+            }
+
+            return aChangedOnly == true
+                ? new MergeResult
+                {
+                    Decision = SyncDecision.DeleteModifyConflict,
+                    Reason = "Base 存在，A 已修改、B 已删除 → 修改/删除冲突，保留修改版并提示",
+                    IsDestructive = false,
+                    RequiresConflictCopy = true,
+                }
+                : new MergeResult
+                {
+                    Decision = SyncDecision.DeleteOnA,
+                    Reason = "Base 存在，A 未变、B 已删除 → 删除 A（先回收），记录墓碑",
+                    IsDestructive = true,
+                    RequiresConflictCopy = false,
+                };
+        }
+
+        var aChangedResult = IsChanged(state.A, state.Base);
+        var bChangedResult = IsChanged(state.B, state.Base);
+        if (aChangedResult is null || bChangedResult is null)
+        {
+            return Unknown("Base 存在且两端都在，但缺少完整指纹，无法判断哪一侧变化");
+        }
+
+        var aChanged = aChangedResult.Value;
+        var bChanged = bChangedResult.Value;
+
+        if (!aChanged && !bChanged)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.NoAction,
+                Reason = "Base 存在，A、B 均未变",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        if (aChanged && !bChanged)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.UpdateOnB,
+                Reason = "Base 存在，A 已变、B 未变 → A → B",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        if (!aChanged && bChanged)
+        {
+            return new MergeResult
+            {
+                Decision = SyncDecision.UpdateOnA,
+                Reason = "Base 存在，A 未变、B 已变 → B → A",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            };
+        }
+
+        var comparison = CompareContent(state.A, state.B);
+        if (comparison == ContentComparison.Unknown)
+        {
+            return Unknown("Base 存在且两端都变化，但缺少完整指纹，无法判断两端内容是否相同");
+        }
+
+        return comparison == ContentComparison.Same
+            ? new MergeResult
+            {
+                Decision = SyncDecision.AdoptAsBase,
+                Reason = "Base 存在，A、B 都已变但内容相同 → 更新 Base，不复制",
+                IsDestructive = false,
+                RequiresConflictCopy = false,
+            }
+            : new MergeResult
+            {
+                Decision = SyncDecision.KeepBothConflict,
+                Reason = "Base 存在，A、B 都已变且内容不同 → 冲突，默认 KeepBoth",
+                IsDestructive = false,
+                RequiresConflictCopy = true,
+            };
+    }
+
+    /// <summary>
+    /// 判断某侧相对 Base 是否变化。缺少完整指纹时返回 null（不可判定），不得猜测。
+    /// </summary>
+    private static bool? IsChanged(SideObservation side, BaseEntry? baseEntry)
+    {
+        if (side.Fingerprint is not { Kind: FingerprintKind.Full } || baseEntry?.Fingerprint is not { Kind: FingerprintKind.Full })
+        {
+            return null;
+        }
+
+        return !string.Equals(side.Fingerprint.Value, baseEntry.Fingerprint.Value, StringComparison.Ordinal);
+    }
+
+    private static ContentComparison CompareContent(SideObservation a, SideObservation b)
+    {
+        if (a.Fingerprint is not { Kind: FingerprintKind.Full } || b.Fingerprint is not { Kind: FingerprintKind.Full })
+        {
+            return ContentComparison.Unknown;
+        }
+
+        return string.Equals(a.Fingerprint.Value, b.Fingerprint.Value, StringComparison.Ordinal)
+            ? ContentComparison.Same
+            : ContentComparison.Different;
+    }
+
+    private static MergeResult Unknown(string reason) => new()
+    {
+        Decision = SyncDecision.Unknown,
+        Reason = reason,
+        IsDestructive = false,
+        RequiresConflictCopy = false,
+    };
+}
