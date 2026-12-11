@@ -1,6 +1,6 @@
 using FileSync.Abstractions.Endpoints;
 
-namespace FileSync.Platform.Windows.Ntfs;
+namespace FileSync.Platform.Windows.Endpoints;
 
 /// <summary>
 /// 单项能力探测结论。证据必须是可复现的观察值，不接受"应该可以"这类推断。
@@ -30,9 +30,9 @@ public enum CapabilitySupport
 }
 
 /// <summary>
-/// NTFS 侧能力探测报告。能力未知按保守策略处理。
+/// 端点能力探测报告。能力未知按保守策略处理。
 /// </summary>
-public sealed record NtfsCapabilityReport
+public sealed record EndpointCapabilityReport
 {
     public required string ProbeRoot { get; init; }
 
@@ -43,6 +43,9 @@ public sealed record NtfsCapabilityReport
     public required uint VolumeSerialNumber { get; init; }
 
     public required string FileSystemType { get; init; }
+
+    /// <summary>端点类型。本地与 SMB 的结论不得互相外推。</summary>
+    public required EndpointKind Kind { get; init; }
 
     public required IReadOnlyList<CapabilityFinding> Findings { get; init; }
 

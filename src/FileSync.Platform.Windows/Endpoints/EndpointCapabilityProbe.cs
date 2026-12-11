@@ -4,28 +4,52 @@ using FileSync.Abstractions.Endpoints;
 using FileSync.Platform.Windows.Native;
 using Microsoft.Win32.SafeHandles;
 
-namespace FileSync.Platform.Windows.Ntfs;
+namespace FileSync.Platform.Windows.Endpoints;
 
 /// <summary>
-/// NTFS 侧能力探测（阶段 0 技术验证）。
+/// 文件系统端点能力探测（阶段 0 技术验证）。
 ///
 /// 目的：把"能不能依赖这个语义"变成可复现的观察结论，而不是假设。
 /// 每项探测都在独立临时目录内进行，结束后清理。
+/// 同时支持本地路径与 UNC/SMB 路径，两者的结论必须分别记录，不得互相外推。
 /// </summary>
-public sealed class NtfsCapabilityProbe
+public sealed class EndpointCapabilityProbe
 {
     private readonly string _probeRoot;
+    private readonly bool _isUnc;
+    private readonly string _serverName;
+    private readonly string _shareName;
     private string _workDirectory = string.Empty;
     private bool _caseSensitive;
     private bool _atomicReplaceSupported;
+    private bool _replaceOverClosedTargetWorks;
+    private bool _replaceOverOpenTargetWorks;
+    private bool _degradedCommitSupported;
 
-    public NtfsCapabilityProbe(string probeRoot)
+    public EndpointCapabilityProbe(string probeRoot)
     {
         ArgumentException.ThrowIfNullOrEmpty(probeRoot);
-        _probeRoot = Path.GetFullPath(probeRoot);
+
+        _isUnc = probeRoot.StartsWith(@"\\", StringComparison.Ordinal);
+        _probeRoot = _isUnc ? probeRoot.TrimEnd('\\') : Path.GetFullPath(probeRoot);
+
+        if (_isUnc)
+        {
+            var parts = _probeRoot[2..].Split('\\', 2);
+            _serverName = parts[0];
+            _shareName = parts.Length > 1 ? parts[1].Split('\\')[0] : string.Empty;
+        }
+        else
+        {
+            _serverName = string.Empty;
+            _shareName = string.Empty;
+        }
     }
 
-    public NtfsCapabilityReport Probe()
+    /// <summary>是否探测的是 UNC/SMB 端点。</summary>
+    public bool IsUnc => _isUnc;
+
+    public EndpointCapabilityReport Probe()
     {
         Directory.CreateDirectory(_probeRoot);
 
@@ -42,6 +66,7 @@ public sealed class NtfsCapabilityProbe
                 ProbeReplaceOverOpenTarget,
                 ProbeReplaceOverNonSharingTarget,
                 ProbeAtomicReplaceViaRenameInfoEx,
+                ProbeDegradedCommitProtocol,
                 ProbeSameDirectoryRename,
                 ProbeFileLocking,
                 ProbeFlushSemantics,
@@ -63,25 +88,56 @@ public sealed class NtfsCapabilityProbe
             TryCleanUp();
         }
 
-        var volume = GetVolumeInformation(_probeRoot);
+        var volume = _isUnc
+            ? (Root: _probeRoot, Name: $"{_serverName}\\{_shareName}", SerialNumber: 0u, FileSystemType: "SMB")
+            : GetVolumeInformation(_probeRoot);
 
-        return new NtfsCapabilityReport
+        return new EndpointCapabilityReport
         {
             ProbeRoot = _probeRoot,
             VolumeRoot = volume.Root,
             VolumeName = volume.Name,
             VolumeSerialNumber = volume.SerialNumber,
             FileSystemType = volume.FileSystemType,
+            Kind = _isUnc ? EndpointKind.SmbUnc : EndpointKind.LocalNtfs,
             Findings = findings,
             Capabilities = DeriveCapabilities(findings),
-            Unproven =
-            [
-                "掉电/崩溃后的真实持久化：FlushFileBuffers 成功不等于数据已落到稳定介质，需要断电或强制崩溃实验。",
-                "文件 ID 在重启后是否仍然有效：本次探测只能验证同一进程内的重开、rename、copy 行为。",
-                "SMB/UNC 端点上的等价语义：本地 NTFS 的结论不可外推到 NAS，必须在真实 NAS 上单独探测。",
-            ],
+            Unproven = BuildUnproven(),
             ProbedAtUtc = DateTimeOffset.UtcNow,
         };
+    }
+
+    private List<string> BuildUnproven()
+    {
+        var unproven = new List<string>
+        {
+            "掉电/崩溃后的真实持久化：FlushFileBuffers 成功不等于数据已落到稳定介质，需要断电或强制崩溃实验。",
+            "文件 ID 在重启后是否仍然有效：本次探测只能验证同一进程内的重开、rename、copy 行为。",
+            "服务端实现差异：即使探测的是 SMB，服务端换成 Samba 或 NAS 后语义仍可能不同，必须在每种服务端上单独探测。",
+        };
+
+        if (_isUnc)
+        {
+            unproven.Add("独占共享语义可能由本机 SMB 重定向器强制，而不是服务端强制；跨机器占用行为未验证。");
+            unproven.Add("服务端断线、重连、缓存一致性与凭据失效路径未验证。");
+        }
+
+        return unproven;
+    }
+
+    /// <summary>
+    /// 扩展长度路径。UNC 必须用 \\?\UNC\ 前缀，直接把 \\?\ 拼在 UNC 前面是无效路径。
+    /// </summary>
+    private static string ToExtendedPath(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        return path.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + path[2..]
+            : @"\\?\" + path;
     }
 
     private static CapabilityFinding RunSafely(Func<CapabilityFinding> probe)
@@ -230,27 +286,40 @@ public sealed class NtfsCapabilityProbe
 
     private CapabilityFinding ProbeAtomicReplaceViaRenameInfoEx()
     {
-        var scenarios = new List<string>
+        var scenarios = new List<ReplaceScenario>
         {
             RunReplaceScenario("目标未打开 + REPLACE_IF_EXISTS", targetOpen: false, WindowsNative.FileRenameFlagReplaceIfExists),
             RunReplaceScenario("目标已打开(共享 Delete) + REPLACE_IF_EXISTS", targetOpen: true, WindowsNative.FileRenameFlagReplaceIfExists),
             RunReplaceScenario("目标已打开(共享 Delete) + REPLACE_IF_EXISTS|POSIX", targetOpen: true, WindowsNative.FileRenameFlagReplaceIfExists | WindowsNative.FileRenameFlagPosixSemantics),
         };
 
-        _atomicReplaceSupported = scenarios.Any(s => s.Contains("原子替换成立", StringComparison.Ordinal));
+        _replaceOverClosedTargetWorks = scenarios[0].Succeeded;
+        _replaceOverOpenTargetWorks = scenarios[2].Succeeded && scenarios[2].Atomic;
+        _atomicReplaceSupported = _replaceOverOpenTargetWorks;
+
+        var evidence = string.Join("；", scenarios.Select(s => s.ToString()));
+
+        var conclusion = _atomicReplaceSupported
+            ? "FileRenameInfoEx 在目标被打开时仍可完成替换，且旧句柄读到完整旧内容、新读者读到完整新内容。提交临时文件→正式文件应使用该原语，不要用 File.Move(overwrite)。"
+            : _replaceOverClosedTargetWorks
+                ? "FileRenameInfoEx 只能替换未被打开的目标，无法在目标被打开时完成替换。提交路径必须降级为『保留旧版本 → 写入新文件 → 切换』，并在提交前复核目标现状。"
+                : "FileRenameInfoEx 在本端点上完全不可用（连未被打开的目标也无法替换）。提交路径必须走降级协议：『旧版本移入回收区 → 新文件移入正式路径 → 复核』，并把崩溃窗口记为 RecoveryRequired。";
 
         return new CapabilityFinding
         {
             Name = "原子替换（SetFileInformationByHandle / FileRenameInfoEx）",
             Support = _atomicReplaceSupported ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
-            Evidence = string.Join("；", scenarios),
-            Conclusion = _atomicReplaceSupported
-                ? "FileRenameInfoEx 在目标被打开时仍可完成替换，且旧句柄读到完整旧内容、新读者读到完整新内容。提交临时文件→正式文件应使用该原语，不要用 File.Move(overwrite)。"
-                : "FileRenameInfoEx 未能在目标被打开时完成替换。提交路径必须降级：先尝试替换，失败则按 RecoveryRequired 处理并保留 OperationId。",
+            Evidence = evidence,
+            Conclusion = conclusion,
         };
     }
 
-    private string RunReplaceScenario(string label, bool targetOpen, uint flags)
+    private sealed record ReplaceScenario(string Label, bool Succeeded, bool Atomic, string Detail)
+    {
+        public override string ToString() => $"{Label}: {Detail}{(Atomic ? " → 原子替换成立" : string.Empty)}";
+    }
+
+    private ReplaceScenario RunReplaceScenario(string label, bool targetOpen, uint flags)
     {
         var id = Guid.NewGuid().ToString("N");
         var target = Path.Combine(_workDirectory, $"rex-{id}.txt");
@@ -283,12 +352,12 @@ public sealed class NtfsCapabilityProbe
             {
                 if (sourceHandle.IsInvalid)
                 {
-                    return $"{label}: 无法以 DELETE 权限打开源文件, Win32 错误 {Marshal.GetLastWin32Error()}";
+                    return new ReplaceScenario(label, false, false, $"无法以 DELETE 权限打开源文件, Win32 错误 {Marshal.GetLastWin32Error()}");
                 }
 
                 if (!WindowsNative.TryRenameEx(sourceHandle, target, flags, out var error))
                 {
-                    return $"{label}: 失败, Win32 错误 {error}";
+                    return new ReplaceScenario(label, false, false, $"失败, Win32 错误 {error}");
                 }
 
                 viaSourceHandle = ReadThroughHandle(sourceHandle);
@@ -302,11 +371,12 @@ public sealed class NtfsCapabilityProbe
                 && viaSourceHandle == "new-content"
                 && (targetHandle is null || viaOldHandle == "old-content");
 
-            return $"{label}: 成功, 源句柄读到 '{viaSourceHandle}', 新开读到 '{viaNewOpen}', 旧句柄读到 '{viaOldHandle}'{(atomic ? " → 原子替换成立" : " → 出现撕裂读")}";
+            var detail = $"成功, 源句柄读到 '{viaSourceHandle}', 新开读到 '{viaNewOpen}', 旧句柄读到 '{viaOldHandle}'";
+            return new ReplaceScenario(label, true, atomic, detail);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return $"{label}: 异常 {ex.GetType().Name}, HRESULT 0x{ex.HResult:X8}";
+            return new ReplaceScenario(label, false, false, $"异常 {ex.GetType().Name}, HRESULT 0x{ex.HResult:X8}");
         }
         finally
         {
@@ -355,12 +425,62 @@ public sealed class NtfsCapabilityProbe
             Support = blocked ? CapabilitySupport.Supported : CapabilitySupport.Partial,
             Evidence = $"目标以 FileShare.Read（未共享 Delete）打开时执行替换：{outcome}；替换后目标仍存在={File.Exists(target)}。",
             Conclusion = blocked
-                ? $"NTFS 是非 POSIX 语义：目标被其他进程打开且未共享 Delete 时替换失败{(sharingViolation ? "（共享冲突）" : string.Empty)}。Executor 必须把共享冲突视为可重试错误，不得解释为删除或数据丢失。"
+                ? $"本端点是非 POSIX 语义：目标被其他进程打开且未共享 Delete 时替换失败{(sharingViolation ? "（共享冲突）" : string.Empty)}。Executor 必须把共享冲突视为可重试错误，不得解释为删除或数据丢失。"
                 : "替换在目标被独占打开时仍然成功，符合 POSIX 语义；仍需把共享冲突当作可重试错误以兼容 NAS。",
         };
     }
 
     // ---------------------------------------------------------------- 重命名
+
+    private CapabilityFinding ProbeDegradedCommitProtocol()
+    {
+        var trash = Path.Combine(_workDirectory, "trash");
+        Directory.CreateDirectory(trash);
+
+        var target = Path.Combine(_workDirectory, "degraded-target.txt");
+        var temp = Path.Combine(_workDirectory, "degraded-temp.txt");
+        File.WriteAllText(target, "old-content");
+        File.WriteAllText(temp, "new-content");
+
+        var steps = new List<string>();
+        var oldVersionPreserved = false;
+        var targetHoldsNewContent = false;
+
+        try
+        {
+            // 步骤一：旧版本移入回收区（跨目录移动，同卷）。
+            var preserved = Path.Combine(trash, "old-version.bin");
+            File.Move(target, preserved);
+            steps.Add($"旧版本移入回收区=成功");
+
+            // 步骤二：新文件移入正式路径（目标此时不存在，不覆盖式移动）。
+            File.Move(temp, target);
+            steps.Add("新文件移入正式路径=成功");
+
+            oldVersionPreserved = File.Exists(preserved)
+                && File.ReadAllText(preserved) == "old-content";
+            targetHoldsNewContent = File.Exists(target)
+                && File.ReadAllText(target) == "new-content";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            steps.Add($"中断: {ex.GetType().Name}, HRESULT 0x{ex.HResult:X8}");
+        }
+
+        var workable = oldVersionPreserved && targetHoldsNewContent;
+        _degradedCommitSupported = workable;
+
+        return new CapabilityFinding
+        {
+            Name = "降级提交协议（旧版本移入回收区 → 新文件移入正式路径 → 复核）",
+            Support = workable ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
+            Evidence = string.Join("；", steps)
+                + $"；旧版本仍在回收区={oldVersionPreserved}；正式路径内容为新版本={targetHoldsNewContent}。",
+            Conclusion = workable
+                ? "降级协议在本端点可执行：旧版本通过移动（不是删除）保留在回收区，新文件移入正式路径后复核内容成立。步骤一与步骤二之间存在『正式路径暂时不存在』的崩溃窗口，Executor 必须先持久化 CommitIntent（含 OperationId）再执行步骤一，崩溃后依据 OperationId 决定重放新版本或回滚旧版本。"
+                : "降级协议在本端点不可执行，旧版本可能无法安全保留。此时不得自动覆盖，必须拒绝覆盖并要求用户处理。",
+        };
+    }
 
     private CapabilityFinding ProbeSameDirectoryRename()
     {
@@ -603,7 +723,7 @@ public sealed class NtfsCapabilityProbe
         }
 
         var nativeWithoutPrefix = ProbeNativeCreate(longPath);
-        var nativeWithPrefix = ProbeNativeCreate(@"\\?\" + longPath);
+        var nativeWithPrefix = ProbeNativeCreate(ToExtendedPath(longPath));
 
         var managedOk = managedWrite == "成功";
 
@@ -613,7 +733,7 @@ public sealed class NtfsCapabilityProbe
             Support = managedOk ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
             Evidence = $"构造路径长度 {length} 字符（>260={beyondMaxPath}）；托管 API 写入：{managedWrite}；原生 CreateFile 无前缀：{nativeWithoutPrefix}；原生 CreateFile 带 \\\\?\\ 前缀：{nativeWithPrefix}。",
             Conclusion = managedOk
-                ? ".NET 8 在 Windows 上走扩展长度路径，托管 API 不受 MAX_PATH 限制。原生调用（CreateFileW 等）必须自行加 \\\\?\\ 前缀，否则长路径会失败。"
+                ? $".NET 8 在 Windows 上走扩展长度路径，托管 API 不受 MAX_PATH 限制。原生调用（CreateFileW 等）必须自行加 {(_isUnc ? @"\\?\UNC\" : @"\\?\\")} 前缀，否则长路径会失败。"
                 : "长路径写入失败，所有路径操作必须显式处理超长名称并给出可读错误。",
         };
     }
@@ -665,7 +785,7 @@ public sealed class NtfsCapabilityProbe
             Support = supported ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
             Evidence = outcome,
             Conclusion = supported
-                ? "NTFS 支持备用数据流。同步必须显式排除 ADS 或单独建模，否则目标端可能无法表达该条目。"
+                ? "本端点支持备用数据流。同步必须显式排除 ADS 或单独建模，否则目标端可能无法表达该条目。"
                 : "端点不支持 ADS，同步时无需处理隐藏数据流。",
         };
     }
@@ -674,6 +794,17 @@ public sealed class NtfsCapabilityProbe
 
     private CapabilityFinding ProbeUsnJournal()
     {
+        if (_isUnc)
+        {
+            return new CapabilityFinding
+            {
+                Name = "USN Journal 可用性",
+                Support = CapabilitySupport.Unsupported,
+                Evidence = $"端点为 UNC/SMB（{_serverName}\\{_shareName}），不存在本地 NTFS USN Journal。",
+                Conclusion = "SMB 端点没有可依赖的持久变化日志。扫描必须完整遍历子树，禁止凭目录 mtime/条目数跳过内容审计。",
+            };
+        }
+
         var observations = new List<string>();
         var anySupported = false;
 
@@ -833,6 +964,11 @@ public sealed class NtfsCapabilityProbe
         if (_atomicReplaceSupported)
         {
             capabilities |= EndpointCapabilities.AtomicReplace;
+        }
+
+        if (_degradedCommitSupported)
+        {
+            capabilities |= EndpointCapabilities.RecycleBin;
         }
 
         if (IsSupported(findings, "文件 ID 稳定性"))

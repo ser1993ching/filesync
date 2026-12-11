@@ -32,7 +32,7 @@
 
 ### 里程碑 0-2：NTFS 侧能力探测（实验一）
 
-- 实现：`src/FileSync.Platform.Windows/Ntfs/NtfsCapabilityProbe.cs` + `Native/WindowsNative.cs`；驱动 `tools/FileSync.Experiments ntfs`。
+- 实现：`src/FileSync.Platform.Windows/Endpoints/EndpointCapabilityProbe.cs` + `Native/WindowsNative.cs`；驱动 `tools/FileSync.Experiments endpoint`。
 - 探测 14 项能力，全部留下可复现证据；结论写入 `docs/experiments/01-ntfs-capability-probe.md`。
 - **关键结论（直接约束阶段 1 实现）**：
   1. 提交原语必须是 `SetFileInformationByHandle(FileRenameInfoEx)` + `REPLACE_IF_EXISTS | POSIX_SEMANTICS`。
@@ -46,7 +46,7 @@
   8. ADS 可用 → 必须显式排除或单独建模。
   9. 本机 USN 读取在 C:/D:/E: 全部失败（Win32 错误 1，当前进程非管理员）→ 扫描必须完整遍历子树。
   10. `FlushFileBuffers` 成功不等于掉电持久化 → 提交后仍须内容复核。
-- 回归门禁：`tests/FileSync.Tests/NtfsCapabilityProbeTests.cs`（8 个断言）把上述语义固定下来。
+- 回归门禁：`tests/FileSync.Tests/EndpointCapabilityProbeTests.cs`（10 个断言）把上述语义固定下来。
 
 ### 里程碑 0-3：Journal 半写与崩溃恢复（实验二）
 
@@ -83,29 +83,69 @@
   6. 随机模型必须触发全部 12 种判定，否则测试判为无效（覆盖不足即失败）。
 - **测试有效性已验证**：故意把「A → B」注入成「B → A」，判定表单测与随机模型测试同时失败；还原后全绿。
 
+### 里程碑 0-5：SMB / UNC 端点能力探测（实验四）
+
+- 探测工具泛化：`Ntfs/NtfsCapabilityProbe` → `Endpoints/EndpointCapabilityProbe`，新增 UNC 支持
+  （`--unc-server` / `--unc-share`，命令名 `ntfs` → `endpoint`），新增「降级提交协议」探测项。
+- 探测环境（`tools/smb-lab/`，可完整重建）：
+  | 端点 | 服务端实现 |
+  |---|---|
+  | `E:\` | 本机 NTFS（对照组） |
+  | `\\localhost\E$` | Windows 内置 SMB 服务端 |
+  | `\\172.22.255.186\filesync` | WSL 内的 Samba 4.15.13（不同实现） |
+- 结论写入 `docs/experiments/04-smb-endpoint-capability.md`。
+- **关键结论**：
+  1. **两种 SMB 服务端都不支持 `FileRenameInfoEx`**（三个场景全部 Win32 错误 87）→ 提交原语必须按
+     `EndpointCapabilities.AtomicReplace` 分支，本地 NTFS 的结论**不得外推到 NAS**。
+  2. **降级提交协议在两种 SMB 上都实测可执行**：旧版本移动进回收区 → 新文件移入正式路径 → 复核内容，
+     旧版本完整保留。崩溃窗口 = 正式路径暂时不存在，必须靠 CommitIntent + OperationId 收口。
+  3. **ADS 支持因服务端而异**：NTFS 与 Windows SMB 支持，Samba 不支持（HRESULT 0x8007007B）→ ADS 必须显式排除。
+  4. SMB 端点无 USN → 扫描必须完整遍历子树 + 周期对账。
+  5. `FlushFileBuffers` 成功不等于持久化 → **不声明 `DurableFlush`**，提交后必须内容复核。
+  6. `CREATE_NEW` 在 SMB 上保持原子 → 可作租约文件创建原语。
+  7. 文件 ID 是服务端本地概念（Samba 与 Windows SMB 卷序列号不同），不可跨端点比较。
+- 回归门禁：`tests/FileSync.Tests/SmbEndpointCapabilityTests.cs`（7 个断言，环境变量
+  `FILESYNC_PROBE_SMB_ROOT` 指向 SMB 根目录时生效，未设置时整体跳过）。
+- 验收结果：`dotnet build` 0 警告 0 错误；`dotnet test` 106/106 通过（配置 SMB 端点时），
+  99 通过 + 7 跳过（未配置 SMB 端点时）。
+
 ## 进行中
 
-- 阶段 0 收尾：汇总阶段 0 结论，评估退出条件是否满足。
+- 阶段 0 收尾：剩余三项实验（SMB 断线/重连与权限变化、百万文件扫描内存曲线、NAS 租约双客户端竞争）。
 
 ## 下一步
 
-1. 真实 NAS（两种 SMB 服务端）能力探测；本机无 NAS，需外部环境或本地 Samba/Windows 共享服务配合。**这是阶段 0 唯一的硬缺口**（总览 §7：真实 NAS 验证必须在阶段 0 开始）。
-2. 管理员权限下复测 USN（当前非管理员导致所有固定卷读取失败）。
-3. 阶段 0 退出条件复核后进入阶段 1：端点抽象、扫描、三方判定接入、计划、事务执行、回收区、恢复。
+按总览 §8 阶段 0 清单逐项补齐：
+
+1. **SMB 断线 / 重连、权限变化**（总览 §8 阶段 0 第 2 项）：用 Samba 服务端模拟断线与权限回收，
+   验证端点级错误映射（`EndpointUnavailable` / `AccessDenied`）与重试策略。
+2. **10 万 / 100 万文件流式扫描与内存曲线**（第 5 项）：验证「内存有界」承诺，给出实际堆占用曲线。
+3. **NAS 任务租约与双客户端竞争**（第 6 项）：两个独立客户端进程抢同一租约文件，验证 `CREATE_NEW` 独占性、
+   租约过期接管与保守策略。
+4. 管理员权限下复测 USN（当前非管理员导致所有固定卷读取失败）。
+5. **真实商用 NAS 硬件探测**：本机无 NAS 设备，是阶段 0 唯一无法在本机闭环的缺口。
+   探测入口与用例已就绪，拿到设备后直接跑 `endpoint --unc-server` 即可。
+6. 阶段 0 退出条件复核后进入阶段 1：端点抽象、扫描、三方判定接入、计划、事务执行、回收区、恢复。
 
 ## 已知风险与未决问题
 
 - .NET 8 已于 2026-11-10 结束 Microsoft 支持（总览 §2.1）。项目按已确认决策保留 .NET 8，发布前需产品负责人确认风险接受。
-- **阶段 0 尚未完成 NAS 侧验证**：SMB 的原子替换、Flush、文件锁、时间精度、租约语义全部未实测。这是当前最大风险，退出条件未满足。
+- **真实商用 NAS 尚未实测**：已覆盖 Windows SMB 与 Samba 两种服务端实现，但规范 §10 要求的「常见 NAS」硬件仍缺。
+  结论不得从 Samba / Windows SMB 外推到任意 NAS。
+- SMB 断线 / 重连、权限变化、凭据失效路径尚未实测（下一步第 1 项）。
+- 独占共享语义在 SMB 上**可能由本机重定向器强制而非服务端强制**，跨机器占用行为未验证。
 - 本机 USN 探测全部失败，无法区分「权限不足」与「卷不支持」。需要在管理员权限下复测。
 - manifest 原子替换用 `File.Move(overwrite)`：manifest 被其它进程独占打开时会失败，必须映射为可重试错误。
 - 本阶段的「崩溃」是进程被强杀（OS 仍刷新文件缓存），只能证明协议层面的半写识别与恢复，不能证明掉电持久性。
 - 随机模型只覆盖判定层，尚未覆盖执行层的故障注入（临时文件、提交、回滚），属阶段 2。
 - `FileSync.Ui` 目前只是窗口骨架，尚未接入 `IHostBridge`；完整 UI 属阶段 4。
+- Git Bash 会把 UNC 路径与相关环境变量里的 `\\` 折叠成 `\`：命令行传 UNC 会失效，
+  环境变量必须在 Windows 侧（PowerShell）设置。工具已用 `--unc-server` / `--unc-share` 规避。
 
 ## 最近一次 commit
 
 - `b04ad40 feat(skeleton): 建立 .NET 8 解决方案骨架与依赖分层门禁`
 - `52a497b feat(platform): 阶段 0 实验一 —— NTFS 侧能力探测`
 - `9c09259 feat(storage): 阶段 0 实验二 —— Journal 半写与崩溃恢复`
-- （下一步：提交里程碑 0-4）
+- `4fdebd9 feat(core): 阶段 0 实验三 —— 三方状态机与随机模型测试`
+- （下一步：提交里程碑 0-5）

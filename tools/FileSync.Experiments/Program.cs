@@ -18,7 +18,7 @@ public static class Program
 
         return command switch
         {
-            "ntfs" => NtfsProbeCommand.Run(rest, Console.Out),
+            "endpoint" => EndpointProbeCommand.Run(rest, Console.Out),
             "journal" => await JournalFaultCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "journal-crash-worker" => await JournalCrashWorker.Run(rest).ConfigureAwait(false),
             "--help" or "-h" or "help" => Help(Console.Out),
@@ -46,7 +46,7 @@ public static class Program
         writer.WriteLine("用法: filesync-experiments <实验> [选项]");
         writer.WriteLine();
         writer.WriteLine("实验:");
-        writer.WriteLine("  ntfs --root <路径> [--out <文件>]     NTFS 侧能力探测");
+        writer.WriteLine("  endpoint --root <路径> [--out <文件>]  端点能力探测（本地或 UNC）");
         writer.WriteLine("  journal --root <路径> [--out <文件>]  Journal 半写与崩溃恢复");
     }
 }
