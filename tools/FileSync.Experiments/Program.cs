@@ -1,0 +1,49 @@
+namespace FileSync.Experiments;
+
+/// <summary>
+/// 阶段 0 技术验证实验驱动。各实验只做观测并产出结论，不写入任何同步状态。
+/// </summary>
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            WriteUsage(Console.Out);
+            return 2;
+        }
+
+        var command = args[0];
+        var rest = args[1..];
+
+        return command switch
+        {
+            "ntfs" => NtfsProbeCommand.Run(rest, Console.Out),
+            "--help" or "-h" or "help" => Help(Console.Out),
+            _ => Unknown(command),
+        };
+    }
+
+    private static int Unknown(string command)
+    {
+        Console.Error.WriteLine($"未知实验命令 '{command}'");
+        WriteUsage(Console.Error);
+        return 2;
+    }
+
+    private static int Help(TextWriter writer)
+    {
+        WriteUsage(writer);
+        return 0;
+    }
+
+    private static void WriteUsage(TextWriter writer)
+    {
+        writer.WriteLine("FileSync 阶段 0 技术验证实验");
+        writer.WriteLine();
+        writer.WriteLine("用法: filesync-experiments <实验> [选项]");
+        writer.WriteLine();
+        writer.WriteLine("实验:");
+        writer.WriteLine("  ntfs --root <路径> [--out <文件>]   NTFS 侧能力探测");
+    }
+}

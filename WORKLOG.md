@@ -19,36 +19,55 @@
   | `src/FileSync.Host` | CLI 入口（`version` / `doctor` / `help`） | Abstractions, Core, Engine, Storage, Platform.Windows |
   | `src/FileSync.Ui` | 原生 Win32 + GDI 窗口骨架（WinExe，未使用 WinForms/WPF） | Abstractions |
   | `tests/FileSync.Tests` | xUnit 测试工程 | 全部（仅测试用） |
-- `Directory.Build.props`：net8.0、Nullable、ImplicitUsings、LangVersion latest、TreatWarningsAsErrors；构建产物统一输出到 `artifacts/`。
-- `Directory.Packages.props`：集中包版本管理（xunit 2.9.2 / test sdk 17.11.1）。
+  | `tools/FileSync.Experiments` | 阶段 0 实验驱动（只观测，不写同步状态） | Abstractions, Platform.Windows |
+- `Directory.Build.props`：net8.0、Nullable、ImplicitUsings、LangVersion latest、TreatWarningsAsErrors；产物统一输出到 `artifacts/`。
+- `Directory.Packages.props`：集中包版本管理。
 - **分层门禁**（`tests/FileSync.Tests/ArchitectureTests.cs`）：
   - 按 csproj 校验项目级依赖方向与总览 §3 完全一致；
   - 按程序集校验 P/Invoke 只允许出现在 `Platform.Windows` 与 `Ui`；
   - `Core` 不得引用 `System.IO.FileSystemWatcher`；
   - `Ui` 不得引用 `Engine` / `Storage` / `Core`。
 - **路径安全基线**：`RelativePath` + `PathValidator`（防路径穿越、保留设备名、尾随点/空格、非法字符、通配符），含单元测试。
-- 验收结果：`dotnet build` 0 警告 0 错误；`dotnet test` 50/50 通过；`FileSync.Ui.exe` 实测可启动并保持存活（Win32 路径可用）。
+- 验收结果：`dotnet build` 0 警告 0 错误；`dotnet test` 50/50 通过；`FileSync.Ui.exe` 实测可启动并保持存活。
+
+### 里程碑 0-2：NTFS 侧能力探测（实验一）
+
+- 实现：`src/FileSync.Platform.Windows/Ntfs/NtfsCapabilityProbe.cs` + `Native/WindowsNative.cs`；驱动 `tools/FileSync.Experiments ntfs`。
+- 探测 14 项能力，全部留下可复现证据；结论写入 `docs/experiments/01-ntfs-capability-probe.md`。
+- **关键结论（直接约束阶段 1 实现）**：
+  1. 提交原语必须是 `SetFileInformationByHandle(FileRenameInfoEx)` + `REPLACE_IF_EXISTS | POSIX_SEMANTICS`。
+     `File.Move(overwrite: true)` 在目标被打开时直接失败（Win32 错误 5）；缺 POSIX 标志同样失败；带 POSIX 标志时替换成功且旧句柄读到完整旧内容、新读者读到完整新内容（原子替换成立）。
+  2. 共享冲突是常态：目标被独占打开时替换失败（0x80070020 / 0x80070005）。必须映射为可重试错误，不得解释为「文件不存在」或删除依据。
+  3. `CREATE_NEW` 是原子的（2 线程并发创建只有 1 次成功），可作多客户端任务租约文件的创建原语。
+  4. 文件 ID 在重开与重命名后稳定、复制后改变 → 重命名检测可用文件 ID 作第一判据（仍需处理硬链接/卷迁移/ID 重用）。
+  5. mtime 以 100ns 粒度存储，但只可用于快速筛选。
+  6. 本卷大小写不敏感 → 路径比较必须用端点声明规则，禁止全局 `OrdinalIgnoreCase`。
+  7. .NET 8 托管 API 不受 MAX_PATH 限制；平台层原生调用必须自行加 `\\?\` 前缀。
+  8. ADS 可用 → 必须显式排除或单独建模。
+  9. 本机 USN 读取在 C:/D:/E: 全部失败（Win32 错误 1，当前进程非管理员）→ 扫描必须完整遍历子树。
+  10. `FlushFileBuffers` 成功不等于掉电持久化 → 提交后仍须内容复核。
+- 回归门禁：`tests/FileSync.Tests/NtfsCapabilityProbeTests.cs`（8 个断言）把上述语义固定下来。
 
 ## 进行中
 
-- 阶段 0 实验一：**NTFS 侧能力探测**。
+- 阶段 0 实验二：**Journal 半写与崩溃恢复**。
 
 ## 下一步
 
-1. NTFS 侧能力探测：原子创建 / 同目录重命名 / 原子替换 / Flush 持久化 / 文件锁 / 时间戳精度 / 文件 ID 稳定性 / 大小写折叠 / 长路径。结论写入 `docs/experiments/`。
-2. Journal 半写与崩溃恢复实验。
-3. 三方状态机随机模型测试。
-4. 真实 NAS（两种 SMB 服务端）能力探测。
+1. Journal 半写 / 崩溃恢复实验：追加式记录、CRC 校验、尾部半写截断、中间损坏进入只读诊断、Snapshot 原子切换与 manifest 提交顺序。
+2. 三方状态机随机模型测试（属性测试：随机 A/B/Base 序列 → 判定表 → 不变量）。
+3. 真实 NAS（两种 SMB 服务端）能力探测；本机无 NAS，需外部环境或本地 Samba/Windows 共享服务配合。
 
 ## 已知风险与未决问题
 
 - .NET 8 已于 2026-11-10 结束 Microsoft 支持（总览 §2.1）。项目按已确认决策保留 .NET 8，发布前需产品负责人确认风险接受。
+- 本机 USN 探测全部失败，无法区分「权限不足」与「卷不支持」。需要在管理员权限下复测，才能判断本地 NTFS 增量加速是否可用。
 - NAS 端语义尚未验证：SMB 的原子替换、Flush、文件锁、时间精度必须实机探测后才能确定安全降级策略。
-- 本机无 NAS 环境，阶段 0 的 SMB 实验需要外部 NAS，或本地 Samba / Windows 共享服务配合。
 - `FileSync.Ui` 目前只是窗口骨架，尚未接入 `IHostBridge`；完整 UI 属阶段 4。
 - `FileSync.Core` 目前只有词汇类型，三方判定算法属阶段 1。
-- `StateLayout` 尚未实现读写；`IStateStore` 只有契约，Journal 实现在阶段 1。
+- `IStateStore` 只有契约；Journal / Snapshot 实现在阶段 1，但阶段 0 需先用实验验证半写与恢复语义。
 
 ## 最近一次 commit
 
-- （待提交）
+- `b04ad40 feat(skeleton): 建立 .NET 8 解决方案骨架与依赖分层门禁`
+- （下一步：提交里程碑 0-2）
