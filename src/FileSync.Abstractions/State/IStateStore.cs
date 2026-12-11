@@ -73,8 +73,15 @@ public interface IStateStore
 {
     ValueTask InitializeAsync(CancellationToken ct);
 
-    /// <summary>追加一条记录。必须串行调用，不得并发写入。</summary>
-    ValueTask AppendAsync(StateRecord record, CancellationToken ct);
+    /// <summary>
+    /// 追加一条记录。必须由单一状态提交者串行调用，不得并发写入。
+    /// 实现负责分配序号并计算校验和，返回已持久化的记录。
+    /// </summary>
+    ValueTask<StateRecord> AppendAsync(
+        StateRecordType type,
+        string taskId,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct);
 
     /// <summary>从指定序号之后重放记录。</summary>
     IAsyncEnumerable<StateRecord> ReplayAsync(long fromSequenceExclusive, CancellationToken ct);

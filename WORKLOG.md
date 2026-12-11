@@ -48,26 +48,48 @@
   10. `FlushFileBuffers` 成功不等于掉电持久化 → 提交后仍须内容复核。
 - 回归门禁：`tests/FileSync.Tests/NtfsCapabilityProbeTests.cs`（8 个断言）把上述语义固定下来。
 
+### 里程碑 0-3：Journal 半写与崩溃恢复（实验二）
+
+- 实现（可直接进入阶段 1 复用）：
+  - `src/FileSync.Storage/Journal/JournalFormat.cs` —— 记录格式定稿
+  - `src/FileSync.Storage/Journal/JournalWriter.cs` —— 追加式写入、串行、序号分配、校验和
+  - `src/FileSync.Storage/Journal/JournalReader.cs` —— 流式重放、尾部半写截断、中间损坏只读诊断
+  - `src/FileSync.Storage/Snapshots/SnapshotStore.cs` + `StateManifest.cs` —— 临时快照 → Flush → 重读校验 → 发布 → 原子替换 manifest
+- 实验驱动：`tools/FileSync.Experiments journal`，7 个故障注入场景全部通过；结论写入 `docs/experiments/02-journal-crash-recovery.md`。
+- **关键结论**：
+  1. 记录格式：32 字节固定头 + TaskId + Payload；校验和覆盖「头 [0,28) + TaskId + Payload」，不含校验和字段自身；算法标识写入 Flags 字段自描述。
+  2. 校验和用 CRC-32/ISO-HDLC（规范允许「CRC32C 或等效校验」）：.NET 8 的 `System.IO.Hashing` 只提供 `Crc32`，`Crc32C` 自 .NET 9 起才有。
+  3. **尾部半写可安全截断，中间损坏必须停机**，区分依据是损坏位置是否为文件最后一条记录。中间损坏时既不得跳过继续写，也不得截断。
+  4. 长度完整但校验和失败的**末条**记录按尾部半写处理（截断末条不丢数据，比停机更安全）。
+  5. 序号不连续必须停机（记录丢失无法靠截断修复）。
+  6. 追加式写入已验证：追加不改变任何既有字节。
+  7. 真实崩溃已验证：子进程被强杀后重放得到干净前缀，截断恢复后完全健康。
+  8. Snapshot 提交流程已验证：崩溃时 manifest 仍指向旧快照、旧快照文件完好、遗留 `.tmp` 无引用；旧快照清理只发生在 manifest 更新之后。
+  9. 重放内存有界：40 MB journal 全量重放，强制 GC 后保留堆增量 0 KB。
+- 回归门禁：`tests/FileSync.Tests/JournalTests.cs`（8 个）+ `SnapshotStoreTests.cs`（6 个）。
+
 ## 进行中
 
-- 阶段 0 实验二：**Journal 半写与崩溃恢复**。
+- 阶段 0 实验三：**三方状态机随机模型测试**。
 
 ## 下一步
 
-1. Journal 半写 / 崩溃恢复实验：追加式记录、CRC 校验、尾部半写截断、中间损坏进入只读诊断、Snapshot 原子切换与 manifest 提交顺序。
-2. 三方状态机随机模型测试（属性测试：随机 A/B/Base 序列 → 判定表 → 不变量）。
-3. 真实 NAS（两种 SMB 服务端）能力探测；本机无 NAS，需外部环境或本地 Samba/Windows 共享服务配合。
+1. 三方状态机随机模型测试（属性测试：随机 Base/A/B 序列 → 判定表 → 不变量）。
+2. 真实 NAS（两种 SMB 服务端）能力探测；本机无 NAS，需外部环境或本地 Samba/Windows 共享服务配合。
+3. 管理员权限下复测 USN（当前非管理员导致所有固定卷读取失败）。
 
 ## 已知风险与未决问题
 
 - .NET 8 已于 2026-11-10 结束 Microsoft 支持（总览 §2.1）。项目按已确认决策保留 .NET 8，发布前需产品负责人确认风险接受。
 - 本机 USN 探测全部失败，无法区分「权限不足」与「卷不支持」。需要在管理员权限下复测，才能判断本地 NTFS 增量加速是否可用。
 - NAS 端语义尚未验证：SMB 的原子替换、Flush、文件锁、时间精度必须实机探测后才能确定安全降级策略。
+- manifest 原子替换用 `File.Move(overwrite)`：manifest 被其它进程独占打开时会失败，必须映射为可重试错误。
+- 本阶段的「崩溃」是进程被强杀（OS 仍刷新文件缓存），只能证明协议层面的半写识别与恢复，不能证明掉电持久性。
 - `FileSync.Ui` 目前只是窗口骨架，尚未接入 `IHostBridge`；完整 UI 属阶段 4。
 - `FileSync.Core` 目前只有词汇类型，三方判定算法属阶段 1。
-- `IStateStore` 只有契约；Journal / Snapshot 实现在阶段 1，但阶段 0 需先用实验验证半写与恢复语义。
 
 ## 最近一次 commit
 
 - `b04ad40 feat(skeleton): 建立 .NET 8 解决方案骨架与依赖分层门禁`
-- （下一步：提交里程碑 0-2）
+- `52a497b feat(platform): 阶段 0 实验一 —— NTFS 侧能力探测`
+- （下一步：提交里程碑 0-3）

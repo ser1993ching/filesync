@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\FileSync.Abstractions\FileSync.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Storage\FileSync.Storage.csproj" />
   </ItemGroup>
 
 </Project>
