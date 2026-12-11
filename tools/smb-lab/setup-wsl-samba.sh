@@ -51,8 +51,6 @@ cat > /etc/samba/smb.conf <<CONF
    server role = standalone server
    security = user
    map to guest = never
-   interfaces = 0.0.0.0/8
-   bind interfaces only = yes
    smb ports = 445
    disable netbios = yes
    client min protocol = SMB2
@@ -74,15 +72,19 @@ cat > /etc/samba/smb.conf <<CONF
    valid users = $SMB_USER
    create mask = 0644
    directory mask = 0755
-   force user = root
-   force group = root
 CONF
 
 printf '%s\n%s\n' "$SMB_PASS" "$SMB_PASS" | smbpasswd -a -s "$SMB_USER"
 
 pkill -x smbd >/dev/null 2>&1 || true
+# 等待端口释放，避免刚被 kill 的实例仍占用 445 导致新实例 open_sockets_smbd 失败。
+for _ in $(seq 1 20); do
+    ss -tln 2>/dev/null | grep -q ':445 ' || break
+    sleep 0.2
+done
 /usr/sbin/smbd -D
 sleep 1
+ss -tln 2>/dev/null | grep -q ':445 ' || { echo "smbd 启动失败，见 /var/log/samba/log.smbd" >&2; exit 1; }
 
 IP="$(hostname -I | awk '{print $1}')"
 echo "==> Samba 已启动"
