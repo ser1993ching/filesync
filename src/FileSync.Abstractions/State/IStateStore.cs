@@ -13,6 +13,17 @@ public enum StateRecordType
     ConflictRecorded,
     ScanCheckpoint,
     TaskMetadata,
+
+    // 文件操作事务状态机（v3 文件操作事务与崩溃恢复 §2）。
+    // 追加在末尾以保持既有记录类型的数值不变。
+    OperationPrepared,
+    OperationTempCreated,
+    OperationCopying,
+    OperationTempFlushed,
+    OperationVerified,
+    OperationCommitIntent,
+    OperationTargetCommitted,
+    OperationBaselineUpdated,
 }
 
 /// <summary>
