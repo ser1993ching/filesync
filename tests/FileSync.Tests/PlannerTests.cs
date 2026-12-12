@@ -171,20 +171,20 @@ public sealed class PlannerTests
         bool destructive,
         ObservationConfidence aConfidence = ObservationConfidence.Complete,
         ObservationConfidence bConfidence = ObservationConfidence.Complete) => new()
-    {
-        Path = RelativePath.Parse(path),
-        Result = new MergeResult
         {
-            Decision = decision,
-            Reason = "test",
-            IsDestructive = destructive,
-            RequiresConflictCopy = false,
-        },
-        AConfidence = aConfidence,
-        BConfidence = bConfidence,
-        A = a,
-        B = b,
-    };
+            Path = RelativePath.Parse(path),
+            Result = new MergeResult
+            {
+                Decision = decision,
+                Reason = "test",
+                IsDestructive = destructive,
+                RequiresConflictCopy = false,
+            },
+            AConfidence = aConfidence,
+            BConfidence = bConfidence,
+            A = a,
+            B = b,
+        };
 
     private static async IAsyncEnumerable<PathDecision> One(PathDecision item)
     {
