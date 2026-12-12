@@ -685,6 +685,193 @@ public sealed class PlannerTests
         }
     }
 
+    // ---------------------------------------------------------------- 顺序与方向
+
+    [Fact]
+    public async Task Planner_OrdersParentDirectoryBeforeChildDirectory()
+    {
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("a", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+            CreateDecision("a/b", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+            CreateDecision("a/b/c", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+        };
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+
+            Assert.Equal(new[] { "a", "a/b", "a/b/c" }, items.Select(x => x.RelativePath.Value));
+            Assert.All(items, item => Assert.Equal(SyncAction.CreateDirectory, item.Action));
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_OrdersDirectoryCreationBeforeFilesInsideIt()
+    {
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("a", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+            CreateDecision("a/f.txt", SyncDecision.CreateOnB, Existing("a"), SideObservation.Missing(ObservationConfidence.Complete), false),
+        };
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+
+            Assert.Equal(new[] { "a", "a/f.txt" }, items.Select(x => x.RelativePath.Value));
+            Assert.Equal(SyncAction.CreateDirectory, items[0].Action);
+            Assert.Equal(SyncAction.Copy, items[1].Action);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_PlacesFileDeletesBeforeDirectoryDeletes()
+    {
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("d", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("d/f.txt", SyncDecision.DeleteOnB, SideObservation.Missing(ObservationConfidence.Complete), Existing("b"), true),
+        };
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+
+            Assert.Equal(new[] { "d/f.txt", "d" }, items.Select(x => x.RelativePath.Value));
+            Assert.Equal(SyncAction.DeleteToRecycle, items[0].Action);
+            Assert.Equal(SyncAction.DeleteDirectory, items[1].Action);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_OrdersChildDirectoryDeletesBeforeParentDirectoryDeletes()
+    {
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("d", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("d/s", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("d/s/t", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("e", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+        };
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+
+            Assert.Equal(new[] { "d/s/t", "d/s", "d", "e" }, items.Select(x => x.RelativePath.Value));
+            Assert.All(items, item => Assert.Equal(SyncAction.DeleteDirectory, item.Action));
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsOutOfOrderDecisionsAndReportsAttention()
+    {
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("b", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+            CreateDecision("a", SyncDecision.CreateDirectoryOnB, ExistingDirectory(), SideObservation.Missing(ObservationConfidence.Complete), false),
+        };
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.Equal(new[] { "a" }, summary.AttentionPaths);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+            Assert.Equal(new[] { "b" }, items.Select(x => x.RelativePath.Value));
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_ProducesEquivalentPlansAcrossBatchSizesWithDirectoryActions()
+    {
+        var smallBatchPath = NewPlanPath();
+        var largeBatchPath = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var decisions = new[]
+        {
+            CreateDecision("d", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("d/f.txt", SyncDecision.DeleteOnB, SideObservation.Missing(ObservationConfidence.Complete), Existing("b"), true),
+            CreateDecision("d/s", SyncDecision.DeleteDirectoryOnB, SideObservation.Missing(ObservationConfidence.Complete), ExistingDirectory(), true),
+            CreateDecision("gone", SyncDecision.RemoveDirectoryBase, SideObservation.Missing(ObservationConfidence.Complete), SideObservation.Missing(ObservationConfidence.Complete), true),
+        };
+
+        try
+        {
+            var smallBatchSummary = await new Planner(new PlannerOptions { MaxEntriesPerBatch = 1 })
+                .PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, smallBatchPath, CancellationToken.None);
+            var largeBatchSummary = await new Planner(new PlannerOptions { MaxEntriesPerBatch = 8 })
+                .PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, largeBatchPath, CancellationToken.None);
+
+            Assert.Equal(decisions.Length, smallBatchSummary.ItemCount);
+            Assert.Equal(smallBatchSummary.ItemCount, largeBatchSummary.ItemCount);
+
+            using var smallReader = PlanReader.Open(smallBatchPath);
+            using var largeReader = PlanReader.Open(largeBatchPath);
+            var smallItems = await ReadAllAsync(smallReader);
+            var largeItems = await ReadAllAsync(largeReader);
+
+            Assert.Equal(
+                smallItems.Select(item => new { item.OperationId, item.Action, item.Direction, Path = item.RelativePath.Value }),
+                largeItems.Select(item => new { item.OperationId, item.Action, item.Direction, Path = item.RelativePath.Value }));
+            Assert.Equal(new[] { "d/f.txt", "gone", "d/s", "d" }, smallItems.Select(item => item.RelativePath.Value));
+            Assert.True(smallReader.IsVerified);
+            Assert.True(largeReader.IsVerified);
+        }
+        finally
+        {
+            DeletePlan(smallBatchPath);
+            DeletePlan(largeBatchPath);
+        }
+    }
+
     private static SyncTask CreateTask(SyncDirection direction) => new()
     {
         TaskId = "task-1",
