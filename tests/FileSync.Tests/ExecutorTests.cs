@@ -505,6 +505,52 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCopy_RejectsDirectoryAtTargetPathWithoutTouchingIt()
+    {
+        // 目标路径已被目录占用（类型冲突）：不得覆盖成文件，不得递归破坏目录。
+        var planPath = NewPlanPath();
+        var content = "incoming file"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("node", content);
+        var target = new FakeEndpoint().AddDirectory("node");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-executor-type-conflict-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.Copy,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+            ExpectedSourceFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = false,
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Null(target.ReadFile("node"));
+
+            var metadata = await target.GetMetadataAsync(item.RelativePath, CancellationToken.None);
+            Assert.NotNull(metadata);
+            Assert.Equal(EntryKind.Directory, metadata!.Kind);
+
+            // 不得产生任何临时文件残留。
+            Assert.False(target.FileExists(TemporaryFileNaming.CreatePath(item.RelativePath, item.OperationId).Value));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteDeleteDirectory_RefusesWithoutTouchingEndpointOrJournal()
     {
         // 目录删除在 T1.5 的仅空目录回收能力就绪前不执行：

@@ -685,6 +685,36 @@ public sealed class PlannerTests
         }
     }
 
+    [Fact]
+    public async Task Planner_ProducesNoItemsForTypeConflictSubtree()
+    {
+        // 类型冲突路径及其后代全部是 Unknown：不得产生任何写入动作，只报告人工处理。
+        var path = NewPlanPath();
+        var decisions = new[]
+        {
+            CreateDecision("node", SyncDecision.Unknown, null, null, destructive: false),
+            CreateDecision("node/child.txt", SyncDecision.Unknown, null, null, destructive: false),
+        };
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                Many(decisions), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(2, summary.SkippedCount);
+            Assert.Equal(new[] { "node", "node/child.txt" }, summary.AttentionPaths);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+            Assert.Empty(items);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
     // ---------------------------------------------------------------- 顺序与方向
 
     [Fact]
