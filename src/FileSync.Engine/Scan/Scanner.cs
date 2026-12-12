@@ -221,6 +221,14 @@ public sealed class Scanner
                     continue;
                 }
 
+                // 回收区目录不是用户文件：旧版本必须可恢复，但它不属于同步内容。
+                if (directory.IsRoot && string.Equals(raw.Path.Name, ReservedPaths.TrashDirectoryName, StringComparison.Ordinal))
+                {
+                    state.SkippedPathCount++;
+                    state.OnSkippedPath(raw.Path);
+                    continue;
+                }
+
                 // 联接/符号链接不跟随，避免环路；其他类型同样跳过。
                 // 被跳过的路径本轮没有观察，其缺失不得视为删除 → 记录下来。
                 if ((raw.Attributes & FileAttributes.ReparsePoint) != 0 || raw.Kind == EntryKind.Other)

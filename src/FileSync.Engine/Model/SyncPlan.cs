@@ -13,6 +13,12 @@ public enum SyncAction
     DeletePermanent,
     KeepBoth,
     Skip,
+
+    /// <summary>内容相同，只更新 Base（不复制）。</summary>
+    AdoptBase,
+
+    /// <summary>两端均已删除：确认墓碑后清理 Base 记录。</summary>
+    RemoveBase,
 }
 
 /// <summary>计划项方向。</summary>
@@ -56,6 +62,12 @@ public sealed record SyncPlanItem
 
     /// <summary>回收位置；删除类动作必填。</summary>
     public RelativePath? RecyclePath { get; init; }
+
+    /// <summary>
+    /// 备用目标路径。KeepBoth 冲突副本写入这里；
+    /// 为空表示写入正式路径 <see cref="RelativePath"/>。
+    /// </summary>
+    public RelativePath? AlternateTargetPath { get; init; }
 
     /// <summary>重试分类。</summary>
     public RetryClass RetryClass { get; init; } = RetryClass.None;

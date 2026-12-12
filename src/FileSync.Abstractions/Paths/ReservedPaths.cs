@@ -1,0 +1,33 @@
+namespace FileSync.Abstractions.Paths;
+
+/// <summary>
+/// 本工具在同步根内保留的目录与命名约定。
+///
+/// 这些名字对用户不可见（点开头），扫描器必须把它们与用户文件区分开：
+/// 临时文件用 <see cref="TemporaryFileNaming"/> 识别，回收区目录用这里的名字识别。
+/// </summary>
+public static class ReservedPaths
+{
+    /// <summary>
+    /// 回收区目录名（位于端点根下）。
+    ///
+    /// 为什么回收区必须在端点根内：删除走的是「移动」，同卷改名才能保证
+    /// 旧版本瞬间换到新位置且不丢数据（实验八结论 4：旧版本与新版本各自可恢复）。
+    /// 放在端点根外会变成跨卷复制，既慢又可能丢数据。
+    ///
+    /// 代价：回收区目录会出现在目录枚举里，因此扫描器必须显式排除它。
+    /// </summary>
+    public const string TrashDirectoryName = ".filesync-trash";
+
+    /// <summary>冲突副本的文件名后缀模板（{side} 为 A 或 B）。</summary>
+    public const string ConflictSuffixFormat = ".filesync-conflict-{side}";
+
+    /// <summary>构造冲突副本的文件名。</summary>
+    public static string ConflictFileName(string fileName, string side)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(fileName);
+        ArgumentException.ThrowIfNullOrEmpty(side);
+
+        return fileName + string.Format(System.Globalization.CultureInfo.InvariantCulture, ConflictSuffixFormat, side);
+    }
+}

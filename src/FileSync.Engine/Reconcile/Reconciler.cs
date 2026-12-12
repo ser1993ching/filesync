@@ -38,6 +38,15 @@ public sealed record PathDecision
     /// <summary>B 侧本轮观察的可信度。</summary>
     public required ObservationConfidence BConfidence { get; init; }
 
+    /// <summary>A 侧的观察（计划生成时用于填写预期条件）。</summary>
+    public SideObservation? A { get; init; }
+
+    /// <summary>B 侧的观察（计划生成时用于填写预期条件）。</summary>
+    public SideObservation? B { get; init; }
+
+    /// <summary>基线条目（计划生成时用于填写预期条件）。</summary>
+    public BaseEntry? Base { get; init; }
+
     /// <summary>是否可以产生删除动作（必须两侧观察都完整）。</summary>
     public bool CanDelete =>
         !Result.IsUnknown
@@ -240,6 +249,9 @@ public sealed class Reconciler
                 Result = ThreeWayMerge.Decide(state),
                 AConfidence = aConfidence,
                 BConfidence = bConfidence,
+                A = state.A,
+                B = state.B,
+                Base = state.Base,
             };
         }
     }
