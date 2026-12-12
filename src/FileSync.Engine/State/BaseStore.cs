@@ -133,11 +133,20 @@ public sealed class BaseStore
 
                 if (kept is not null)
                 {
-                    if (lastWrittenPath is { } previous
-                        && PathOrder.Compare(previous, kept.Path, _comparison) >= 0)
+                    if (lastWrittenPath is { } previous)
                     {
-                        throw new InvalidDataException(
-                            $"Base 变更必须按路径严格递增：{previous} → {kept.Path}。");
+                        if (PathOrder.CompareKeys(previous, kept.Path, _comparison) == 0
+                            && !string.Equals(previous.Value, kept.Path.Value, StringComparison.Ordinal))
+                        {
+                            throw new InvalidDataException(
+                                $"Base 路径存在大小写/名称冲突：{previous} ↔ {kept.Path}。");
+                        }
+
+                        if (PathOrder.Compare(previous, kept.Path, _comparison) >= 0)
+                        {
+                            throw new InvalidDataException(
+                                $"Base 变更必须按路径严格递增：{previous} → {kept.Path}。");
+                        }
                     }
 
                     lastWrittenPath = kept.Path;
