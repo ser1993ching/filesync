@@ -92,6 +92,116 @@ public sealed class ExecutorTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteDelete_RejectsTargetWhoseContentChangedAfterPlanning()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned content"u8.ToArray();
+        var changedContent = "changed content"u8.ToArray();
+        var target = new FakeEndpoint().AddFile("docs/readme.txt", changedContent);
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-stale-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(plannedContent),
+            ExpectedTargetFileId = null,
+            ExpectedLength = plannedContent.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(changedContent, target.ReadFile("docs/readme.txt"));
+            Assert.Null(target.LastRecyclePath);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_ClassifiesUnavailableTargetAndDoesNotCreatePartialTarget()
+    {
+        var planPath = NewPlanPath();
+        var content = "source content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint
+        {
+            WriteFailure = new EndpointException(EndpointErrorKind.EndpointUnavailable, "NAS offline"),
+        };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Single(journal.Records);
+            Assert.Equal(StateRecordType.OperationPrepared, journal.Records[0].Type);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RestoresOldTargetWhenCommitMoveFails()
+    {
+        var planPath = NewPlanPath();
+        var newContent = "new content"u8.ToArray();
+        var oldContent = "old content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", newContent);
+        var target = new FakeEndpoint
+        {
+            IsFlushReliable = true,
+            MoveFailure = (sourcePath, targetPath) =>
+                sourcePath.Name.Contains(".filesync-tmp.", StringComparison.Ordinal)
+                && targetPath.Value == "docs/readme.txt",
+        }.AddFile("docs/readme.txt", oldContent);
+        var journal = new RecordingStateStore();
+        var item = CopyItem(newContent, targetExpectedToExist: true) with
+        {
+            ExpectedTargetFingerprint = Fingerprint(oldContent),
+            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(oldContent, target.ReadFile("docs/readme.txt"));
+            Assert.True(target.FileExists(".trash/task-1/docs/readme.txt"));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationFailed);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {
         OperationId = "op-executor-test-0001",
