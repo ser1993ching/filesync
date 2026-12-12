@@ -150,7 +150,7 @@ public static class CommitProtocol
     /// </summary>
     private static async ValueTask<bool> TryRestoreAsync(
         IFileSystemEndpoint endpoint,
-        RelativePath recyclePath,
+        RecyclePath recyclePath,
         RelativePath targetPath,
         CancellationToken ct)
     {
@@ -162,7 +162,7 @@ public static class CommitProtocol
                 return false;
             }
 
-            var moved = await endpoint.MoveAsync(recyclePath, targetPath, replaceExisting: false, ct).ConfigureAwait(false);
+            var moved = await endpoint.MoveFromRecycleAsync(recyclePath, targetPath, ct).ConfigureAwait(false);
             return moved.Succeeded;
         }
         catch (EndpointException)

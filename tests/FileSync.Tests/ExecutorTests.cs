@@ -8,6 +8,7 @@ using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
 using FileSync.Engine.State;
+using FileSync.Storage.Recycle;
 
 namespace FileSync.Tests;
 
@@ -551,18 +552,681 @@ public sealed class ExecutorTests
     }
 
     [Fact]
-    public async Task ExecuteDeleteDirectory_RefusesWithoutTouchingEndpointOrJournal()
+    public async Task ExecuteDeleteDirectory_RecyclesEmptyDirectoryWithDedicatedJournalStates()
     {
-        // 目录删除在 T1.5 的仅空目录回收能力就绪前不执行：
-        // 不删目录、不写 journal、不推进基线。
+        // 仅空目录：建占位 → 非递归删源 → 记状态 → 墓碑。
         var planPath = NewPlanPath();
         var basePath = planPath + ".base";
-        var source = new FakeEndpoint();
-        var target = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint().AddDirectory("empty/nested");
         var journal = new RecordingStateStore();
         var item = new SyncPlanItem
         {
-            OperationId = "op-dir-delete-0001",
+            OperationId = "op-dir-recycle-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-recycle-0001", "nested"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            // 源目录已消失，回收区里有本次操作的占位目录。
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            // 目录删除使用独立 journal 状态。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                    StateRecordType.OperationSourceRemoved,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.TombstoneRecorded,
+                },
+                journal.Records.Select(x => x.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var tombstone = Assert.Single(entries);
+            Assert.True(tombstone.IsTombstone);
+            Assert.Equal(EntryKind.Directory, tombstone.Kind);
+            Assert.Null(tombstone.FullHash);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_RefusesNonEmptyDirectoryWithoutTouchingContents()
+    {
+        // 非空目录（含未知/冲突子项）一律拒绝：不得移动、不得删除其内容。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var target = new FakeEndpoint()
+            .AddDirectory("node")
+            .AddFile("node/keep.txt", "keep content"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-nonempty-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-nonempty-0001", "node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.False(summary.BaseAdvanced);
+
+            // 内容原封不动，回收区里什么都没有。
+            Assert.Equal("keep content"u8.ToArray(), target.ReadFile("node/keep.txt"));
+            Assert.Equal(0, target.RecycleCount);
+
+            // 不得出现“已删除源目录”的记录。
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationSourceRemoved);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.TombstoneRecorded);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_CleansUpPlaceholderWhenSourceRemovalFails()
+    {
+        // 源目录移除失败：只清理本操作创建的空占位，不得留下垃圾，也不得动源目录。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint { DeleteEmptyDirectoryFailure = new EndpointException(EndpointErrorKind.PermanentIo, "端点拒绝删除") }
+            .AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-cleanup-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-cleanup-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+
+            // 源目录还在，占位已被清理。
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.False(target.RecycleExists(item.RecyclePath!.Value));
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationSourceRemoved);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_RejectsFileAtTargetPath()
+    {
+        // 同路径是文件时不得当成目录删除。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddFile("node", "not a directory"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-type-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-type-0001", "node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal("not a directory"u8.ToArray(), target.ReadFile("node"));
+            Assert.Equal(0, target.RecycleCount);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDelete_OrdersFilesBeforeDirectoriesAndChildrenBeforeParents()
+    {
+        // 删除序：文件先回收 → 子目录 → 父目录。
+        // 基线合并要求路径序，因此执行序与基线序不一致时由外部排序补齐。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "inside the directory"u8.ToArray();
+        var target = new FakeEndpoint()
+            .AddFile("d/f.txt", content)
+            .AddDirectory("d/s");
+
+        var journal = new RecordingStateStore();
+        var fileDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-file-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d/f.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-file-0001", "f.txt"),
+        };
+        var childDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-child-0002",
+            TaskId = "task-1",
+            ScanEpochId = fileDelete.ScanEpochId,
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d/s"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-child-0002", "s"),
+        };
+        var parentDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-parent-0003",
+            TaskId = "task-1",
+            ScanEpochId = fileDelete.ScanEpochId,
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-parent-0003", "d"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, [fileDelete, childDelete, parentDelete]);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(3, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            // 全部删除：文件、子目录、父目录都不在了。
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d/f.txt"), CancellationToken.None));
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d/s"), CancellationToken.None));
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d"), CancellationToken.None));
+
+            // 执行序：文件 → 子目录 → 父目录。
+            var completedPaths = journal.Records
+                .Where(x => x.Type == StateRecordType.OperationCompleted)
+                .Select(x => JsonSerializer.Deserialize<OperationJournalPayload>(x.Payload.Span)!.Path)
+                .ToArray();
+            Assert.Equal(new[] { "d/f.txt", "d/s", "d" }, completedPaths);
+
+            // 基线：三条墓碑，按路径序落盘。
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Equal(new[] { "d", "d/f.txt", "d/s" }, entries.Select(x => x.Path.Value));
+            Assert.All(entries, entry => Assert.True(entry.IsTombstone));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRefusesPlanWhenDeleteCountExceedsAbsoluteThreshold()
+    {
+        // FR-05：删除条目数超绝对阈值 → 整个计划拒绝执行，什么都不许动。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint()
+            .AddFile("a.txt", "a"u8.ToArray())
+            .AddFile("b.txt", "b"u8.ToArray())
+            .AddFile("c.txt", "c"u8.ToArray());
+
+        var journal = new RecordingStateStore();
+        var items = new[] { "a.txt", "b.txt", "c.txt" }
+            .Select((name, index) => new SyncPlanItem
+            {
+                OperationId = $"op-fuse-abs-{index:D4}",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                Action = SyncAction.DeleteToRecycle,
+                Direction = PlanDirection.ToB,
+                RelativePath = RelativePath.Parse(name),
+                ExpectedTargetFingerprint = Fingerprint(name switch
+                {
+                    "a.txt" => "a"u8.ToArray(),
+                    "b.txt" => "b"u8.ToArray(),
+                    _ => "c"u8.ToArray(),
+                }),
+                ExpectedLength = 1,
+                TargetExpectedToExist = true,
+                RecyclePath = RecyclePath.ForOperation(PlanTimestamp, $"op-fuse-abs-{index:D4}", name),
+            })
+            .ToArray();
+
+        try
+        {
+            await WritePlanAsync(planPath, items);
+
+            var summary = await new Executor(new ExecutionOptions { MaxDeleteItems = 2 })
+                .ExecuteAsync(CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.True(summary.RequiresConfirmation);
+            Assert.NotNull(summary.RefusalReason);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(3, summary.TotalCount);
+
+            // 一个文件都不能动。
+            Assert.True(target.FileExists("a.txt"));
+            Assert.True(target.FileExists("b.txt"));
+            Assert.True(target.FileExists("c.txt"));
+            Assert.Empty(journal.Records);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRefusesPlanWhenDeleteRatioExceedsThreshold()
+    {
+        // FR-05：删除比例超阈值 → 拒绝执行并要求确认。
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint()
+            .AddFile("x.txt", "x"u8.ToArray())
+            .AddFile("y.txt", "y"u8.ToArray());
+        var target = new FakeEndpoint()
+            .AddFile("del-1.txt", "1"u8.ToArray())
+            .AddFile("del-2.txt", "2"u8.ToArray());
+
+        var journal = new RecordingStateStore();
+        var epoch = Guid.NewGuid();
+        var deletes = new[] { "del-1.txt", "del-2.txt" }
+            .Select((name, index) => new SyncPlanItem
+            {
+                OperationId = $"op-fuse-ratio-{index:D4}",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                Action = SyncAction.DeleteToRecycle,
+                Direction = PlanDirection.ToB,
+                RelativePath = RelativePath.Parse(name),
+                ExpectedTargetFingerprint = Fingerprint(index == 0 ? "1"u8.ToArray() : "2"u8.ToArray()),
+                ExpectedLength = 1,
+                TargetExpectedToExist = true,
+                RecyclePath = RecyclePath.ForOperation(PlanTimestamp, $"op-fuse-ratio-{index:D4}", name),
+            })
+            .ToArray();
+
+        var copies = new[] { "x.txt", "y.txt" }
+            .Select((name, index) => new SyncPlanItem
+            {
+                OperationId = $"op-fuse-copy-{index:D4}",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                Action = SyncAction.Copy,
+                Direction = PlanDirection.ToB,
+                RelativePath = RelativePath.Parse(name),
+                ExpectedSourceFingerprint = Fingerprint(index == 0 ? "x"u8.ToArray() : "y"u8.ToArray()),
+                ExpectedLength = 1,
+                TargetExpectedToExist = false,
+            })
+            .ToArray();
+
+        try
+        {
+            await WritePlanAsync(planPath, [.. deletes, .. copies]);
+
+            var options = new ExecutionOptions
+            {
+                MaxDeleteRatio = 0.3,
+                MinDeleteItemsForRatio = 2,
+            };
+
+            var summary = await new Executor(options)
+                .ExecuteAsync(CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.True(summary.RequiresConfirmation);
+            Assert.Contains("比例", summary.RefusalReason!, StringComparison.Ordinal);
+            Assert.Equal(0, summary.SucceededCount);
+
+            // 删除与复制都不得发生。
+            Assert.True(target.FileExists("del-1.txt"));
+            Assert.True(target.FileExists("del-2.txt"));
+            Assert.False(target.FileExists("x.txt"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteProceedsWhenDeleteFuseIsConfirmedByUser()
+    {
+        // 用户确认后熔断解除，计划正常执行。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddFile("a.txt", "a"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-fuse-confirmed-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("a.txt"),
+            ExpectedTargetFingerprint = Fingerprint("a"u8.ToArray()),
+            ExpectedLength = 1,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-fuse-confirmed-0001", "a.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions { MaxDeleteItems = 0, DeleteFuseConfirmed = true })
+                .ExecuteAsync(CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.False(summary.RequiresConfirmation);
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.False(target.FileExists("a.txt"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAllowsSmallDeletePlansDespiteHundredPercentRatio()
+    {
+        // 删 1 个文件也是 100%，小规模删除不应被比例熔断拦住。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddFile("a.txt", "a"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-fuse-small-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("a.txt"),
+            ExpectedTargetFingerprint = Fingerprint("a"u8.ToArray()),
+            ExpectedLength = 1,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-fuse-small-0001", "a.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions { MaxDeleteRatio = 0.3 })
+                .ExecuteAsync(CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.False(summary.RequiresConfirmation);
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.False(target.FileExists("a.txt"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_WhenJournalFailsAfterSourceRemoval_LeavesRecoverableState()
+    {
+        // 崩溃窗口：源目录已删，但 SourceRemoved 记录没写成。
+        // 恢复器（T1.6）可凭“源目录已不存在 + 占位目录存在”判定操作已完成。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationSourceRemoved,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-crash-src-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-crash-src-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+
+            // 源目录已不存在，占位目录还在（回收证据）。
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            // journal 前缀：Prepared + 占位记录；没有 SourceRemoved / Completed。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                },
+                journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_WhenJournalFailsAfterCompletion_LeavesRecoverableState()
+    {
+        // 崩溃窗口：源目录已删、SourceRemoved 已记，但 Completed 没写成。
+        // 恢复器只需补记 Completed 与目录墓碑。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationCompleted,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-crash-done-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-crash-done-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                    StateRecordType.OperationSourceRemoved,
+                },
+                journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task CleanupRecycleArea_DeletesUnreferencedEntriesAndKeepsInFlightOnes()
+    {
+        // 保留策略：已超期且无 Operation 引用的条目可删；仍在途的条目一律保留，并写审计记录。
+        var planPath = NewPlanPath();
+        var now = DateTimeOffset.UtcNow;
+        var endpoint = new FakeEndpoint()
+            .AddRecycleEntry("op-live", "live.txt", new byte[10], now.AddDays(-100))
+            .AddRecycleEntry("op-dead", "dead.txt", new byte[10], now.AddDays(-100));
+
+        var journal = new RecordingStateStore();
+        var liveItem = new SyncPlanItem
+        {
+            OperationId = "op-live",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("live.txt"),
+        };
+
+        try
+        {
+            // 模拟一次已准备但未完成的删除：它的回收条目不得被清理。
+            await journal.AppendAsync(
+                StateRecordType.OperationPrepared,
+                "task-1",
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                    new OperationJournalPayload { OperationId = liveItem.OperationId, Path = liveItem.RelativePath.Value }),
+                CancellationToken.None);
+
+            var reports = await new Executor(new ExecutionOptions { RecycleCleanup = new RecycleCleanupPolicy { RetentionDays = 30 } })
+                .CleanupRecycleAreaAsync(
+                    CreateTask(endpoint, new FakeEndpoint()),
+                    journal,
+                    CancellationToken.None);
+
+            // 两个端点各出一份报告；只有装了条目的那个有动作。
+            Assert.Equal(2, reports.Count);
+            var report = reports.Single(x => x.DeletedCount > 0);
+            Assert.Equal(1, report.DeletedCount);
+            Assert.Equal(1, report.SkippedReferencedCount);
+
+            Assert.True(endpoint.RecycleExists(RecyclePath.ForOperation(now.AddDays(-100), "op-live", "live.txt")));
+            Assert.False(endpoint.RecycleExists(RecyclePath.ForOperation(now.AddDays(-100), "op-dead", "dead.txt")));
+
+            // 删除动作必须可审计。
+            var purged = journal.Records.Where(x => x.Type == StateRecordType.RecycleEntryPurged).ToArray();
+            Assert.Single(purged);
+            Assert.Contains("op-dead", System.Text.Encoding.UTF8.GetString(purged[0].Payload.Span), StringComparison.Ordinal);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_RefusesWhenEndpointCannotGuaranteeEmptyDirectorySemantics()
+    {
+        // 端点不具备“仅空目录”语义时必须拒绝自动删除目录，不得用递归删除降级。
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        target.Descriptor = target.Descriptor with
+        {
+            Capabilities = target.Descriptor.Capabilities & ~EndpointCapabilities.EmptyDirectoryRecycle,
+        };
+
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-delete-no-cap-0001",
             TaskId = "task-1",
             ScanEpochId = Guid.NewGuid(),
             Action = SyncAction.DeleteDirectory,
@@ -576,36 +1240,18 @@ public sealed class ExecutorTests
             await WritePlanAsync(planPath, item);
 
             var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
-                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
 
-            Assert.Equal(1, summary.TotalCount);
-            Assert.Equal(0, summary.SucceededCount);
             Assert.Equal(1, summary.FailedCount);
-            Assert.Equal(new[] { "empty" }, summary.FailedPaths);
-            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(0, summary.SucceededCount);
 
-            // 目录必须还在，且不得产生任何 journal 记录（没有“进行中”的删除操作）。
+            // 目录必须还在，且不得产生任何 journal 记录。
             Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
             Assert.Empty(journal.Records);
-
-            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
-            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
-            {
-                entries.Add(entry);
-            }
-
-            Assert.Empty(entries);
         }
         finally
         {
             DeletePlanFiles(planPath);
-            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
-            {
-                if (File.Exists(candidate))
-                {
-                    File.Delete(candidate);
-                }
-            }
         }
     }
 
@@ -802,6 +1448,240 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDelete_MovesToRecycleThenJournalsRecycledThenTombstones()
+    {
+        // 协议：入回收区 → journal 记 Recycled → 正式路径消失 → 墓碑。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "to be deleted"u8.ToArray();
+        var target = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-recycle-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-delete-recycle-0001", "readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            // 正式路径已消失，内容保留在回收区里。
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Equal(content, target.ReadRecycleFile(item.RecyclePath!.Value));
+
+            // journal 顺序：Prepared → Recycled → Completed → TombstoneRecorded。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecycled,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.TombstoneRecorded,
+                },
+                journal.Records.Select(x => x.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var tombstone = Assert.Single(entries);
+            Assert.True(tombstone.IsTombstone);
+            Assert.Equal("docs/readme.txt", tombstone.Path.Value);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDelete_FailsWhenRecycleAreaIsFull()
+    {
+        // 回收区满：删除必须失败，源文件必须原封不动，基线不得推进。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "too large for the recycle area"u8.ToArray();
+        var target = new FakeEndpoint { RecycleCapacityBytes = 4 }
+            .AddFile("docs/readme.txt", content);
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-full-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-delete-full-0001", "readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.False(summary.BaseAdvanced);
+
+            // 源文件仍在原处，回收区里什么都没有。
+            Assert.Equal(content, target.ReadFile("docs/readme.txt"));
+            Assert.Equal(0, target.RecycleCount);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationRecycled);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.TombstoneRecorded);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDelete_FailsWhenRecycleMoveFails()
+    {
+        // 回收失败（权限/端点错误）：删除必须失败，源文件保持原状。
+        var planPath = NewPlanPath();
+        var content = "kept content"u8.ToArray();
+        var target = new FakeEndpoint
+        {
+            RecycleFailure = new EndpointException(EndpointErrorKind.AccessDenied, "回收区无权限"),
+        }.AddFile("docs/readme.txt", content);
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-denied-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-delete-denied-0001", "readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(content, target.ReadFile("docs/readme.txt"));
+            Assert.Equal(0, target.RecycleCount);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDelete_WhenJournalFailsAfterRecycle_KeepsContentRecoverable()
+    {
+        // 回收之后、记 Recycled 之前崩溃：内容已在回收区，基线不得推进，
+        // journal 保留正确前缀供 T1.6 恢复器判定。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "recoverable content"u8.ToArray();
+        var target = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationRecycled,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-crash-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-delete-crash-0001", "readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+
+            // 内容在回收区里（可恢复），正式路径已空。
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Equal(content, target.ReadRecycleFile(item.RecyclePath!.Value));
+
+            // journal 前缀：只有 Prepared，供恢复器判断“已开始但未确认”。
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Empty(entries);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteDelete_RejectsTargetWhoseContentChangedAfterPlanning()
     {
         var planPath = NewPlanPath();
@@ -821,7 +1701,7 @@ public sealed class ExecutorTests
             ExpectedTargetFileId = null,
             ExpectedLength = plannedContent.Length,
             TargetExpectedToExist = true,
-            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-executor-test-0001", "readme.txt"),
         };
 
         try
@@ -890,7 +1770,7 @@ public sealed class ExecutorTests
         var item = CopyItem(newContent, targetExpectedToExist: true) with
         {
             ExpectedTargetFingerprint = Fingerprint(oldContent),
-            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-executor-test-0001", "readme.txt"),
         };
 
         try
@@ -1069,6 +1949,9 @@ public sealed class ExecutorTests
         }
     }
 
+    /// <summary>计划里固定使用的回收日期桶（UTC），保证断言可重复。</summary>
+    private static readonly DateTimeOffset PlanTimestamp = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {
         OperationId = "op-executor-test-0001",
@@ -1096,15 +1979,24 @@ public sealed class ExecutorTests
 
     private static async Task WritePlanAsync(string path, SyncPlanItem item)
     {
+        await WritePlanAsync(path, [item]);
+    }
+
+    private static async Task WritePlanAsync(string path, IReadOnlyList<SyncPlanItem> items)
+    {
         using var writer = new PlanWriter(path, new PlanHeader
         {
             PlanId = "executor-plan",
-            TaskId = item.TaskId,
-            ScanEpochId = item.ScanEpochId,
+            TaskId = "task-1",
+            ScanEpochId = items.Count > 0 ? items[0].ScanEpochId : Guid.NewGuid(),
             CreatedAtUtc = DateTimeOffset.UtcNow,
         });
 
-        await writer.WriteAsync(item, CancellationToken.None);
+        foreach (var item in items)
+        {
+            await writer.WriteAsync(item, CancellationToken.None);
+        }
+
         await writer.CompleteAsync(CancellationToken.None);
     }
 

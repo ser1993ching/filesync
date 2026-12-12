@@ -55,6 +55,19 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     private readonly Dictionary<string, FakeFile> _files = new(StringComparer.Ordinal);
     private readonly HashSet<string> _directories = new(StringComparer.Ordinal) { string.Empty };
 
+    /// <summary>回收区条目（与端点根不同命名空间）。</summary>
+    private readonly Dictionary<string, FakeRecycleEntry> _recycle = new(StringComparer.Ordinal);
+
+    /// <summary>回收区条目。</summary>
+    private sealed class FakeRecycleEntry
+    {
+        public required byte[] Content { get; init; }
+
+        public required EntryKind Kind { get; init; }
+
+        public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    }
+
     // ---- 可注入的故障与特性 ----
 
     /// <summary>是否大小写敏感（默认不敏感，模拟 Windows 端点）。</summary>
@@ -116,19 +129,39 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
             OriginalRootPath = "/fake",
             CanonicalRootPath = "/fake",
             FileSystemType = "Fake",
+            RootIdentity = "root-fake",
+            StateRootPath = "/fake-state",
             Comparison = PathComparisonRules.WindowsNtfs with { IsCaseSensitive = false },
             Timestamps = DefaultTimestamps,
             FileIdentity = new FileIdentitySemantics(false, "Fake", false),
             Durability = new DurabilitySemantics(true, true, false, false, false),
-            Capabilities = EndpointCapabilities.AtomicCreate | EndpointCapabilities.SameDirectoryRename,
+            Capabilities = EndpointCapabilities.AtomicCreate
+                | EndpointCapabilities.SameDirectoryRename
+                | EndpointCapabilities.RecycleBin
+                | EndpointCapabilities.EmptyDirectoryRecycle,
             ProbedAt = DateTimeOffset.UtcNow,
         };
     }
 
-    public EndpointDescriptor Descriptor { get; private set; }
+    public EndpointDescriptor Descriptor { get; set; }
 
     /// <summary>最近一次提交的旧版本回收位置。</summary>
     public string? LastRecyclePath { get; private set; }
+
+    /// <summary>回收区根目录（与端点同卷的任务数据目录）。</summary>
+    public string RecycleRootPath { get; set; } = "/fake-state/recycle";
+
+    /// <summary>写入回收区时抛出的异常（模拟回收区满、权限拒绝等）。</summary>
+    public Exception? RecycleFailure { get; set; }
+
+    /// <summary>非递归删除空目录时抛出的异常（模拟端点不支持、权限拒绝等）。</summary>
+    public Exception? DeleteEmptyDirectoryFailure { get; set; }
+
+    /// <summary>回收区占用的字节数（模拟回收区满）。</summary>
+    public long RecycleUsedBytes { get; set; }
+
+    /// <summary>回收区字节上限；超过时回收失败。0 表示不限。</summary>
+    public long RecycleCapacityBytes { get; set; }
 
     // ---------------------------------------------------------------- 构造数据
 
@@ -148,6 +181,27 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     public FakeEndpoint AddDirectory(string relativePath)
     {
         EnsureDirectory(Normalize(relativePath));
+        return this;
+    }
+
+    /// <summary>
+    /// 直接向回收区放一个条目（用于保留策略测试：构造不同年代、不同大小的条目）。
+    /// </summary>
+    public FakeEndpoint AddRecycleEntry(
+        string operationId,
+        string originalName,
+        byte[] content,
+        DateTimeOffset createdAtUtc)
+    {
+        var path = RecyclePath.ForOperation(createdAtUtc, operationId, originalName);
+        RecycleUsedBytes += content.Length;
+        _recycle[path.Value] = new FakeRecycleEntry
+        {
+            Content = content,
+            Kind = EntryKind.File,
+            CreatedAtUtc = createdAtUtc,
+        };
+
         return this;
     }
 
@@ -426,18 +480,186 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
     }
 
-    public ValueTask MoveToRecycleAsync(RelativePath source, RelativePath recyclePath, CancellationToken ct)
+    public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct)
     {
-        var sourceKey = Key(source);
-        if (!_files.Remove(sourceKey, out var file))
+        ct.ThrowIfCancellationRequested();
+
+        if (RecycleFailure is not null)
+        {
+            throw RecycleFailure;
+        }
+
+        if (!TryGet(source, out var file))
         {
             throw new EndpointException(EndpointErrorKind.NotFound, $"文件不存在: {source}", source);
         }
 
-        var recycleKey = Key(recyclePath);
-        _files[recycleKey] = file;
-        LastRecyclePath = recycleKey;
+        if (RecycleCapacityBytes > 0 && RecycleUsedBytes + file.Content.Length > RecycleCapacityBytes)
+        {
+            throw new EndpointException(EndpointErrorKind.OutOfSpace, "回收区空间不足（注入）。", source);
+        }
+
+        RecycleUsedBytes += file.Content.Length;
+        _recycle[recyclePath.Value] = new FakeRecycleEntry
+        {
+            Content = file.Content,
+            Kind = EntryKind.File,
+        };
+
+        _files.Remove(Key(source));
+        LastRecyclePath = recyclePath.Value;
+        return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
+    }
+
+    public ValueTask<MoveResult> MoveFromRecycleAsync(RecyclePath recyclePath, RelativePath target, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (!_recycle.TryGetValue(recyclePath.Value, out var entry))
+        {
+            return ValueTask.FromResult(new MoveResult
+            {
+                Succeeded = false,
+                UsedAtomicReplace = false,
+                ErrorKind = EndpointErrorKind.NotFound,
+                ErrorMessage = $"回收区里找不到旧版本：{recyclePath}",
+            });
+        }
+
+        if (_files.ContainsKey(Key(target)))
+        {
+            return ValueTask.FromResult(new MoveResult
+            {
+                Succeeded = false,
+                UsedAtomicReplace = false,
+                ErrorKind = EndpointErrorKind.PermanentIo,
+                ErrorMessage = "正式路径已被占用，拒绝覆盖。",
+            });
+        }
+
+        RecycleUsedBytes -= entry.Content.Length;
+        _recycle.Remove(recyclePath.Value);
+        _files[Key(target)] = new FakeFile { Content = entry.Content };
+        return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
+    }
+
+    public ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        if (!_recycle.TryGetValue(recyclePath.Value, out var entry))
+        {
+            return ValueTask.FromResult<FileMetadata?>(null);
+        }
+
+        return ValueTask.FromResult<FileMetadata?>(new FileMetadata
+        {
+            Path = RelativePath.Root,
+            Kind = entry.Kind,
+            Length = entry.Kind == EntryKind.Directory ? 0 : entry.Content.Length,
+            LastWriteTimeUtc = entry.CreatedAtUtc,
+            Attributes = entry.Kind == EntryKind.Directory ? FileAttributes.Directory : FileAttributes.Normal,
+            FileId = null,
+        });
+    }
+
+    public ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (RecycleFailure is not null)
+        {
+            throw RecycleFailure;
+        }
+
+        if (_recycle.TryGetValue(recyclePath.Value, out var existing))
+        {
+            if (existing.Kind != EntryKind.Directory)
+            {
+                throw new EndpointException(
+                    EndpointErrorKind.PermanentIo,
+                    $"回收占位路径已被文件占用：{recyclePath}",
+                    RelativePath.Root);
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        _recycle[recyclePath.Value] = new FakeRecycleEntry
+        {
+            Content = [],
+            Kind = EntryKind.Directory,
+        };
+
         return ValueTask.CompletedTask;
+    }
+
+    public ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (DeleteEmptyDirectoryFailure is not null)
+        {
+            throw DeleteEmptyDirectoryFailure;
+        }
+
+        var key = Key(path);
+        if (!_directories.Contains(key))
+        {
+            throw new EndpointException(EndpointErrorKind.NotFound, $"目录不存在: {path}", path);
+        }
+
+        // 非递归删除：非空目录必须失败，且内容不受影响。
+        var hasChildren = _files.Keys.Any(k => k.StartsWith(key + "/", StringComparison.Ordinal))
+            || _directories.Any(d => d.StartsWith(key + "/", StringComparison.Ordinal));
+
+        if (hasChildren)
+        {
+            throw new EndpointException(EndpointErrorKind.PermanentIo, $"目录非空，拒绝删除: {path}", path);
+        }
+
+        _directories.Remove(key);
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (_recycle.TryGetValue(recyclePath.Value, out var entry))
+        {
+            RecycleUsedBytes -= entry.Content.Length;
+            _recycle.Remove(recyclePath.Value);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    public async IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        // 按「由旧到新」返回（回收路径以 yyyyMMdd 日期桶开头，字典序即时间序）：
+        // 保留策略的“最旧优先”清理依赖这个顺序。
+        var ordered = _recycle.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToList();
+
+        foreach (var pair in ordered)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (!RecyclePath.TryParse(pair.Key, out var path))
+            {
+                continue;
+            }
+
+            yield return new RecycleEntry
+            {
+                Path = path,
+                Kind = pair.Value.Kind,
+                Length = pair.Value.Kind == EntryKind.Directory ? 0 : pair.Value.Content.Length,
+                CreatedAtUtc = pair.Value.CreatedAtUtc,
+                OperationId = path.OperationId,
+            };
+
+            await Task.CompletedTask;
+        }
     }
 
     public ValueTask DeleteAsync(RelativePath path, CancellationToken ct)
@@ -457,4 +679,18 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         _files.TryGetValue(Normalize(relativePath), out var file) ? file.Content : null;
 
     public bool FileExists(string relativePath) => _files.ContainsKey(Normalize(relativePath));
+
+    /// <summary>回收区里是否存在条目。</summary>
+    public bool RecycleExists(RecyclePath path) => _recycle.ContainsKey(path.Value);
+
+    /// <summary>读取回收区里的文件内容。</summary>
+    public byte[]? ReadRecycleFile(RecyclePath path) =>
+        _recycle.TryGetValue(path.Value, out var entry) && entry.Kind == EntryKind.File ? entry.Content : null;
+
+    /// <summary>回收区条目是否为空目录占位。</summary>
+    public bool RecycleIsDirectory(RecyclePath path) =>
+        _recycle.TryGetValue(path.Value, out var entry) && entry.Kind == EntryKind.Directory;
+
+    /// <summary>回收区条目总数。</summary>
+    public int RecycleCount => _recycle.Count;
 }

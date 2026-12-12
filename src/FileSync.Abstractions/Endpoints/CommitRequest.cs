@@ -15,10 +15,10 @@ public sealed record CommitRequest
     public string? ExpectedExistingFileId { get; init; }
 
     /// <summary>
-    /// 旧版本的回收位置（相对端点根）。目标端不支持原子替换时，旧版本必须先移到这里再提交新版本，
+    /// 旧版本的回收位置（**回收区命名空间**）。目标端不支持原子替换时，旧版本必须先移到这里再提交新版本，
     /// 否则旧版本会被覆盖丢失（见 docs/experiments/08-commit-and-recovery.md 结论 1）。
     /// </summary>
-    public RelativePath? RecyclePath { get; init; }
+    public RecyclePath? RecyclePath { get; init; }
 
     public required long ExpectedLength { get; init; }
 

@@ -6,9 +6,11 @@ using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
+using FileSync.Engine.Scan;
 using FileSync.Engine.State;
 using FileSync.Platform.Windows.Endpoints;
 using FileSync.Storage.Index;
+using FileSync.Storage.Recycle;
 
 namespace FileSync.Engine.Plan;
 
@@ -18,11 +20,40 @@ public sealed record ExecutionOptions
     /// <summary>复制缓冲大小（固定大小，禁止整文件进内存）。</summary>
     public int CopyBufferSize { get; init; } = ContentDigest.BufferSize;
 
-    /// <summary>回收区目录名。</summary>
-    public string TrashDirectoryName { get; init; } = ReservedPaths.TrashDirectoryName;
+    /// <summary>
+    /// 单次计划允许删除的最大条目数（绝对阈值，FR-05）。
+    /// 超过时拒绝执行整个计划并要求用户确认。
+    /// </summary>
+    public int MaxDeleteItems { get; init; } = 1000;
 
-    /// <summary>回收区里是否按任务隔离。</summary>
-    public bool IsolateRecycleByTask { get; init; } = true;
+    /// <summary>
+    /// 单次计划允许删除的最大比例（0-1，FR-05）。
+    /// 超过时拒绝执行整个计划并要求用户确认。
+    /// </summary>
+    public double MaxDeleteRatio { get; init; } = 0.3;
+
+    /// <summary>
+    /// 比例熔断的最小删除条目数。
+    ///
+    /// 删除 1 个文件也是 100%，小规模删除不应被比例熔断拦住；
+    /// 真正的“批量误删”一定同时超过绝对数阈值，这个下限只用来避免误伤小计划。
+    /// </summary>
+    public int MinDeleteItemsForRatio { get; init; } = 10;
+
+    /// <summary>
+    /// 用户已确认本次计划的删除规模（解除 FR-05 熔断）。
+    /// 默认 false：宁可不删，也不静默删一大片。
+    /// </summary>
+    public bool DeleteFuseConfirmed { get; init; }
+
+    /// <summary>回收区保留策略（字节上限 + 保留天数）。</summary>
+    public RecycleCleanupPolicy RecycleCleanup { get; init; } = new();
+
+    /// <summary>
+    /// 基线变更外部排序时在内存里最多保留多少条目。
+    /// 超过就写临时排序段并归并（内存不随计划规模增长）。
+    /// </summary>
+    public int MaxBaseChangeEntriesInMemory { get; init; } = 1024;
 }
 
 /// <summary>单个计划项的执行结果。</summary>
@@ -58,6 +89,15 @@ public sealed record ExecutionSummary
 
     /// <summary>基线是否已推进。</summary>
     public required bool BaseAdvanced { get; init; }
+
+    /// <summary>
+    /// 是否因为删除熔断（FR-05）而拒绝执行。
+    /// 为 true 时整个计划未执行任何一项，必须由用户确认后重试。
+    /// </summary>
+    public required bool RequiresConfirmation { get; init; }
+
+    /// <summary>拒绝执行的原因（熔断时非空）。</summary>
+    public string? RefusalReason { get; init; }
 }
 
 /// <summary>写入 journal 的操作载荷。</summary>
@@ -128,9 +168,44 @@ public sealed class Executor
         var failed = 0;
         var skipped = 0;
 
-        // 基线变更按路径顺序写入临时索引（计划本身就是路径有序的）。
+        // 删除熔断（FR-05）：先流式统计删除规模，超阈值就拒绝整个计划。
+        // 宁可不做，也不静默删掉一大片；必须由用户确认后重试。
+        var scale = await MeasurePlanAsync(planPath, ct).ConfigureAwait(false);
+        var refusal = CheckDeleteFuse(scale);
+
+        if (refusal is not null)
+        {
+            return new ExecutionSummary
+            {
+                TotalCount = scale.TotalCount,
+                SucceededCount = 0,
+                FailedCount = 0,
+                SkippedCount = 0,
+                FailedPaths = [],
+                BaseAdvanced = false,
+                RequiresConfirmation = true,
+                RefusalReason = refusal,
+            };
+        }
+
+        // 基线变更必须按路径顺序写入临时索引（基线合并是两条有序流的线性归并）。
+        // 但计划的**执行顺序**是「文件先于目录、目录后序」，不等于路径序，
+        // 因此这里用有界外部排序把变更重新排成路径序（内存不随条目数增长）。
         var changesPath = planPath + ".base-changes";
-        var changesWriter = new ScanIndexWriter(changesPath, Guid.NewGuid(), "base-changes");
+        var spillDirectory = planPath + ".base-changes.spill";
+        var comparison = ComparisonOf(task);
+        var sorter = new DirectoryChildSorter(
+            new ScanOptions
+            {
+                IndexDirectory = Path.GetDirectoryName(Path.GetFullPath(planPath)) ?? ".",
+                SpillDirectory = spillDirectory,
+                NameComparison = comparison,
+                MaxEntriesInMemory = _options.MaxBaseChangeEntriesInMemory,
+                MaxOpenRuns = 8,
+            },
+            Comparer<ScanEntry>.Create((left, right) => PathOrder.Compare(left.Path, right.Path, comparison)));
+
+        var changeCount = 0;
 
         try
         {
@@ -149,7 +224,8 @@ public sealed class Executor
 
                     if (result.BaseEntry is { } baseEntry)
                     {
-                        await changesWriter.WriteAsync(baseEntry, ct).ConfigureAwait(false);
+                        await sorter.AddAsync(baseEntry, ct).ConfigureAwait(false);
+                        changeCount++;
                     }
                 }
                 else if (result.RetryClass == RetryClass.RequiresRescan)
@@ -165,12 +241,10 @@ public sealed class Executor
                     }
                 }
             }
-
-            await changesWriter.CompleteAsync(ct).ConfigureAwait(false);
         }
         catch
         {
-            changesWriter.Dispose();
+            sorter.Dispose();
             throw;
         }
 
@@ -178,9 +252,12 @@ public sealed class Executor
         var baseAdvanced = false;
         try
         {
-            if (baseStore is not null && changesWriter.EntryCount > 0)
+            if (baseStore is not null && changeCount > 0)
             {
-                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
+                var sorted = await sorter.CompleteAsync(ct).ConfigureAwait(false);
+                await WriteSortedChangesAsync(changesPath, sorted, comparison, ct).ConfigureAwait(false);
+
+                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: comparison);
                 await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
                 baseAdvanced = true;
             }
@@ -193,16 +270,247 @@ public sealed class Executor
                 SkippedCount = skipped,
                 FailedPaths = failures,
                 BaseAdvanced = baseAdvanced,
+                RequiresConfirmation = false,
+                RefusalReason = null,
             };
         }
         finally
         {
-            changesWriter.Dispose();
+            sorter.Dispose();
             SafeDeleteLocalFile(changesPath);
+            SafeDeleteDirectory(spillDirectory);
         }
     }
 
+    /// <summary>
+    /// 把排好序的基线变更写入临时索引。
+    ///
+    /// 基线合并是两条有序流的线性归并，因此变更必须严格递增；
+    /// 同一路径出现多次时保留**最后一条**（与归并的“变更优先”语义一致）。
+    /// </summary>
+    private static async Task WriteSortedChangesAsync(
+        string changesPath,
+        IAsyncEnumerable<ScanEntry> sorted,
+        StringComparison comparison,
+        CancellationToken ct)
+    {
+        using var writer = new ScanIndexWriter(changesPath, Guid.NewGuid(), "base-changes");
+
+        ScanEntry? pending = null;
+        await foreach (var entry in sorted.WithCancellation(ct).ConfigureAwait(false))
+        {
+            if (pending is { } previous)
+            {
+                if (PathOrder.Compare(previous.Path, entry.Path, comparison) == 0)
+                {
+                    // 同路径：保留后一条。
+                    pending = entry;
+                    continue;
+                }
+
+                await writer.WriteAsync(previous, ct).ConfigureAwait(false);
+            }
+
+            pending = entry;
+        }
+
+        if (pending is not null)
+        {
+            await writer.WriteAsync(pending, ct).ConfigureAwait(false);
+        }
+
+        await writer.CompleteAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 路径比较规则：任一端区分大小写就按区分大小写比较（与扫描/判定保持一致）。
+    /// </summary>
+    private static StringComparison ComparisonOf(SyncTask task)
+    {
+        var sensitive = task.EndpointA.Descriptor.Comparison.IsCaseSensitive
+            || task.EndpointB.Descriptor.Comparison.IsCaseSensitive;
+
+        return sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    }
+
     // ---------------------------------------------------------------- 单项执行
+
+    /// <summary>计划里的删除规模（用于熔断判定）。</summary>
+    private sealed record PlanScale
+    {
+        public required int TotalCount { get; init; }
+
+        public required int DeleteCount { get; init; }
+    }
+
+    /// <summary>
+    /// 流式统计计划的删除规模（FR-05 熔断）。
+    /// 只计数，不缓存条目，内存与计划规模无关。
+    /// </summary>
+    private static async Task<PlanScale> MeasurePlanAsync(string planPath, CancellationToken ct)
+    {
+        var total = 0;
+        var deletes = 0;
+
+        using var reader = PlanReader.Open(planPath);
+        await foreach (var item in reader.ReadItemsAsync(ct).ConfigureAwait(false))
+        {
+            total++;
+
+            if (item.Action is SyncAction.DeleteToRecycle
+                or SyncAction.DeletePermanent
+                or SyncAction.DeleteDirectory)
+            {
+                deletes++;
+            }
+        }
+
+        return new PlanScale { TotalCount = total, DeleteCount = deletes };
+    }
+
+    /// <summary>
+    /// 删除熔断判定（FR-05）：删除比例或绝对数超阈值 → 拒绝执行并要求确认。
+    /// 返回 null 表示可以执行。
+    /// </summary>
+    private string? CheckDeleteFuse(PlanScale scale)
+    {
+        if (_options.DeleteFuseConfirmed || scale.DeleteCount == 0)
+        {
+            return null;
+        }
+
+        if (scale.DeleteCount > _options.MaxDeleteItems)
+        {
+            return $"计划删除条目数 {scale.DeleteCount} 超过阈值 {_options.MaxDeleteItems}，拒绝执行并要求确认（FR-05）。";
+        }
+
+        if (_options.MaxDeleteRatio > 0
+            && scale.DeleteCount >= _options.MinDeleteItemsForRatio
+            && scale.TotalCount > 0)
+        {
+            var ratio = (double)scale.DeleteCount / scale.TotalCount;
+            if (ratio > _options.MaxDeleteRatio)
+            {
+                return $"计划删除比例 {ratio:P1} 超过阈值 {_options.MaxDeleteRatio:P1}，拒绝执行并要求确认（FR-05）。";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 按保留策略清理两侧端点的回收区（字节上限 + 保留天数双阈值）。
+    ///
+    /// 清理只删**没有 Operation 引用**的条目；每删一条写一条审计记录。
+    /// </summary>
+    public async Task<IReadOnlyList<RecycleCleanupReport>> CleanupRecycleAreaAsync(
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(journal);
+
+        var referenced = await CollectReferencedOperationIdsAsync(journal, ct).ConfigureAwait(false);
+        var reports = new List<RecycleCleanupReport>();
+
+        foreach (var endpoint in new[] { task.EndpointA, task.EndpointB })
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var area = new RecycleArea(endpoint, new RecycleLayout { StateRoot = endpoint.Descriptor.StateRootPath });
+            if (!area.IsAvailable)
+            {
+                continue;
+            }
+
+            var report = await area.CleanupAsync(
+                _options.RecycleCleanup,
+                referenced,
+                async (entry, token) =>
+                {
+                    var payload = JsonSerializer.SerializeToUtf8Bytes(
+                        new RecycleCleanupPayload
+                        {
+                            OperationId = entry.OperationId,
+                            RecyclePath = entry.Path.Value,
+                            Length = entry.Length,
+                        },
+                        PayloadJson);
+
+                    await journal.AppendAsync(StateRecordType.RecycleEntryPurged, task.TaskId, payload, token)
+                        .ConfigureAwait(false);
+                },
+                ct).ConfigureAwait(false);
+
+            reports.Add(report);
+        }
+
+        return reports;
+    }
+
+    /// <summary>
+    /// 收集仍被引用的 OperationId：journal 里处于「已准备未完成」状态的操作。
+    /// 这些操作的回收条目不得被清理（误删保护）。
+    /// </summary>
+    private static async Task<HashSet<string>> CollectReferencedOperationIdsAsync(
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var prepared = new HashSet<string>(StringComparer.Ordinal);
+        var completed = new HashSet<string>(StringComparer.Ordinal);
+
+        await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var operationId = ReadOperationId(record.Payload);
+            if (string.IsNullOrEmpty(operationId))
+            {
+                continue;
+            }
+
+            if (record.Type == StateRecordType.OperationPrepared
+                || record.Type == StateRecordType.OperationRecycled
+                || record.Type == StateRecordType.OperationRecyclePlaceholderCreated
+                || record.Type == StateRecordType.OperationSourceRemoved)
+            {
+                prepared.Add(operationId);
+            }
+            else if (record.Type == StateRecordType.OperationCompleted)
+            {
+                completed.Add(operationId);
+            }
+        }
+
+        prepared.ExceptWith(completed);
+        return prepared;
+    }
+
+    private static string? ReadOperationId(ReadOnlyMemory<byte> payload)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            return document.RootElement.TryGetProperty("OperationId", out var value)
+                ? value.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>回收区清理的审计载荷。</summary>
+    private sealed record RecycleCleanupPayload
+    {
+        public required string OperationId { get; init; }
+
+        public required string RecyclePath { get; init; }
+
+        public required long Length { get; init; }
+    }
 
     private async Task<ExecutionItemResult> ExecuteItemAsync(
         SyncPlanItem item,
@@ -558,7 +866,17 @@ public sealed class Executor
         return null;
     }
 
-    /// <summary>删除：移入回收区 → 验证回收对象 → 记录墓碑（规范 §4.2）。</summary>
+    /// <summary>
+    /// 文件删除：入回收区 → journal 记 Recycled → 确认正式路径已消失 → 墓碑（规范 §4.2）。
+    ///
+    /// 固定顺序（每一步都可重放）：
+    /// 1. <c>OperationPrepared</c>（含回收位置）；
+    /// 2. 移入回收区（同一卷改名，不是删除）；
+    /// 3. 验证回收对象存在；
+    /// 4. <c>OperationRecycled</c>：内容已在回收区里，这是删除事务的提交点；
+    /// 5. 确认正式路径已不存在（端点没真正移走时补删一次）；
+    /// 6. <c>OperationCompleted</c> → <c>TombstoneRecorded</c> → 推进基线墓碑。
+    /// </summary>
     private async Task<ExecutionItemResult> ExecuteDeleteAsync(
         SyncPlanItem item,
         SyncTask task,
@@ -567,7 +885,7 @@ public sealed class Executor
     {
         var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
         var side = item.Direction == PlanDirection.ToB ? "b" : "a";
-        var recyclePath = item.RecyclePath ?? RecyclePathOf(item.RelativePath, task.TaskId);
+        var recyclePath = item.RecyclePath ?? RecyclePathOf(item.RelativePath, item.OperationId);
 
         await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
             .ConfigureAwait(false);
@@ -599,21 +917,53 @@ public sealed class Executor
             return Failed(item, EndpointErrorKind.PermanentIo, targetError);
         }
 
-        // 移入回收区（移动，不是删除）。
-        await target.MoveToRecycleAsync(item.RelativePath, recyclePath, ct).ConfigureAwait(false);
-
-        // 验证回收对象存在，再记录删除已提交和墓碑。
-        var recycled = await target.GetMetadataAsync(recyclePath, ct).ConfigureAwait(false);
-        if (recycled is null)
+        // 端点必须具备回收语义，否则不得删除（没有回收区就等于永久删除）。
+        if (string.IsNullOrEmpty(target.RecycleRootPath))
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "回收区里找不到旧版本，删除未确认。");
+            return Failed(item, EndpointErrorKind.UnsupportedCapability, "端点未配置回收区，拒绝删除（不得永久删除）。");
         }
 
-        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, recyclePath, ct)
+        // 2. 移入回收区（移动，不是删除）。
+        try
+        {
+            await target.MoveToRecycleAsync(item.RelativePath, recyclePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            return Failed(item, ex.Kind, $"移入回收区失败：{ex.Message}");
+        }
+
+        // 3. 验证回收对象存在（§4.2：移入回收区后验证回收对象存在）。
+        var recycled = await target.GetRecycleMetadataAsync(recyclePath, ct).ConfigureAwait(false);
+        if (recycled is null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "回收区里找不到刚回收的旧版本，删除未确认。");
+        }
+
+        // 4. 提交点：内容已在回收区里。
+        await AppendAsync(journal, StateRecordType.OperationRecycled, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        // 5. 确认正式路径已不存在；端点没真正移走时补删一次（可重放）。
+        var remaining = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (remaining is not null)
+        {
+            try
+            {
+                await target.DeleteAsync(item.RelativePath, ct).ConfigureAwait(false);
+            }
+            catch (EndpointException ex)
+            {
+                return Failed(item, ex.Kind, $"正式路径仍然存在且删除失败：{ex.Message}");
+            }
+        }
+
+        // 6. 完成 → 墓碑。
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
             .ConfigureAwait(false);
 
         var tombstoneEntry = Tombstone(item, side);
-        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, recyclePath, ct)
+        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
             .ConfigureAwait(false);
 
         return new ExecutionItemResult
@@ -694,26 +1044,173 @@ public sealed class Executor
     }
 
     /// <summary>
-    /// 目录删除：T1.5 的「仅空目录移入回收区」能力就绪前，执行阶段一律拒绝。
+    /// 目录删除：仅空目录移入回收区，绝不递归删除（`docs/目录同步与事务语义.md` §5.2）。
     ///
-    /// 拒绝时**不写 journal、不碰端点、不推进基线**：
-    /// 目录删除是破坏性动作，宁可不动，也不能递归删除或把非空目录搬走。
-    /// 计划里保留该动作，便于人工复核（什么时候删、删哪一侧）。
+    /// 固定顺序（每一步都可重放）：
+    /// 1. 端点能力门禁：没有「仅空目录」语义的端点直接拒绝，不得用递归删除降级；
+    /// 2. <c>OperationPrepared</c>（含源路径与回收路径）；
+    /// 3. 复核目标仍是目录，且**确实为空**（非空或含未知/冲突子项一律拒绝）；
+    /// 4. 创建本次操作唯一的回收占位目录 → <c>OperationRecyclePlaceholderCreated</c>；
+    /// 5. 非递归删除源空目录 → <c>OperationSourceRemoved</c>；
+    /// 6. <c>OperationCompleted</c> → <c>TombstoneRecorded</c> → 推进目录墓碑。
+    ///
+    /// 失败时只清理**本操作创建的空占位**，不得动源目录内容。
     /// </summary>
-    private Task<ExecutionItemResult> ExecuteDeleteDirectoryAsync(
+    private async Task<ExecutionItemResult> ExecuteDeleteDirectoryAsync(
         SyncPlanItem item,
         SyncTask task,
         IStateStore journal,
         CancellationToken ct)
     {
-        _ = task;
-        _ = journal;
-        _ = ct;
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+        var recyclePath = item.RecyclePath ?? RecyclePathOf(item.RelativePath, item.OperationId);
 
-        return Task.FromResult(Failed(
+        // 1. 能力门禁：端点不能保证「仅空目录」语义时拒绝自动删除目录。
+        if (!target.Descriptor.Capabilities.HasFlag(EndpointCapabilities.EmptyDirectoryRecycle))
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.UnsupportedCapability,
+                $"端点不支持“仅空目录移入回收区”，拒绝自动删除目录：{item.RelativePath}（不得用递归删除降级）。");
+        }
+
+        if (string.IsNullOrEmpty(target.RecycleRootPath))
+        {
+            return Failed(item, EndpointErrorKind.UnsupportedCapability, "端点未配置回收区，拒绝删除目录。");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var targetMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (targetMeta is null)
+        {
+            // 目录已经不在：删除结论已成立，落目录墓碑。
+            var gone = DirectoryTombstone(item);
+            await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+                .ConfigureAwait(false);
+
+            return new ExecutionItemResult
+            {
+                Item = item,
+                Succeeded = true,
+                ErrorKind = null,
+                ErrorMessage = null,
+                RetryClass = RetryClass.None,
+                BaseEntry = gone,
+            };
+        }
+
+        if (targetMeta.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标路径已是文件，拒绝删除目录：{item.RelativePath}");
+        }
+
+        // 3. 空目录校验：非空（含未知/冲突子项）一律拒绝，不动任何内容。
+        var child = await FirstChildAsync(target, item.RelativePath, ct).ConfigureAwait(false);
+        if (child is not null)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"目录非空（含子项 {child}），拒绝回收：{item.RelativePath}。");
+        }
+
+        // 4. 创建唯一回收占位目录。
+        try
+        {
+            await target.CreateRecyclePlaceholderAsync(recyclePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            return Failed(item, ex.Kind, $"创建回收占位目录失败：{ex.Message}");
+        }
+
+        await AppendAsync(
+            journal,
+            StateRecordType.OperationRecyclePlaceholderCreated,
+            task.TaskId,
             item,
-            EndpointErrorKind.UnsupportedCapability,
-            $"目录删除尚未实现（T1.5 仅空目录回收能力未就绪），执行阶段拒绝操作：{item.RelativePath}。"));
+            item.RelativePath,
+            side,
+            null,
+            ct).ConfigureAwait(false);
+
+        // 5. 非递归删除源空目录。
+        try
+        {
+            await target.DeleteEmptyDirectoryAsync(item.RelativePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            // 失败：只清理本操作创建的空占位（可证明由本操作创建）。
+            await SafeRemovePlaceholderAsync(target, recyclePath, ct).ConfigureAwait(false);
+            return Failed(item, ex.Kind, $"删除空目录失败：{ex.Message}");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationSourceRemoved, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        // 6. 完成 → 目录墓碑。
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var tombstone = DirectoryTombstone(item);
+        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = tombstone,
+        };
+    }
+
+    /// <summary>
+    /// 找出目录下的第一个子项；目录为空返回 null。
+    /// 枚举失败按异常抛出（不得把“枚举失败”当成“目录为空”）。
+    /// </summary>
+    private static async Task<string?> FirstChildAsync(
+        IFileSystemEndpoint endpoint,
+        RelativePath directory,
+        CancellationToken ct)
+    {
+        await foreach (var entry in endpoint.EnumerateAsync(directory, ct).ConfigureAwait(false))
+        {
+            return entry.Path.Value;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 只删除本操作创建的空占位目录。
+    /// 回收路径里若是文件（不是本操作建的占位），一律不动。
+    /// </summary>
+    private static async Task SafeRemovePlaceholderAsync(
+        IFileSystemEndpoint endpoint,
+        RecyclePath recyclePath,
+        CancellationToken ct)
+    {
+        try
+        {
+            var meta = await endpoint.GetRecycleMetadataAsync(recyclePath, ct).ConfigureAwait(false);
+            if (meta is null || meta.Kind != EntryKind.Directory)
+            {
+                return;
+            }
+
+            await endpoint.DeleteRecycleEntryAsync(recyclePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException)
+        {
+            // 占位清理失败不影响正确性：它不会被当成用户文件，只是留在回收区里。
+        }
     }
 
     /// <summary>
@@ -893,6 +1390,24 @@ public sealed class Executor
         }
     }
 
+    /// <summary>删除外部排序的临时段目录（用完即清）。</summary>
+    private static void SafeDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
     private async Task AppendAsync(
         IStateStore journal,
         StateRecordType type,
@@ -901,6 +1416,19 @@ public sealed class Executor
         RelativePath targetPath,
         string side,
         RelativePath? tempPath,
+        CancellationToken ct) =>
+        await AppendAsync(journal, type, taskId, item, targetPath, side, tempPath, item.RecyclePath?.Value, ct)
+            .ConfigureAwait(false);
+
+    private async Task AppendAsync(
+        IStateStore journal,
+        StateRecordType type,
+        string taskId,
+        SyncPlanItem item,
+        RelativePath targetPath,
+        string side,
+        RelativePath? tempPath,
+        string? recyclePath,
         CancellationToken ct)
     {
         var payload = new OperationJournalPayload
@@ -911,7 +1439,7 @@ public sealed class Executor
             TempPath = tempPath?.Value,
             ExpectedHash = item.ExpectedSourceFingerprint?.Value,
             ExpectedLength = item.ExpectedLength,
-            RecyclePath = item.RecyclePath?.Value,
+            RecyclePath = recyclePath ?? item.RecyclePath?.Value,
             Side = side,
         };
 
@@ -919,7 +1447,7 @@ public sealed class Executor
         await journal.AppendAsync(type, taskId, bytes, ct).ConfigureAwait(false);
     }
 
-    private ScanEntry Tombstone(SyncPlanItem item, string side) => new()
+    private static ScanEntry Tombstone(SyncPlanItem item, string side) => new()
     {
         Path = item.RelativePath,
         Kind = EntryKind.File,
@@ -930,30 +1458,24 @@ public sealed class Executor
         LastOperationId = item.OperationId,
     };
 
-    private RelativePath RecyclePathOf(RelativePath path, string taskId)
+    /// <summary>目录基线墓碑（目录没有内容指纹）。</summary>
+    private static ScanEntry DirectoryTombstone(SyncPlanItem item) => new()
     {
-        var segments = new List<string> { _options.TrashDirectoryName };
+        Path = item.RelativePath,
+        Kind = EntryKind.Directory,
+        Length = 0,
+        LastWriteTimeUtc = DateTimeOffset.UtcNow,
+        Attributes = FileAttributes.Directory,
+        IsTombstone = true,
+        LastOperationId = item.OperationId,
+    };
 
-        if (_options.IsolateRecycleByTask)
-        {
-            segments.Add(SanitizeSegment(taskId));
-        }
-
-        segments.AddRange(path.Segments);
-        return RelativePath.FromSegments(segments);
-    }
-
-    private static string SanitizeSegment(string value)
-    {
-        var builder = new System.Text.StringBuilder(value.Length);
-
-        foreach (var c in value)
-        {
-            builder.Append(char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_');
-        }
-
-        return builder.Length == 0 ? "task" : builder.ToString();
-    }
+    /// <summary>
+    /// 回收位置：<c>&lt;yyyyMMdd&gt;/&lt;OperationId&gt;/&lt;原名&gt;</c>。
+    /// 计划里已经写了回收位置时以计划为准（保证重放时位置不变）。
+    /// </summary>
+    private static RecyclePath RecyclePathOf(RelativePath path, string operationId) =>
+        RecyclePath.ForOperation(DateTimeOffset.UtcNow, operationId, path.Name);
 
     private static ExecutionItemResult Failed(SyncPlanItem item, EndpointErrorKind kind, string message) => new()
     {

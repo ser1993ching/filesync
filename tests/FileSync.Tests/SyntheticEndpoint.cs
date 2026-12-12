@@ -113,8 +113,28 @@ public sealed class SyntheticEndpoint : IFileSystemEndpoint
     public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
         throw new NotSupportedException();
 
-    public ValueTask MoveToRecycleAsync(RelativePath source, RelativePath recyclePath, CancellationToken ct) =>
+    public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct) =>
         throw new NotSupportedException();
+
+    public ValueTask<MoveResult> MoveFromRecycleAsync(RecyclePath recyclePath, RelativePath target, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public string RecycleRootPath => string.Empty;
 
     public ValueTask DeleteAsync(RelativePath path, CancellationToken ct) =>
         throw new NotSupportedException();

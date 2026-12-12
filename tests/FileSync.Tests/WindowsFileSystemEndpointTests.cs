@@ -18,6 +18,7 @@ namespace FileSync.Tests;
 public sealed class WindowsFileSystemEndpointTests : IDisposable
 {
     private readonly string _root;
+    private readonly string _stateRoot;
     private readonly WindowsFileSystemEndpoint _endpoint;
 
     public WindowsFileSystemEndpointTests()
@@ -25,28 +26,35 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         _root = Path.Combine(Path.GetTempPath(), "filesync-endpoint-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
 
+        // 任务数据目录必须在同步 root 之外（F15）：回收区就落在这里。
+        _stateRoot = Path.Combine(Path.GetTempPath(), "filesync-state-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_stateRoot);
+
         Directory.CreateDirectory(Path.Combine(_root, "sub"));
         File.WriteAllText(Path.Combine(_root, "a.txt"), "alpha");
         File.WriteAllText(Path.Combine(_root, "b.txt"), "bravo");
         File.WriteAllText(Path.Combine(_root, "sub", "c.txt"), "charlie");
 
-        _endpoint = WindowsFileSystemEndpoint.CreateProbed(_root);
+        _endpoint = WindowsFileSystemEndpoint.CreateProbed(_root, stateRootPath: _stateRoot);
     }
 
     public void Dispose()
     {
-        try
+        foreach (var directory in new[] { _root, _stateRoot })
         {
-            if (Directory.Exists(_root))
+            try
             {
-                Directory.Delete(_root, recursive: true);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
             }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
@@ -235,7 +243,7 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
             {
                 TemporaryPath = temporary.Path,
                 TargetPath = RelativePath.Parse("a.txt"),
-                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                RecyclePath = Recycle("a.txt"),
                 ExpectedLength = content.Length,
                 ExpectedFullHash = expectedHash,
             },
@@ -243,7 +251,7 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
 
         Assert.True(result.Succeeded, result.ErrorMessage);
         Assert.Equal("new-content", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
-        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, ".recycle", "a.txt")));
+        Assert.Equal("alpha", await File.ReadAllTextAsync(RecycleAbsolute("a.txt")));
     }
 
     [Fact]
@@ -258,7 +266,7 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
             {
                 TemporaryPath = temporary.Path,
                 TargetPath = RelativePath.Parse("a.txt"),
-                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                RecyclePath = Recycle("a.txt"),
                 ExpectedLength = content.Length,
                 ExpectedFullHash = new string('0', 64),
             },
@@ -267,7 +275,7 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         Assert.False(result.Succeeded);
         Assert.Equal(EndpointErrorKind.PermanentIo, result.ErrorKind);
         Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
-        Assert.False(Directory.Exists(Path.Combine(_root, ".recycle")));
+        Assert.False(Directory.Exists(RecycleRootAbsolute()));
     }
 
     [Fact]
@@ -297,8 +305,9 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
     [Fact]
     public async Task Commit_When_Recycle_Location_Unusable_Keeps_Target_And_Reports_Classified_Error()
     {
-        // ".recycle" 是一个普通文件，回收区建不出来：旧版本必须留在原处，错误必须分类。
-        File.WriteAllText(Path.Combine(_root, ".recycle"), "not-a-directory");
+        // 回收区根被一个普通文件占住：旧版本必须留在原处，错误必须分类。
+        Directory.CreateDirectory(Path.Combine(_stateRoot, "recycle"));
+        File.WriteAllText(Path.Combine(_stateRoot, "recycle", "20260101"), "not-a-directory");
 
         var content = Encoding.UTF8.GetBytes("new-content");
         var temporary = await CreateTemporaryAsync(content);
@@ -310,7 +319,7 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
             {
                 TemporaryPath = temporary.Path,
                 TargetPath = RelativePath.Parse("a.txt"),
-                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                RecyclePath = Recycle("a.txt"),
                 ExpectedLength = content.Length,
                 ExpectedFullHash = expectedHash,
             },
@@ -326,11 +335,11 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
     {
         await _endpoint.MoveToRecycleAsync(
             RelativePath.Parse("b.txt"),
-            RelativePath.Parse(".recycle/b.txt"),
+            Recycle("b.txt"),
             CancellationToken.None);
 
         Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
-        Assert.Equal("bravo", await File.ReadAllTextAsync(Path.Combine(_root, ".recycle", "b.txt")));
+        Assert.Equal("bravo", await File.ReadAllTextAsync(RecycleAbsolute("b.txt")));
     }
 
     [Fact]
@@ -339,6 +348,108 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         await _endpoint.DeleteAsync(RelativePath.Parse("b.txt"), CancellationToken.None);
 
         Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
+    }
+
+    // ---------------------------------------------------------------- 回收区原语
+
+    [Fact]
+    public async Task RecycleArea_MovesFileIntoDateOperationNameLayout()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        // <state>/recycle/<yyyyMMdd>/<OperationId>/<原名>
+        Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
+        Assert.True(File.Exists(RecycleAbsolute("b.txt")));
+        Assert.Equal("bravo", await File.ReadAllTextAsync(RecycleAbsolute("b.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_EnumeratesEntriesWithOperationAndAge()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        var entries = new List<RecycleEntry>();
+        await foreach (var entry in _endpoint.EnumerateRecycleAsync(CancellationToken.None))
+        {
+            entries.Add(entry);
+        }
+
+        var single = Assert.Single(entries);
+        Assert.Equal("op-recycle-0001", single.OperationId);
+        Assert.Equal("b.txt", single.Path.OriginalName);
+        Assert.Equal(EntryKind.File, single.Kind);
+        Assert.Equal(5, single.Length);
+    }
+
+    [Fact]
+    public async Task RecycleArea_MovesFileBackToEndpoint()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        var result = await _endpoint.MoveFromRecycleAsync(Recycle("b.txt"), RelativePath.Parse("b.txt"), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.True(File.Exists(Path.Combine(_root, "b.txt")));
+        Assert.False(File.Exists(RecycleAbsolute("b.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeleteEmptyDirectoryRefusesNonEmptyDirectory()
+    {
+        // “仅空目录”语义：非空目录必须被拒绝，且内容不受影响。
+        Directory.CreateDirectory(Path.Combine(_root, "non-empty"));
+        File.WriteAllText(Path.Combine(_root, "non-empty", "keep.txt"), "keep");
+
+        var exception = await Assert.ThrowsAsync<EndpointException>(
+            async () => await _endpoint.DeleteEmptyDirectoryAsync(RelativePath.Parse("non-empty"), CancellationToken.None));
+
+        Assert.Equal(EndpointErrorKind.PermanentIo, exception.Kind);
+        Assert.True(Directory.Exists(Path.Combine(_root, "non-empty")));
+        Assert.True(File.Exists(Path.Combine(_root, "non-empty", "keep.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeleteEmptyDirectoryRemovesOnlyEmptyDirectory()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "truly-empty"));
+
+        await _endpoint.DeleteEmptyDirectoryAsync(RelativePath.Parse("truly-empty"), CancellationToken.None);
+
+        Assert.False(Directory.Exists(Path.Combine(_root, "truly-empty")));
+
+        // 其他内容不受影响。
+        Assert.True(File.Exists(Path.Combine(_root, "a.txt")));
+        Assert.True(Directory.Exists(Path.Combine(_root, "sub")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_CreatesPlaceholderIdempotently()
+    {
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+
+        Assert.True(Directory.Exists(RecycleAbsolute("sub")));
+
+        var metadata = await _endpoint.GetRecycleMetadataAsync(Recycle("sub"), CancellationToken.None);
+        Assert.NotNull(metadata);
+        Assert.Equal(EntryKind.Directory, metadata!.Kind);
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeletesOnlyEmptyPlaceholder()
+    {
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+
+        await _endpoint.DeleteRecycleEntryAsync(Recycle("sub"), CancellationToken.None);
+
+        Assert.False(Directory.Exists(RecycleAbsolute("sub")));
+    }
+
+    [Fact]
+    public void Descriptor_DeclaresEmptyDirectoryRecycleCapability()
+    {
+        Assert.True(_endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.EmptyDirectoryRecycle));
+        Assert.False(string.IsNullOrEmpty(_endpoint.RecycleRootPath));
     }
 
     [Fact]
@@ -387,4 +498,18 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
 
     private string Absolute(RelativePath relative) =>
         Path.Combine(_root, relative.Value.Replace('/', Path.DirectorySeparatorChar));
+
+    /// <summary>回收区路径（回收区命名空间）。</summary>
+    private static RecyclePath Recycle(string originalName) =>
+        RecyclePath.ForOperation(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), "op-recycle-0001", originalName);
+
+    /// <summary>回收区根目录的绝对路径。</summary>
+    private string RecycleRootAbsolute() => Path.Combine(_stateRoot, "recycle");
+
+    /// <summary>回收区条目的绝对路径。</summary>
+    private string RecycleAbsolute(string originalName) => Path.Combine(
+        RecycleRootAbsolute(),
+        "20260101",
+        "op-recycle-0001",
+        originalName);
 }

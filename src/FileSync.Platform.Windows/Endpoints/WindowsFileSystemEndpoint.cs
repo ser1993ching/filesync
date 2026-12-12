@@ -39,13 +39,29 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     /// <summary>
     /// 探测能力并构造端点。能力档案来自真实探测，未探测的能力按保守（不保证原子）处理。
     /// </summary>
-    public static WindowsFileSystemEndpoint CreateProbed(string rootPath, bool resolveFileIds = false)
+    /// <summary>
+    /// 探测并构造端点。
+    ///
+    /// <paramref name="stateRootPath"/>：任务数据目录（回收区位于其下）。
+    /// 传入时会做 F15 校验：数据目录不得落在同步 root 内（或反之），否则拒绝运行。
+    /// </summary>
+    public static WindowsFileSystemEndpoint CreateProbed(
+        string rootPath,
+        bool resolveFileIds = false,
+        string? stateRootPath = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(rootPath);
 
         var probe = new EndpointCapabilityProbe(rootPath);
         var report = probe.Probe();
         var descriptor = BuildDescriptor(report);
+
+        if (!string.IsNullOrEmpty(stateRootPath))
+        {
+            // F15：任务数据目录误放在同步 root 内必须拒绝运行。
+            StateRootGuard.EnsureNotOverlapping(stateRootPath, report.ProbeRoot);
+            descriptor = descriptor with { StateRootPath = Path.GetFullPath(stateRootPath) };
+        }
 
         return new WindowsFileSystemEndpoint(descriptor, resolveFileIds);
     }
@@ -539,12 +555,39 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
     // ---------------------------------------------------------------- 回收区与删除
 
-    public async ValueTask MoveToRecycleAsync(RelativePath source, RelativePath recyclePath, CancellationToken ct)
+    /// <summary>
+    /// 回收区根目录（<c>&lt;state&gt;/recycle</c>）。
+    /// 未配置任务数据目录时为空字符串：端点不具备回收语义，破坏性动作必须被拒绝。
+    /// </summary>
+    public string RecycleRootPath => string.IsNullOrEmpty(Descriptor.StateRootPath)
+        ? string.Empty
+        : Path.Combine(Descriptor.StateRootPath, ReservedPaths.RecycleDirectoryName);
+
+    /// <summary>把回收区路径解析为系统绝对路径。</summary>
+    private string ResolveRecycle(RecyclePath path)
+    {
+        if (string.IsNullOrEmpty(RecycleRootPath))
+        {
+            throw new EndpointException(
+                EndpointErrorKind.UnsupportedCapability,
+                "端点未配置回收区（任务数据目录），拒绝回收操作。",
+                RelativePath.Root);
+        }
+
+        return Path.Combine(
+            RecycleRootPath,
+            path.Value.Replace(RelativePath.Separator, Path.DirectorySeparatorChar));
+    }
+
+    public async ValueTask<MoveResult> MoveToRecycleAsync(
+        RelativePath source,
+        RecyclePath recyclePath,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         var sourceAbsolute = Resolve(source);
-        var recycleAbsolute = Resolve(recyclePath);
+        var recycleAbsolute = ResolveRecycle(recyclePath);
 
         try
         {
@@ -555,12 +598,287 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
             }
 
             // 移动而不是删除：旧版本必须可恢复。
+            // 同卷时这是一次改名；跨卷会退化成复制 + 删除，因此调用方必须保证同卷。
             File.Move(sourceAbsolute, recycleAbsolute);
             await Task.CompletedTask;
+            return new MoveResult { Succeeded = true, UsedAtomicReplace = false };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw Translate(ex, source);
+        }
+    }
+
+    public async ValueTask<MoveResult> MoveFromRecycleAsync(
+        RecyclePath recyclePath,
+        RelativePath target,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var recycleAbsolute = ResolveRecycle(recyclePath);
+        var targetAbsolute = Resolve(target);
+
+        try
+        {
+            if (!File.Exists(recycleAbsolute))
+            {
+                return FailedMove(EndpointErrorKind.NotFound, $"回收区里找不到旧版本：{recyclePath}");
+            }
+
+            if (File.Exists(targetAbsolute))
+            {
+                // 正式路径已被别人占用：不得覆盖。
+                return FailedMove(EndpointErrorKind.PermanentIo, "正式路径已被占用，拒绝覆盖。");
+            }
+
+            var directory = Path.GetDirectoryName(targetAbsolute);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            File.Move(recycleAbsolute, targetAbsolute);
+            await Task.CompletedTask;
+            return new MoveResult { Succeeded = true, UsedAtomicReplace = false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, target);
+        }
+    }
+
+    public ValueTask<FileMetadata?> GetRecycleMetadataAsync(
+        RecyclePath recyclePath,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = ResolveRecycle(recyclePath);
+
+        try
+        {
+            if (File.Exists(absolute))
+            {
+                var info = new FileInfo(absolute);
+                return new ValueTask<FileMetadata?>(new FileMetadata
+                {
+                    Path = RelativePath.Root,
+                    Kind = EntryKind.File,
+                    Length = info.Length,
+                    LastWriteTimeUtc = info.LastWriteTimeUtc,
+                    Attributes = info.Attributes,
+                    FileId = _resolveFileIds ? TryGetFileId(absolute) : null,
+                });
+            }
+
+            if (Directory.Exists(absolute))
+            {
+                return new ValueTask<FileMetadata?>(new FileMetadata
+                {
+                    Path = RelativePath.Root,
+                    Kind = EntryKind.Directory,
+                    Length = 0,
+                    LastWriteTimeUtc = Directory.GetLastWriteTimeUtc(absolute),
+                    Attributes = FileAttributes.Directory,
+                    FileId = null,
+                });
+            }
+
+            return new ValueTask<FileMetadata?>((FileMetadata?)null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, RelativePath.Root);
+        }
+    }
+
+    public async ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = ResolveRecycle(recyclePath);
+
+        try
+        {
+            if (Directory.Exists(absolute))
+            {
+                // 幂等：已存在且为空目录视为成功。
+                if (Directory.EnumerateFileSystemEntries(absolute).GetEnumerator().MoveNext())
+                {
+                    throw new EndpointException(
+                        EndpointErrorKind.PermanentIo,
+                        $"回收占位目录已存在且非空：{recyclePath}",
+                        RelativePath.Root);
+                }
+
+                return;
+            }
+
+            if (File.Exists(absolute))
+            {
+                throw new EndpointException(
+                    EndpointErrorKind.PermanentIo,
+                    $"回收占位路径已被文件占用：{recyclePath}",
+                    RelativePath.Root);
+            }
+
+            var directory = Path.GetDirectoryName(absolute);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            Directory.CreateDirectory(absolute);
+            await Task.CompletedTask;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, RelativePath.Root);
+        }
+    }
+
+    public async ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = Resolve(path);
+
+        try
+        {
+            if (!Directory.Exists(absolute))
+            {
+                throw new EndpointException(
+                    EndpointErrorKind.NotFound,
+                    $"目录不存在：{path}",
+                    path);
+            }
+
+            // 非递归删除：目录非空时系统直接失败，源目录内容不会被移动、也不会被删除。
+            Directory.Delete(absolute, recursive: false);
+            await Task.CompletedTask;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+    }
+
+    public async ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = ResolveRecycle(recyclePath);
+
+        try
+        {
+            if (File.Exists(absolute))
+            {
+                File.Delete(absolute);
+            }
+            else if (Directory.Exists(absolute))
+            {
+                // 只允许删除空占位目录，绝不递归。
+                Directory.Delete(absolute, recursive: false);
+            }
+
+            await Task.CompletedTask;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, RelativePath.Root);
+        }
+    }
+
+    public async IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(RecycleRootPath) || !Directory.Exists(RecycleRootPath))
+        {
+            yield break;
+        }
+
+        // 结构：<recycle>/<yyyyMMdd>/<OperationId>/<原名>
+        // 必须按「由旧到新」返回（日期分桶是 yyyyMMdd，字典序即时间序），
+        // 保留策略的“最旧优先”清理依赖这个顺序。
+        var buckets = new List<string>();
+        try
+        {
+            buckets.AddRange(Directory.EnumerateDirectories(RecycleRootPath));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, RelativePath.Root);
+        }
+
+        buckets.Sort(StringComparer.Ordinal);
+
+        foreach (var bucket in buckets)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var dateBucket = Path.GetFileName(bucket);
+            string[] operationDirectories;
+            try
+            {
+                operationDirectories = Directory.GetDirectories(bucket);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw Translate(ex, RelativePath.Root);
+            }
+
+            foreach (var operationDirectory in operationDirectories)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var operationId = Path.GetFileName(operationDirectory);
+                string[] entries;
+                try
+                {
+                    entries = Directory.GetFileSystemEntries(operationDirectory);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw Translate(ex, RelativePath.Root);
+                }
+
+                foreach (var entry in entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    var name = Path.GetFileName(entry);
+                    if (!RecyclePath.TryCreate(dateBucket, operationId, name, out _, out _))
+                    {
+                        // 不是本工具的命名（可能被用户改过）：跳过，不得猜测。
+                        continue;
+                    }
+
+                    var recyclePath = RecyclePath.Create(dateBucket, operationId, name);
+                    var isDirectory = Directory.Exists(entry);
+
+                    yield return new RecycleEntry
+                    {
+                        Path = recyclePath,
+                        Kind = isDirectory ? EntryKind.Directory : EntryKind.File,
+                        Length = isDirectory ? 0 : new FileInfo(entry).Length,
+                        CreatedAtUtc = isDirectory
+                            ? Directory.GetLastWriteTimeUtc(entry)
+                            : File.GetLastWriteTimeUtc(entry),
+                        OperationId = operationId,
+                    };
+
+                    await Task.CompletedTask;
+                }
+            }
         }
     }
 
