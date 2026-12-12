@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Engine.State;
