@@ -14,6 +14,12 @@ namespace FileSync.Tests;
 /// 判据：扫描完成后**存活**托管堆不得随文件数线性增长。
 /// 测量用合成端点，避免端点自身的条目占用污染结果。
 /// </summary>
+[CollectionDefinition("MemorySensitive", DisableParallelization = true)]
+public sealed class MemorySensitiveCollection
+{
+}
+
+[Collection("MemorySensitive")]
 public sealed class ScannerMemoryTests : IDisposable
 {
     private readonly string _state = Path.Combine(Path.GetTempPath(), "filesync-mem-" + Guid.NewGuid().ToString("N"));
