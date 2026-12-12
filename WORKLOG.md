@@ -10,8 +10,8 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡（扩展为目录同步计划与创建事务）/ 1-5 ⬜（空目录回收）/ 1-6 ⬜（目录操作恢复）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（目录同步设计文档已提交，CI 待跑）；Draft PR #3，尚未合并。
-- 最近一次完成的 CI #128（提交 `ccfa9e3`）：Build 0 警告 / 0 错误；Test **261 项 = 254 通过 / 0 失败 / 7 跳过**；Format Verify 通过；独立 Architecture Gate **23/23 通过**。新增目录同步设计及任务计划提交尚未完成 CI，不能沿用 #128 作为新提交门禁结果。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（已提交目录专用判定、创建计划/端点/Journal/Base 首批代码；最新代码提交 CI 待跑）；Draft PR #3，尚未合并。
+- 目录设计文档提交 `ffed046` 的 CI #134（run `48948488238`）第 2 次运行已完成并成功：`build-and-test` 与 `architecture-gate` 均通过。该结果仅覆盖目录代码实现前的文档基线；当前目录代码最新提交尚待 CI。
 
 ## 2. 断点：目录同步需求已确认，按设计实施
 
@@ -34,7 +34,7 @@
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
-| 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录同步设计已提交 | CI #128 是上一个代码基线；目录实现尚未开始 |
+| 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录判定/创建事务首批实现已提交 | 当前代码提交待 CI；目录删除/恢复未实现 |
 | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
@@ -182,4 +182,18 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 新增 `docs/目录同步与事务语义.md`（提交 `c03af8a`），定义目录三方判定、无指纹目录 Base、创建/删除顺序、类型冲突子树隔离、仅空目录回收、Journal 与恢复协议、测试矩阵。
 - 更新 `docs/任务计划.md`（提交 `c2b7336`）：T1.4 扩展目录专用判定/计划格式/创建事务；T1.5 加入仅空目录回收与后序删除；T1.6 加入目录崩溃恢复；T1.9 加入本地端到端目录树测试。
 - 关键安全决策：目录不伪造内容哈希；非空目录绝不递归删除或整体移动；文件/目录类型冲突阻断冲突子树；文件先于目录、子目录先于父目录；目录删除需完整扫描且仅空目录。
-- 代码实现尚未开始。目录文档提交后的 CI 需完成，之后按 T1.4 顺序实现；PR #3 继续保持 Draft，不合并 main。
+- 首批代码已提交：目录独立三方判定、空目录双向创建决策、目录/文件类型冲突子树隔离、计划动作、端点 CreateDirectory、Journal 创建事务与 Directory Base。当前 CI 待验证；目录删除仍未进入可执行计划，回收与崩溃恢复分别留在 T1.5/T1.6。
+
+
+## 12. 2026-12-12：T1.4 首批目录同步代码
+
+- CI #134（run `48948488238`）针对文档提交 `ffed046` 的第 2 次运行已成功：Build/Test 与 Architecture Gate 均通过。首次运行中的内存门禁失败没有被隐去；重跑成功后才确认该文档提交门禁通过。
+- 已提交目录判定与执行代码（当前最新提交：`426746b`，CI 待跑）：
+  - `SyncDecision` 追加目录创建/接纳/删除候选枚举值，既有枚举值不变。
+  - Reconciler 将目录作为独立节点处理：目录无指纹；两侧都有目录时接纳 Directory Base；单侧新增目录产生对端创建决策；Base 目录单侧缺失产生删除候选；缺失观察不完整时返回 Unknown。
+  - 文件/目录同路径冲突后，将该路径的整个后代子树标为 Unknown，避免子项独立写入。
+  - Plan action 追加 `CreateDirectory`；Planner 持久化目录创建动作并执行单向方向限制；PlanFormat 使用既有 byte 动作字段，新增枚举值追加在末尾。
+  - `IFileSystemEndpoint` 增加幂等 `CreateDirectoryAsync`；Windows 与 FakeEndpoint 实现；SyntheticEndpoint 按其测试用途显式不支持该操作。
+  - Executor 目录创建按 Prepared → Create → Verify → Completed → BaselineUpdated 顺序写 Journal；创建成功后仅写入 Kind=Directory、Length=0、无 FullHash 的 Base 条目。目录 Base 接纳时复核两端仍为目录。
+  - 新增 Reconciler、Planner、Executor 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、计划往返/方向限制、创建 Journal/Base 与同路径文件保护。
+- **尚未完成 / 尚未验证**：当前代码提交 CI 尚未完成；本环境没有运行本地 Windows .NET 8 构建，不能声称 Build/Test/Format 已通过。PlanFormat 旧版本兼容性仍需专门测试；BaseStore 同路径类型冲突门禁仍需补充；目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
