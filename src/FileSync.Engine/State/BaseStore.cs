@@ -92,6 +92,7 @@ public sealed class BaseStore
 
         try
         {
+            RelativePath? lastWrittenPath = null;
             var hasExisting = existingEnumerator is not null
                 && await existingEnumerator.MoveNextAsync().ConfigureAwait(false);
             var hasChange = await changeEnumerator.MoveNextAsync().ConfigureAwait(false);
@@ -127,6 +128,14 @@ public sealed class BaseStore
 
                 if (kept is not null)
                 {
+                    if (lastWrittenPath is { } previous
+                        && PathOrder.Compare(previous, kept.Path, _comparison) >= 0)
+                    {
+                        throw new InvalidDataException(
+                            $"Base 变更必须按路径严格递增：{previous} → {kept.Path}。");
+                    }
+
+                    lastWrittenPath = kept.Path;
                     await writer.WriteAsync(kept, ct).ConfigureAwait(false);
                 }
             }
