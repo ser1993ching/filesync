@@ -22,6 +22,9 @@ public interface IFileSystemEndpoint
 
     ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct);
 
+    /// <summary>幂等创建目录；已存在目录视为成功，文件同路径必须报类型冲突。</summary>
+    ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct);
+
     ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct);
 
     /// <summary>
