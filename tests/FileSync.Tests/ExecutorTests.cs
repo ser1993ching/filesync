@@ -6,6 +6,7 @@ using FileSync.Abstractions.Tasks;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
+using FileSync.Engine.State;
 
 namespace FileSync.Tests;
 
