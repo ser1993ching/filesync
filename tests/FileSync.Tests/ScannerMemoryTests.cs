@@ -112,6 +112,13 @@ public sealed class ScannerMemoryTests : IDisposable
     [Fact]
     public async Task Reconcile_Memory_Does_Not_Grow_With_File_Count()
     {
+        // 先预热 JIT 与首次使用的运行时缓存，避免把一次性初始化内存计入规模增长。
+        // 预热不参与采样；正式测量仍使用 1 万 / 10 万文件，2 MiB 增长门槛不变。
+        await MeasureReconcileRetainedHeapAsync(10, 10);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
         // 三方 merge-walk 只保留三路的当前条目，内存占用必须与文件数无关。
         var small = await MeasureReconcileRetainedHeapAsync(100, 100);
         var large = await MeasureReconcileRetainedHeapAsync(200, 500);
