@@ -202,6 +202,36 @@ public sealed class ExecutorTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteCopy_RejectsShortReadAndDeletesTemporaryFile()
+    {
+        var planPath = NewPlanPath();
+        var content = "long source payload"u8.ToArray();
+        var source = new FakeEndpoint { ShortReadLimit = 4 }.AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var item = CopyItem(content, targetExpectedToExist: false);
+        var temporaryPath = TemporaryFileNaming.CreatePath(item.RelativePath, item.OperationId);
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.False(target.FileExists(temporaryPath.Value));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationTempFlushed);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {
         OperationId = "op-executor-test-0001",
