@@ -188,6 +188,116 @@ public sealed class BaseStoreTests
         }
     }
 
+    [Fact]
+    public async Task WriteAsync_PreservesDirectoryBaseWithoutFingerprint()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+        var directory = Directory("empty/nested", "op-directory");
+
+        try
+        {
+            await store.WriteAsync(Many(directory), CancellationToken.None);
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal(EntryKind.Directory, actual.Kind);
+            Assert.Equal(0, actual.Length);
+            Assert.Null(actual.FullHash);
+            Assert.False(actual.HasFullHash);
+            Assert.Equal("op-directory", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, null)]
+    [InlineData(0, "not-a-directory-fingerprint")]
+    public async Task WriteAsync_RejectsDirectoryWithLengthOrFingerprint(long length, string? fullHash)
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+
+        try
+        {
+            await store.WriteAsync(Many(Entry("stable.txt", 5, "stable")), CancellationToken.None);
+
+            var invalidDirectory = Directory("invalid", "op-invalid") with
+            {
+                Length = length,
+                FullHash = fullHash,
+            };
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.WriteAsync(Many(invalidDirectory), CancellationToken.None));
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal("stable.txt", actual.Path.Value);
+            Assert.Equal("stable", actual.LastOperationId);
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_RejectsDirectoryToFileTypeChangeWhileBaseEntryIsActive()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+
+        try
+        {
+            await store.WriteAsync(Many(Directory("same", "directory")), CancellationToken.None);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.WriteAsync(Many(Entry("same", 4, "file")), CancellationToken.None));
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal(EntryKind.Directory, actual.Kind);
+            Assert.Null(actual.FullHash);
+            Assert.Equal("directory", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_AllowsPathKindReuseAfterDirectoryTombstone()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+        var tombstone = Directory("reused", "directory-deleted") with { IsTombstone = true };
+
+        try
+        {
+            await store.WriteAsync(Many(Directory("reused", "directory-created")), CancellationToken.None);
+            await store.WriteAsync(Many(tombstone), CancellationToken.None);
+
+            var deleted = Assert.Single(await ReadAllAsync(store));
+            Assert.True(deleted.IsTombstone);
+            Assert.Equal(EntryKind.Directory, deleted.Kind);
+            Assert.Null(deleted.FullHash);
+
+            await store.WriteAsync(Many(Entry("reused", 12, "file-created")), CancellationToken.None);
+
+            var recreated = Assert.Single(await ReadAllAsync(store));
+            Assert.False(recreated.IsTombstone);
+            Assert.Equal(EntryKind.File, recreated.Kind);
+            Assert.Equal("file-created", recreated.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
     private static ScanEntry Entry(string path, long length, string operationId) => new()
     {
         Path = RelativePath.Parse(path),
@@ -196,6 +306,17 @@ public sealed class BaseStoreTests
         LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
         Attributes = FileAttributes.Normal,
         FullHash = new string('a', 64),
+        LastOperationId = operationId,
+    };
+
+    private static ScanEntry Directory(string path, string operationId) => new()
+    {
+        Path = RelativePath.Parse(path),
+        Kind = EntryKind.Directory,
+        Length = 0,
+        LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
+        Attributes = FileAttributes.Directory,
+        FullHash = null,
         LastOperationId = operationId,
     };
 
