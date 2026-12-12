@@ -10,8 +10,8 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡（扩展为目录同步计划与创建事务）/ 1-5 ⬜（空目录回收）/ 1-6 ⬜（目录操作恢复）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（最新代码提交 `f6c123f7bd0adc71ce73e1f34252e312fa8c5787`）；Draft PR #3，尚未合并。
-- 最新代码提交 `f6c123f` 的 CI run `48952986829` 全绿：Build 0 warning / 0 error；Test 292 项（285 passed、7 skipped、0 failed）；Format Verify 与 Architecture Gate 均通过。7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（最新代码提交 `05ace4097a4160b6731741754e55ff4666d39a23`）；Draft PR #3，尚未合并。
+- 最新代码提交 `05ace40` 的 CI run `48953393008` 全绿：Build 0 warning / 0 error；Test 293 项（286 passed、7 skipped、0 failed）；Format Verify 与 Architecture Gate 均通过。7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：目录同步需求已确认，按设计实施
 
@@ -23,7 +23,7 @@
 4. T1.9：本地端到端覆盖空目录、嵌套空目录、双向创建/删除、非空保护和类型冲突。
 5. 目录删除不得在 T1.5/T1.6 完成前宣称支持；不得提前进入 T1.5，T1.4 的目录模型与创建事务门禁先收口。
 
-最新代码门禁见 CI run `48952986829`：292 项测试，285 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Format Verify 与 Architecture Gate 通过。7 项 SMB skip 仍不代表真实商用 NAS 验收。
+最新代码门禁见 CI run `48953393008`：293 项测试，286 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Format Verify 与 Architecture Gate 通过。7 项 SMB skip 仍不代表真实商用 NAS 验收。
 
 ## 3. 里程碑进度
 
@@ -34,7 +34,7 @@
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
-| 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录判定/创建事务、Base 与计划格式边界加固已提交 | `f6c123f` CI 全绿；目录删除/恢复未实现 |
+| 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录判定/创建事务、Base 与计划格式边界加固已提交 | `05ace40` CI 全绿；目录删除/恢复未实现 |
 | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
@@ -225,10 +225,11 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ## 15. 2026-12-12：T1.4 目录 Base 与计划格式边界加固
 
 - 最新代码提交：`f6c123f7bd0adc71ce73e1f34252e312fa8c5787`，分支 `feat/t1-4-plan-execution-tests`；Draft PR #3 保持未合并。
-- CI run `48952986829` 全绿：Build 0 warning / 0 error；Test 292 项（285 passed、7 skipped、0 failed）；Format Verify 通过；Architecture Gate 通过。
+- CI run `48953393008` 全绿：Build 0 warning / 0 error；Test 293 项（286 passed、7 skipped、0 failed）；Format Verify 通过；Architecture Gate 通过。
 - BaseStore 加强 Directory Base 不变量：目录必须为 `Kind=Directory`、`Length=0`、`FullHash=null`；对输入变更和既有 Base 记录逐条验证，非法条目不会被后续同路径记录覆盖掩盖。
 - BaseStore 回归测试覆盖目录无指纹写入、非零长度/非 null（包括空字符串）指纹拒绝、活动目录到文件类型替换拒绝、目录墓碑后同路径新建文件。
 - PlanFormat 解码严格限制在当前记录 payload 内；固定字段/字符串字段截断、尾随未知字节、非 0/1 布尔标记、未知 action/direction/retryClass、空 OperationId/TaskId 均拒绝。新增目录 CreateDirectory / AdoptBase 计划往返测试。
 - Planner 批次等价性测试扩展为混合文件创建、空目录创建与目录 Base 接纳动作，比较不同批次大小生成的计划结果。
+- Executor 目录创建 Journal 测试进一步验证 Prepared 载荷包含 OperationId、路径和目标侧；注入 OperationCompleted 追加失败，验证目标目录虽已创建，但 Base 不推进、Journal 保留 Prepared 记录供 T1.6 恢复器判定。
 - 曾观察到 `ScannerMemoryTests.Reconcile_Memory_Does_Not_Grow_With_File_Count` 在 push workflow 中偶发失败（3.1–3.7 MiB 增长），同一提交的 PR workflow 通过。分析其全进程托管堆采样会受并行测试分配干扰；增加测量预热，并将内存敏感测试集合设为禁止并行。**2 MiB 门槛未放宽**；最新 CI 已通过。
-- **T1.4 仍未收口**：继续检查目录创建事务的故障窗口与 Journal 语义、PlanStore/BaseStore 的边界与批次有界内存；完成 T1.4 DoD 前不进入 T1.5。目录删除依旧不得进入 Planner/Executor；仅空目录回收留在 T1.5，启动恢复器留在 T1.6。
+- **T1.4 仍未收口**：已补充创建后 Completed Journal 追加失败的故障注入测试；仍需审查其余创建事务中断窗口、PlanStore/BaseStore 边界与批次有界内存。T1.6 才实现实际恢复重放；完成 T1.4 DoD 前不进入 T1.5。目录删除依旧不得进入 Planner/Executor；仅空目录回收留在 T1.5，启动恢复器留在 T1.6。
