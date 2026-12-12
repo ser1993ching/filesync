@@ -189,6 +189,14 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public void Decode_RejectsRecordLengthAboveConfiguredMaximum()
+    {
+        var invalidLength = BitConverter.GetBytes(PlanFormat.MaxRecordLength + 1);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(invalidLength, out _));
+    }
+
+    [Fact]
     public void DisposingIncompleteWriter_RemovesTemporaryPlan()
     {
         var path = NewPlanPath();
