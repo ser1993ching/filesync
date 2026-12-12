@@ -10,8 +10,8 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 收口中 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`：`df4f999`；Draft PR #3，尚未合并。
-- 最新代码 CI #120：Build 0 警告 / 0 错误；Test **261 项 = 254 通过 / 0 失败 / 7 跳过**；Format Verify 通过；独立 Architecture Gate **23/23 通过**。7 项跳过依赖 SMB 环境，不代表真实商用 NAS 验收。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（最新代码提交 `df4f999`）；Draft PR #3，尚未合并。
+- 最新 CI #125（文档同步提交，代码基线 `df4f999`）：Build 0 警告 / 0 错误；Test **261 项 = 254 通过 / 0 失败 / 7 跳过**；Format Verify 通过；独立 Architecture Gate **23/23 通过**。7 项跳过依赖 SMB 环境，不代表真实商用 NAS 验收。
 
 ## 2. 断点：下一步做什么（详见 `docs/任务计划.md`）
 
