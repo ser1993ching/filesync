@@ -124,6 +124,13 @@ public readonly struct RecyclePath : IEquatable<RecyclePath>
             return false;
         }
 
+        // 原名必须是**单级**名字：不能带分隔符，否则回收区路径会被撑成多级。
+        if (originalName.Contains('/') || originalName.Contains('\\'))
+        {
+            error = $"原名不得包含路径分隔符：{originalName}";
+            return false;
+        }
+
         var validation = PathValidator.ValidateSegment(originalName);
         if (!validation.IsValid)
         {

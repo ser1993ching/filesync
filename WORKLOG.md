@@ -308,3 +308,23 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   端到端目录树同步（T1.9）、真实 NAS 验收（阶段 2）。
 - 本轮未创建任何临时目录；测试临时文件均由测试自己清理（`%TEMP%` 下的 `filesync-*`）。
 
+## 17. 2026-12-12：T1.5 回收区与版本区（含空目录回收）
+
+> 范围：`docs/任务计划.md` T1.5 七条 DoD。不做 T1.6 恢复器、不做版本区多代保留、不做 UI。
+> 分支：`wip/t1-5-recycle`（本地提交，**未推送**）。
+
+### 17.1 回收区布局与状态目录落位门禁（T1.5-1）
+
+- 新增 `RecyclePath`（Abstractions）：回收区命名空间路径 `<yyyyMMdd>/<OperationId>/<原名>`，
+  与端点根下的相对路径**不是一回事**，混用会串目录。校验：日期桶必须 8 位数字、
+  OperationId 只能字母数字与 `-_`、原名必须是单级合法文件名（拒绝含分隔符）。
+- 新增 `StateRootGuard`（Abstractions）+ `RecycleLayout`（Storage）：
+  回收区落在**任务数据目录**内 `<state>/recycle/...`（与端点同卷、同端点），
+  **不在同步 root 里**（避免被同步到对端、也不污染用户目录视图）。
+- **F15 落地**：任务数据目录与同步 root 任一方向重叠 → `EnsureNotOverlapping` 抛错拒绝运行；
+  `WindowsFileSystemEndpoint.CreateProbed` 传入 state root 时强制校验。
+- 端点新增回收原语：移入 / 移出 / 查询 / 建占位目录 / 非递归删空目录 / 删条目 / 流式枚举。
+- 新增能力标志 `EndpointCapabilities.EmptyDirectoryRecycle`，由能力探测实测：
+  非递归删除空目录成功 + 非空目录被拒且内容不受影响。
+
+

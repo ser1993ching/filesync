@@ -181,6 +181,27 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         return this;
     }
 
+    /// <summary>
+    /// 直接向回收区放一个条目（用于保留策略测试：构造不同年代、不同大小的条目）。
+    /// </summary>
+    public FakeEndpoint AddRecycleEntry(
+        string operationId,
+        string originalName,
+        byte[] content,
+        DateTimeOffset createdAtUtc)
+    {
+        var path = RecyclePath.ForOperation(createdAtUtc, operationId, originalName);
+        RecycleUsedBytes += content.Length;
+        _recycle[path.Value] = new FakeRecycleEntry
+        {
+            Content = content,
+            Kind = EntryKind.File,
+            CreatedAtUtc = createdAtUtc,
+        };
+
+        return this;
+    }
+
     private void EnsureDirectory(string relative)
     {
         var parts = relative.Split('/', StringSplitOptions.RemoveEmptyEntries);

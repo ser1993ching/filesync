@@ -350,6 +350,108 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
     }
 
+    // ---------------------------------------------------------------- 回收区原语
+
+    [Fact]
+    public async Task RecycleArea_MovesFileIntoDateOperationNameLayout()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        // <state>/recycle/<yyyyMMdd>/<OperationId>/<原名>
+        Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
+        Assert.True(File.Exists(RecycleAbsolute("b.txt")));
+        Assert.Equal("bravo", await File.ReadAllTextAsync(RecycleAbsolute("b.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_EnumeratesEntriesWithOperationAndAge()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        var entries = new List<RecycleEntry>();
+        await foreach (var entry in _endpoint.EnumerateRecycleAsync(CancellationToken.None))
+        {
+            entries.Add(entry);
+        }
+
+        var single = Assert.Single(entries);
+        Assert.Equal("op-recycle-0001", single.OperationId);
+        Assert.Equal("b.txt", single.Path.OriginalName);
+        Assert.Equal(EntryKind.File, single.Kind);
+        Assert.Equal(5, single.Length);
+    }
+
+    [Fact]
+    public async Task RecycleArea_MovesFileBackToEndpoint()
+    {
+        await _endpoint.MoveToRecycleAsync(RelativePath.Parse("b.txt"), Recycle("b.txt"), CancellationToken.None);
+
+        var result = await _endpoint.MoveFromRecycleAsync(Recycle("b.txt"), RelativePath.Parse("b.txt"), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.True(File.Exists(Path.Combine(_root, "b.txt")));
+        Assert.False(File.Exists(RecycleAbsolute("b.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeleteEmptyDirectoryRefusesNonEmptyDirectory()
+    {
+        // “仅空目录”语义：非空目录必须被拒绝，且内容不受影响。
+        Directory.CreateDirectory(Path.Combine(_root, "non-empty"));
+        File.WriteAllText(Path.Combine(_root, "non-empty", "keep.txt"), "keep");
+
+        var exception = await Assert.ThrowsAsync<EndpointException>(
+            async () => await _endpoint.DeleteEmptyDirectoryAsync(RelativePath.Parse("non-empty"), CancellationToken.None));
+
+        Assert.Equal(EndpointErrorKind.PermanentIo, exception.Kind);
+        Assert.True(Directory.Exists(Path.Combine(_root, "non-empty")));
+        Assert.True(File.Exists(Path.Combine(_root, "non-empty", "keep.txt")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeleteEmptyDirectoryRemovesOnlyEmptyDirectory()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "truly-empty"));
+
+        await _endpoint.DeleteEmptyDirectoryAsync(RelativePath.Parse("truly-empty"), CancellationToken.None);
+
+        Assert.False(Directory.Exists(Path.Combine(_root, "truly-empty")));
+
+        // 其他内容不受影响。
+        Assert.True(File.Exists(Path.Combine(_root, "a.txt")));
+        Assert.True(Directory.Exists(Path.Combine(_root, "sub")));
+    }
+
+    [Fact]
+    public async Task RecycleArea_CreatesPlaceholderIdempotently()
+    {
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+
+        Assert.True(Directory.Exists(RecycleAbsolute("sub")));
+
+        var metadata = await _endpoint.GetRecycleMetadataAsync(Recycle("sub"), CancellationToken.None);
+        Assert.NotNull(metadata);
+        Assert.Equal(EntryKind.Directory, metadata!.Kind);
+    }
+
+    [Fact]
+    public async Task RecycleArea_DeletesOnlyEmptyPlaceholder()
+    {
+        await _endpoint.CreateRecyclePlaceholderAsync(Recycle("sub"), CancellationToken.None);
+
+        await _endpoint.DeleteRecycleEntryAsync(Recycle("sub"), CancellationToken.None);
+
+        Assert.False(Directory.Exists(RecycleAbsolute("sub")));
+    }
+
+    [Fact]
+    public void Descriptor_DeclaresEmptyDirectoryRecycleCapability()
+    {
+        Assert.True(_endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.EmptyDirectoryRecycle));
+        Assert.False(string.IsNullOrEmpty(_endpoint.RecycleRootPath));
+    }
+
     [Fact]
     public void Descriptor_Reflects_Probed_Capabilities()
     {
