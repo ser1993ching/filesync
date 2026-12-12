@@ -108,6 +108,50 @@ public sealed class BaseStoreTests
         }
     }
 
+    [Fact]
+    public async Task WriteAsync_MergesPathsUsingConfiguredCaseComparison()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path, StringComparison.OrdinalIgnoreCase);
+
+        try
+        {
+            await store.WriteAsync(Many(Entry("File.txt", 1, "old")), CancellationToken.None);
+            await store.WriteAsync(Many(Entry("file.txt", 2, "new")), CancellationToken.None);
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal("file.txt", actual.Path.Value);
+            Assert.Equal(2, actual.Length);
+            Assert.Equal("new", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_CoalescesDuplicateChangesAndKeepsLastValue()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+
+        try
+        {
+            await store.WriteAsync(Many(
+                Entry("same.txt", 1, "first"),
+                Entry("same.txt", 2, "last")), CancellationToken.None);
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal(2, actual.Length);
+            Assert.Equal("last", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
     private static ScanEntry Entry(string path, long length, string operationId) => new()
     {
         Path = RelativePath.Parse(path),
