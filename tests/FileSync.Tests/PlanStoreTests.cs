@@ -281,6 +281,26 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public void Decode_RejectsMissingOperationId()
+    {
+        var item = CreateCopyItem(Guid.NewGuid()) with { OperationId = string.Empty };
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
+    public void Decode_RejectsMissingTaskId()
+    {
+        var item = CreateCopyItem(Guid.NewGuid()) with { TaskId = string.Empty };
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
     public void Decode_RejectsTruncatedRecordPayloadAsInvalidData()
     {
         var buffer = new byte[sizeof(int) + 1];
