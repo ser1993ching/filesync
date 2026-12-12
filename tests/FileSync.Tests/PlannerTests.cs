@@ -114,6 +114,65 @@ public sealed class PlannerTests
     }
 
     [Fact]
+    public async Task Planner_SkipsOverwriteWhenTargetHasNoFullFingerprint()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "existing.txt",
+            SyncDecision.UpdateOnB,
+            a: Existing("a"),
+            b: new SideObservation
+            {
+                Confidence = ObservationConfidence.Complete,
+                Exists = true,
+                Length = 5,
+            },
+            destructive: false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_DeletePlanCapturesExistingTargetFingerprintAndPresence()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "deleted-on-a.txt",
+            SyncDecision.DeleteOnB,
+            a: SideObservation.Missing(ObservationConfidence.Complete),
+            b: Existing("b"),
+            destructive: true);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.DeleteCount);
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.DeleteToRecycle, item.Action);
+            Assert.True(item.TargetExpectedToExist);
+            Assert.Equal(new string('b', 64), item.ExpectedTargetFingerprint?.Value);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
     public async Task Planner_ProducesStableOperationIdsForSameEpochAndInputOrder()
     {
         var firstPath = NewPlanPath();
