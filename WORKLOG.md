@@ -10,7 +10,7 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡（扩展为目录同步计划与创建事务）/ 1-5 ⬜（空目录回收）/ 1-6 ⬜（目录操作恢复）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（已提交目录专用判定、创建计划/端点/Journal/Base 首批代码；最新代码提交 CI 待跑）；Draft PR #3，尚未合并。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（已提交目录专用判定、创建计划/端点/Journal/Base 首批代码；最新代码提交 `530edd8` CI 待跑）；Draft PR #3，尚未合并。
 - 目录设计文档提交 `ffed046` 的 CI #134（run `48948488238`）第 2 次运行已完成并成功：`build-and-test` 与 `architecture-gate` 均通过。该结果仅覆盖目录代码实现前的文档基线；当前目录代码最新提交尚待 CI。
 
 ## 2. 断点：目录同步需求已确认，按设计实施
@@ -188,12 +188,13 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ## 12. 2026-12-12：T1.4 首批目录同步代码
 
 - CI #134（run `48948488238`）针对文档提交 `ffed046` 的第 2 次运行已成功：Build/Test 与 Architecture Gate 均通过。首次运行中的内存门禁失败没有被隐去；重跑成功后才确认该文档提交门禁通过。
-- 已提交目录判定与执行代码（当前最新提交：`426746b`，CI 待跑）：
+- 已提交目录判定与执行代码（当前最新提交：`530edd8`，CI 待跑）：
   - `SyncDecision` 追加目录创建/接纳/删除候选枚举值，既有枚举值不变。
   - Reconciler 将目录作为独立节点处理：目录无指纹；两侧都有目录时接纳 Directory Base；单侧新增目录产生对端创建决策；Base 目录单侧缺失产生删除候选；缺失观察不完整时返回 Unknown。
   - 文件/目录同路径冲突后，将该路径的整个后代子树标为 Unknown，避免子项独立写入。
   - Plan action 追加 `CreateDirectory`；Planner 持久化目录创建动作并执行单向方向限制；PlanFormat 使用既有 byte 动作字段，新增枚举值追加在末尾。
   - `IFileSystemEndpoint` 增加幂等 `CreateDirectoryAsync`；Windows 与 FakeEndpoint 实现；SyntheticEndpoint 按其测试用途显式不支持该操作。
   - Executor 目录创建按 Prepared → Create → Verify → Completed → BaselineUpdated 顺序写 Journal；创建成功后仅写入 Kind=Directory、Length=0、无 FullHash 的 Base 条目。目录 Base 接纳时复核两端仍为目录。
-  - 新增 Reconciler、Planner、Executor 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、计划往返/方向限制、创建 Journal/Base 与同路径文件保护。
+  - BaseStore 拒绝把同一路径的活动 Base 从文件类型改为目录或反向替换；目录类型冲突有回归测试。
+- 新增 Reconciler、Planner、Executor、Windows Endpoint 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、不完整扫描保护、计划往返/方向限制、创建 Journal/Base、幂等创建、同路径文件保护、多级目录元数据与创建。
 - **尚未完成 / 尚未验证**：当前代码提交 CI 尚未完成；本环境没有运行本地 Windows .NET 8 构建，不能声称 Build/Test/Format 已通过。PlanFormat 旧版本兼容性仍需专门测试；BaseStore 同路径类型冲突门禁仍需补充；目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
