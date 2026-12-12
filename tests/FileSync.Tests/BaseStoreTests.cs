@@ -215,6 +215,7 @@ public sealed class BaseStoreTests
     [Theory]
     [InlineData(1, null)]
     [InlineData(0, "not-a-directory-fingerprint")]
+    [InlineData(0, "")]
     public async Task WriteAsync_RejectsDirectoryWithLengthOrFingerprint(long length, string? fullHash)
     {
         var path = NewBasePath();
