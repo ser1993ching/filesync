@@ -27,11 +27,13 @@ public class CommitProtocolTests
 
         using var temporary = await CreateTemporaryAsync(endpoint, "a.txt", "op-1", NewContent);
 
-        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", ".recycle/a.txt", NewContent), CancellationToken.None);
+        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", "a.txt", NewContent), CancellationToken.None);
 
         Assert.True(result.Succeeded, result.ErrorMessage);
         Assert.Equal(NewContent, endpoint.ReadFile("a.txt"));
-        Assert.Equal(OldContent, endpoint.ReadFile(".recycle/a.txt"));
+
+        // 旧版本在回收区里（回收区是独立命名空间，不再是端点根下的路径）。
+        Assert.Equal(OldContent, endpoint.ReadRecycleFile(RecycleOf("a.txt")));
     }
 
     [Fact]
@@ -55,7 +57,7 @@ public class CommitProtocolTests
 
         using var temporary = await CreateTemporaryAsync(endpoint, "a.txt", "op-1", NewContent);
 
-        var request = Request(temporary.Path, "a.txt", ".recycle/a.txt", NewContent) with { ExpectedFullHash = new string('0', 64) };
+        var request = Request(temporary.Path, "a.txt", "a.txt", NewContent) with { ExpectedFullHash = new string('0', 64) };
         var result = await endpoint.CommitAsync(request, CancellationToken.None);
 
         Assert.False(result.Succeeded);
@@ -89,12 +91,14 @@ public class CommitProtocolTests
 
         using var temporary = await CreateTemporaryAsync(endpoint, "a.txt", "op-1", NewContent);
 
-        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", ".recycle/a.txt", NewContent), CancellationToken.None);
+        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", "a.txt", NewContent), CancellationToken.None);
 
         Assert.False(result.Succeeded);
         Assert.True(result.RestoredOldVersion);
         Assert.Equal(OldContent, endpoint.ReadFile("a.txt"));
-        Assert.False(endpoint.FileExists(".recycle/a.txt"));
+
+        // 旧版本已经搬回正式路径，回收区不应再有残留。
+        Assert.False(endpoint.RecycleExists(RecycleOf("a.txt")));
     }
 
     [Fact]
@@ -116,12 +120,14 @@ public class CommitProtocolTests
 
         using var temporary = await CreateTemporaryAsync(endpoint, "a.txt", "op-1", NewContent);
 
-        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", ".recycle/a.txt", NewContent), CancellationToken.None);
+        var result = await endpoint.CommitAsync(Request(temporary.Path, "a.txt", "a.txt", NewContent), CancellationToken.None);
 
         Assert.False(result.Succeeded);
         Assert.False(result.RestoredOldVersion);
         Assert.Equal(Encoding.UTF8.GetBytes("intruder"), endpoint.ReadFile("a.txt"));
-        Assert.Equal(OldContent, endpoint.ReadFile(".recycle/a.txt"));
+
+        // 旧版本留在回收区等待人工处理，不得丢失。
+        Assert.Equal(OldContent, endpoint.ReadRecycleFile(RecycleOf("a.txt")));
     }
 
     [Fact]
@@ -138,7 +144,7 @@ public class CommitProtocolTests
         endpoint.AddFile("a.txt", external);
 
         using var temporary = await CreateTemporaryAsync(endpoint, "a.txt", "op-1", NewContent);
-        var request = Request(temporary.Path, "a.txt", ".recycle/a.txt", NewContent) with
+        var request = Request(temporary.Path, "a.txt", "a.txt", NewContent) with
         {
             ExpectedExistingFileId = before!.FileId,
         };
@@ -202,15 +208,25 @@ public class CommitProtocolTests
         return temporary;
     }
 
-    private static CommitRequest Request(
-        RelativePath temporaryPath,
+    /// <summary>回收区路径（与 <see cref="Request"/> 构造的一致）。</summary>
+    private static RecyclePath RecycleOf(string originalName) => RecyclePath.ForOperation(
+        new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+        "op-commit-0001",
+        originalName);
+
+    private static CommitRequest Request(        RelativePath temporaryPath,
         string target,
-        string? recyclePath,
+        string? recycleOriginalName,
         byte[] content) => new()
         {
             TemporaryPath = temporaryPath,
             TargetPath = RelativePath.Parse(target),
-            RecyclePath = recyclePath is null ? null : RelativePath.Parse(recyclePath),
+            RecyclePath = recycleOriginalName is null
+                ? null
+                : RecyclePath.ForOperation(
+                    new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+                    "op-commit-0001",
+                    recycleOriginalName),
             ExpectedLength = content.Length,
             ExpectedFullHash = ContentDigest.OfStream(new MemoryStream(content)),
         };

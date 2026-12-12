@@ -551,18 +551,21 @@ public sealed class ExecutorTests
     }
 
     [Fact]
-    public async Task ExecuteDeleteDirectory_RefusesWithoutTouchingEndpointOrJournal()
+    public async Task ExecuteDeleteDirectory_RefusesWhenEndpointCannotGuaranteeEmptyDirectorySemantics()
     {
-        // 目录删除在 T1.5 的仅空目录回收能力就绪前不执行：
-        // 不删目录、不写 journal、不推进基线。
+        // 端点不具备“仅空目录”语义时必须拒绝自动删除目录，不得用递归删除降级。
         var planPath = NewPlanPath();
-        var basePath = planPath + ".base";
         var source = new FakeEndpoint();
         var target = new FakeEndpoint().AddDirectory("empty");
+        target.Descriptor = target.Descriptor with
+        {
+            Capabilities = target.Descriptor.Capabilities & ~EndpointCapabilities.EmptyDirectoryRecycle,
+        };
+
         var journal = new RecordingStateStore();
         var item = new SyncPlanItem
         {
-            OperationId = "op-dir-delete-0001",
+            OperationId = "op-dir-delete-no-cap-0001",
             TaskId = "task-1",
             ScanEpochId = Guid.NewGuid(),
             Action = SyncAction.DeleteDirectory,
@@ -576,36 +579,18 @@ public sealed class ExecutorTests
             await WritePlanAsync(planPath, item);
 
             var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
-                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
 
-            Assert.Equal(1, summary.TotalCount);
-            Assert.Equal(0, summary.SucceededCount);
             Assert.Equal(1, summary.FailedCount);
-            Assert.Equal(new[] { "empty" }, summary.FailedPaths);
-            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(0, summary.SucceededCount);
 
-            // 目录必须还在，且不得产生任何 journal 记录（没有“进行中”的删除操作）。
+            // 目录必须还在，且不得产生任何 journal 记录。
             Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
             Assert.Empty(journal.Records);
-
-            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
-            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
-            {
-                entries.Add(entry);
-            }
-
-            Assert.Empty(entries);
         }
         finally
         {
             DeletePlanFiles(planPath);
-            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
-            {
-                if (File.Exists(candidate))
-                {
-                    File.Delete(candidate);
-                }
-            }
         }
     }
 
@@ -821,7 +806,7 @@ public sealed class ExecutorTests
             ExpectedTargetFileId = null,
             ExpectedLength = plannedContent.Length,
             TargetExpectedToExist = true,
-            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-executor-test-0001", "readme.txt"),
         };
 
         try
@@ -890,7 +875,7 @@ public sealed class ExecutorTests
         var item = CopyItem(newContent, targetExpectedToExist: true) with
         {
             ExpectedTargetFingerprint = Fingerprint(oldContent),
-            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-executor-test-0001", "readme.txt"),
         };
 
         try
@@ -1068,6 +1053,9 @@ public sealed class ExecutorTests
             DeletePlanFiles(planPath);
         }
     }
+
+    /// <summary>计划里固定使用的回收日期桶（UTC），保证断言可重复。</summary>
+    private static readonly DateTimeOffset PlanTimestamp = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {

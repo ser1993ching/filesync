@@ -32,6 +32,14 @@ public sealed record ExecutionOptions
     public double MaxDeleteRatio { get; init; } = 0.3;
 
     /// <summary>
+    /// 比例熔断的最小删除条目数。
+    ///
+    /// 删除 1 个文件也是 100%，小规模删除不应被比例熔断拦住；
+    /// 真正的“批量误删”一定同时超过绝对数阈值，这个下限只用来避免误伤小计划。
+    /// </summary>
+    public int MinDeleteItemsForRatio { get; init; } = 10;
+
+    /// <summary>
     /// 用户已确认本次计划的删除规模（解除 FR-05 熔断）。
     /// 默认 false：宁可不删，也不静默删一大片。
     /// </summary>
@@ -300,7 +308,9 @@ public sealed class Executor
             return $"计划删除条目数 {scale.DeleteCount} 超过阈值 {_options.MaxDeleteItems}，拒绝执行并要求确认（FR-05）。";
         }
 
-        if (_options.MaxDeleteRatio > 0 && scale.TotalCount > 0)
+        if (_options.MaxDeleteRatio > 0
+            && scale.DeleteCount >= _options.MinDeleteItemsForRatio
+            && scale.TotalCount > 0)
         {
             var ratio = (double)scale.DeleteCount / scale.TotalCount;
             if (ratio > _options.MaxDeleteRatio)

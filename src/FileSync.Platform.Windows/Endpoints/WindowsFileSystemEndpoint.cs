@@ -39,13 +39,29 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     /// <summary>
     /// 探测能力并构造端点。能力档案来自真实探测，未探测的能力按保守（不保证原子）处理。
     /// </summary>
-    public static WindowsFileSystemEndpoint CreateProbed(string rootPath, bool resolveFileIds = false)
+    /// <summary>
+    /// 探测并构造端点。
+    ///
+    /// <paramref name="stateRootPath"/>：任务数据目录（回收区位于其下）。
+    /// 传入时会做 F15 校验：数据目录不得落在同步 root 内（或反之），否则拒绝运行。
+    /// </summary>
+    public static WindowsFileSystemEndpoint CreateProbed(
+        string rootPath,
+        bool resolveFileIds = false,
+        string? stateRootPath = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(rootPath);
 
         var probe = new EndpointCapabilityProbe(rootPath);
         var report = probe.Probe();
         var descriptor = BuildDescriptor(report);
+
+        if (!string.IsNullOrEmpty(stateRootPath))
+        {
+            // F15：任务数据目录误放在同步 root 内必须拒绝运行。
+            StateRootGuard.EnsureNotOverlapping(stateRootPath, report.ProbeRoot);
+            descriptor = descriptor with { StateRootPath = Path.GetFullPath(stateRootPath) };
+        }
 
         return new WindowsFileSystemEndpoint(descriptor, resolveFileIds);
     }

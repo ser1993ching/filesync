@@ -143,7 +143,7 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         };
     }
 
-    public EndpointDescriptor Descriptor { get; private set; }
+    public EndpointDescriptor Descriptor { get; set; }
 
     /// <summary>最近一次提交的旧版本回收位置。</summary>
     public string? LastRecyclePath { get; private set; }
