@@ -193,7 +193,7 @@ public sealed class ExecutorTests
 
             Assert.Equal(1, summary.FailedCount);
             Assert.Equal(oldContent, target.ReadFile("docs/readme.txt"));
-            Assert.True(target.FileExists(".trash/task-1/docs/readme.txt"));
+            Assert.False(target.FileExists(".trash/task-1/docs/readme.txt"));
             Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationFailed);
         }
         finally
