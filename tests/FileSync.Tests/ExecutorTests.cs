@@ -361,6 +361,150 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCreateDirectory_IsIdempotentAcrossRepeatedPlanExecutions()
+    {
+        // 重复执行同一个计划不得报错：目录已存在时只复核、不重建，基线保持单一目录条目。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty/nested");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-idempotent-run-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+            var executor = new Executor(new ExecutionOptions());
+
+            var first = await executor.ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+            var second = await executor.ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, first.SucceededCount);
+            Assert.Equal(0, first.FailedCount);
+            Assert.Equal(1, second.SucceededCount);
+            Assert.Equal(0, second.FailedCount);
+            Assert.True(second.BaseAdvanced);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, baseline.Kind);
+            Assert.Null(baseline.FullHash);
+            Assert.Equal(0, baseline.Length);
+
+            // 两次执行都走了完整的目录事务顺序。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(record => record.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_JournalPayloadCarriesTheAction()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-action-payload-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            var preparedPayload = JsonSerializer.Deserialize<OperationJournalPayload>(journal.Records[0].Payload.Span);
+            Assert.NotNull(preparedPayload);
+            Assert.Equal("CreateDirectory", preparedPayload.Action);
+            Assert.Equal(item.OperationId, preparedPayload.OperationId);
+            Assert.Equal("empty", preparedPayload.Path);
+            Assert.Equal("b", preparedPayload.Side);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_RejectsSourceThatBecameAFile()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddFile("empty", "not a directory"u8.ToArray());
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-source-type-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(new[] { "empty" }, summary.FailedPaths);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteDeleteDirectory_RefusesWithoutTouchingEndpointOrJournal()
     {
         // 目录删除在 T1.5 的仅空目录回收能力就绪前不执行：

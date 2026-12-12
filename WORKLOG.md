@@ -271,3 +271,13 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 判定流乱序（路径不递增）时，乱序项不进计划并计入人工处理清单，避免写出错序计划。
 - 单向任务的反向目录动作（创建/删除）一律跳过，与文件动作的方向规则一致。
 
+### 16.4 目录创建事务（T1.4-4）
+
+- 目录不走「临时文件 → 提交」：目录没有内容可提交，改为**幂等创建**语义
+  （CREATE_NEW 式：已存在目录视为成功，同路径是文件则报类型冲突），执行顺序固定为
+  Prepared → 创建 → 复核目标仍是目录 → Completed → BaselineUpdated。
+- 幂等性有回归证据：同一个计划连续执行两次都成功，基线里仍然只有一个目录条目。
+- journal 载荷新增 `Action` 字段（`Copy` / `CreateDirectory` / `DeleteDirectory` …），
+  恢复器（T1.6）可据此区分目录操作，不再靠猜。
+- 源端类型变化（目录变成文件）时拒绝创建并保留目标端原状。
+

@@ -143,6 +143,19 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task CreateDirectory_RejectsFileAtSamePath()
+    {
+        // 同一路径已有文件时必须报类型冲突，不得覆盖文件、不得默默失败。
+        var path = RelativePath.Parse("a.txt");
+
+        var exception = await Assert.ThrowsAsync<EndpointException>(
+            async () => await _endpoint.CreateDirectoryAsync(path, CancellationToken.None));
+
+        Assert.Equal(EndpointErrorKind.PermanentIo, exception.Kind);
+        Assert.True(File.Exists(Path.Combine(_root, "a.txt")));
+    }
+
+    [Fact]
     public async Task GetMetadata_Returns_Length_And_FileId()
     {
         var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("a.txt"), CancellationToken.None);
