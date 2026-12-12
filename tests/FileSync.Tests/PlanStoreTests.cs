@@ -124,6 +124,71 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public async Task Reader_RejectsTruncatedFooter()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-truncated",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(CreateCopyItem(Guid.NewGuid()), CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            await using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                stream.SetLength(stream.Length - 3);
+            }
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(path));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
+    public async Task WriterAndReader_RoundTripUnicodeRelativePath()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var item = CreateCopyItem(epoch) with { RelativePath = RelativePath.Parse("资料/年度报告.txt") };
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-unicode",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(item, CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            using var reader = PlanReader.Open(path);
+            var actual = await ReadAllAsync(reader);
+            Assert.Equal("资料/年度报告.txt", Assert.Single(actual).RelativePath.Value);
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
     public void DisposingIncompleteWriter_RemovesTemporaryPlan()
     {
         var path = NewPlanPath();
