@@ -316,12 +316,12 @@ public sealed class Reconciler
         SyncDecision decision,
         string reason,
         bool destructive = false) => new()
-    {
-        Decision = decision,
-        Reason = reason,
-        IsDestructive = destructive,
-        RequiresConflictCopy = false,
-    };
+        {
+            Decision = decision,
+            Reason = reason,
+            IsDestructive = destructive,
+            RequiresConflictCopy = false,
+        };
 
     // ---------------------------------------------------------------- 辅助
 
