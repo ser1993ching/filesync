@@ -354,6 +354,68 @@ public sealed class ExecutorTests
         }
     }
 
+
+    [Fact]
+    public async Task ExecuteCopy_ReportsMissingSourceAsRequiresRescan()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned source"u8.ToArray();
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(plannedContent, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Equal(StateRecordType.OperationPrepared, Assert.Single(journal.Records).Type);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_ClassifiesAccessDeniedAsPermanentFailure()
+    {
+        var planPath = NewPlanPath();
+        var content = "source content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint
+        {
+            WriteFailure = new EndpointException(EndpointErrorKind.AccessDenied, "permission denied"),
+        };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SkippedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {
         OperationId = "op-executor-test-0001",
