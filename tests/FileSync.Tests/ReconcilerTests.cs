@@ -425,7 +425,7 @@ public sealed class ReconcilerTests : IDisposable
 
         Assert.Equal(SyncDecision.CreateDirectoryOnB, decision.Result.Decision);
         Assert.Equal(EntryKind.Directory, decision.A?.Kind);
-        Assert.False(decision.B?.Exists);
+        Assert.False(decision.B?.Exists ?? true);
         Assert.Null(decision.A?.Fingerprint);
     }
 
@@ -452,6 +452,19 @@ public sealed class ReconcilerTests : IDisposable
         Assert.Equal(SyncDecision.DeleteDirectoryOnB, decision.Result.Decision);
         Assert.True(decision.Result.IsDestructive);
         Assert.True(decision.CanDelete);
+    }
+
+    [Fact]
+    public async Task Incomplete_Observation_Does_Not_Produce_Directory_Create_Or_Delete()
+    {
+        var a = await ScanAsync("A", [], complete: false, failedDirectories: ["empty"]);
+        var b = await ScanAsync("B", [Directory("empty")]);
+        var baseline = await WriteIndexAsync("base-incomplete-dir", [Directory("empty")]);
+
+        var decision = await DecideAsync(a, b, baseline, "empty");
+
+        Assert.Equal(SyncDecision.Unknown, decision.Result.Decision);
+        Assert.False(decision.CanDelete);
     }
 
     [Fact]
