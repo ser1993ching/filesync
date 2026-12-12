@@ -131,6 +131,7 @@ public sealed class BaseStore
 
                 while (hasExisting && PathOrder.Compare(existingEnumerator!.Current.Path, path, _comparison) == 0)
                 {
+                    ValidateBaseEntry(existingEnumerator.Current);
                     kept = existingEnumerator.Current;
                     hasExisting = await existingEnumerator.MoveNextAsync().ConfigureAwait(false);
                 }
@@ -138,6 +139,7 @@ public sealed class BaseStore
                 while (hasChange && PathOrder.Compare(changeEnumerator.Current.Path, path, _comparison) == 0)
                 {
                     var incoming = changeEnumerator.Current;
+                    ValidateBaseEntry(incoming);
                     if (kept is { IsTombstone: false } && kept.Kind != incoming.Kind)
                     {
                         throw new InvalidDataException(
