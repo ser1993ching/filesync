@@ -228,6 +228,20 @@ public sealed class Planner
                     };
                 }
 
+            case SyncAction.CreateDirectory:
+                {
+                    var source = direction == PlanDirection.ToB ? decision.A : decision.B;
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+
+                    if (source is not { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        || target is not { Exists: false, Confidence: ObservationConfidence.Complete })
+                    {
+                        return null;
+                    }
+
+                    return item;
+                }
+
             case SyncAction.AdoptBase:
                 {
                     var source = decision.A?.Exists == true ? decision.A : decision.B;
@@ -263,6 +277,9 @@ public sealed class Planner
         SyncDecision.AdoptAsBase => (SyncAction.AdoptBase, PlanDirection.None),
         SyncDecision.DeleteBoth => (SyncAction.RemoveBase, PlanDirection.None),
         SyncDecision.KeepBothConflict => (SyncAction.KeepBoth, PlanDirection.ToB),
+        SyncDecision.CreateDirectoryOnB => (SyncAction.CreateDirectory, PlanDirection.ToB),
+        SyncDecision.CreateDirectoryOnA => (SyncAction.CreateDirectory, PlanDirection.ToA),
+        SyncDecision.AdoptDirectoryBase => (SyncAction.AdoptBase, PlanDirection.None),
         _ => null,
     };
 
