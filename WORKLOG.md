@@ -141,3 +141,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - CI 格式门禁同时暴露并修正了既有文件的格式问题（Planner、CommitProtocol、LeaseRaceCommand）。
 - ExecutorTests（8 项）与 BaseStoreTests（6 项）已补入：覆盖 journal 顺序、目标前置条件、不可用端点不生成半成品、提交失败保留旧目标、短读清理、文件身份复核、Base 合并/幂等/墓碑/排序等；另新增源内容在计划后变化时拒绝提交的回归测试（待 CI 验证）。
 - **仍未完成**：Executor 错误分类语义的独立断言；Planner 目录/空目录规则与分批等价测试；PlanStore 记录体截断及执行窗口测试；T1.4 目标测试数 ≥250。T1.4 仍保持进行中，禁止推进 T1.5。
+
+
+## 9. 2026-12-12 T1.4：Executor / BaseStore 安全收口与回归
+
+- 计划执行前复核现有目标的完整指纹和可用 FileId；覆盖、KeepBoth、回收删除均拒绝使用过期目标状态。
+- 删除计划必须记录目标存在状态与完整指纹；覆盖现有目标但缺少完整目标指纹时不生成计划。
+- Executor 只在存在已验证的基线变更时推进 Base；无成功变更时 `BaseAdvanced=false`，并清理临时变更索引。
+- BaseStore 发布前检查严格路径顺序与比较键冲突；大小写折叠后相同但原文不同的路径拒绝合并，防止在不区分大小写的端点上产生歧义。
+- 修复 Base 原子发布的 Windows 文件句柄问题：合并完成后先释放旧 Base 的读取句柄，再替换正式文件。
+- 修复冲突文件名模板：原先把命名占位符传给 `string.Format`，会抛 `FormatException`；改为显式替换 `{side}`。
+- 当前新增测试覆盖 Planner、PlanStore、Executor、BaseStore；Windows CI 最新一次完整测试曾报告 254 项（246 通过、7 跳过、1 失败）。失败原因是大小写冲突测试预期错误，已改为验证拒绝冲突并保留原 Base；修复后的最新 CI 正在运行，尚不能标记通过。
+- **仍未完成**：最新 CI 需全绿；Executor 错误分类 / 重试语义独立断言；Planner 目录/空目录和分批等价测试；PlanStore 执行窗口测试。T1.4 继续保持进行中。
