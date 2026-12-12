@@ -10,8 +10,8 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡（扩展为目录同步计划与创建事务）/ 1-5 ⬜（空目录回收）/ 1-6 ⬜（目录操作恢复）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（已提交目录专用判定、创建计划/端点/Journal/Base 首批代码；最新代码提交 `db98d0a` CI 待跑）；Draft PR #3，尚未合并。
-- 目录设计文档提交 `ffed046` 的 CI #134（run `48948488238`）第 2 次运行已完成并成功：`build-and-test` 与 `architecture-gate` 均通过。该结果仅覆盖目录代码实现前的文档基线；当前目录代码最新提交尚待 CI。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（最新代码提交 `74fa3a8`）；Draft PR #3，尚未合并。
+- 最新代码提交 `74fa3a8` 的 CI run `48950303888` 已全绿：Build 0 warning / 0 error；Test 278 项（271 passed、7 skipped、0 failed）；Format Verify 通过；Architecture Gate 通过。7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：目录同步需求已确认，按设计实施
 
@@ -198,7 +198,7 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - BaseStore 拒绝把同一路径的活动 Base 从文件类型改为目录或反向替换；目录类型冲突有回归测试。
 - 新增 Reconciler、Planner、Executor、Windows Endpoint 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、不完整扫描保护、计划往返/方向限制、创建 Journal/Base、幂等创建、同路径文件保护、多级目录元数据与创建。
 - CI 首轮在 Architecture Gate 编译阶段发现 BaseStore 新增类型检查误用 `ScanEntry.Exists`（该属性不存在）；已修复为检查 `IsTombstone`，并继续提交路径大小写兼容的冲突子树隔离修正；测试辅助方法也改名以避免遮蔽 `System.IO.Directory`。修复后的最新提交尚待 CI。
-- **尚未完成 / 尚未验证**：当前代码提交 CI 尚未完成；本环境没有运行本地 Windows .NET 8 构建，不能声称 Build/Test/Format 已通过。PlanFormat 旧版本兼容性仍需专门测试；目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
+- **尚未完成 / 尚未验证**：`74fa3a8` 的 CI 已全绿（run `48950303888`）：Build 0 warning / 0 error；Test 278 项，271 passed、7 skipped、0 failed；Format Verify 与 Architecture Gate 通过。目录创建代码已通过当前 CI，但目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
 
 
 ## 13. 2026-12-12：目录同步首轮 CI 失败修复
@@ -210,3 +210,14 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 修复提交：`cf699d7`（目录删除候选方向）；`8184131`（内存测试计数口径）。
 - 当前分支 HEAD：`8184131`。修复后的 CI 尚待完成；未声称测试通过。
 - 当前目录实现仍仅覆盖判定、创建和 Directory Base；目录删除不进入 Planner 执行，T1.5 空目录回收与 T1.6 崩溃恢复仍未开始。
+
+
+## 14. 2026-12-12：T1.4 目录创建与计划格式校验 CI 收口
+
+- 最新代码提交：`74fa3a8f6cc58c37e76f82279eeb692f20429fed`，分支 `feat/t1-4-plan-execution-tests`。
+- CI run `48950303888`（#202）已完成且全绿：Build 成功，0 warning / 0 error；Test 共 278 项，271 passed、7 skipped、0 failed；Format Verify 成功；Architecture Gate 成功。
+- 7 项跳过均为 SMB 能力/协议测试，需要配置 SMB 实验环境；不能将其解释为真实商用 NAS 已验收。
+- 本轮计划文件防御性校验已纳入通过的 CI：拒绝不支持的旧/未来版本，并校验 action、direction、retryClass 枚举值；对应回归测试通过。
+- 目录同步当前已具备：目录独立三方判定、Directory Base、空目录创建计划、方向约束、类型冲突子树隔离、CreateDirectory Journal/复核/Base 更新。目录删除仍只是 Reconciler 候选，不进入 Planner/Executor。
+- **下一步仍在 T1.4**：补齐计划格式兼容性边界、目录创建事务崩溃窗口/幂等性测试，以及分批/有界内存等价性验证；逐项检查 BaseStore 对 Directory 条目的合并、墓碑和类型约束。完成 T1.4 DoD 前不进入 T1.5。
+- T1.5 才能实现仅空目录回收；禁止递归删除、移动非空目录或其内容。T1.6 才闭环目录创建/回收崩溃恢复。T1.9 再做本地目录树端到端覆盖。
