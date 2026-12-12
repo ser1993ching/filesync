@@ -103,6 +103,8 @@ public sealed class ExecutorTests
     public async Task ExecuteCopy_RejectsTargetWhoseContentChangedAfterPlanning()
     {
         var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var baseStore = new BaseStore(basePath);
         var sourceContent = "new content"u8.ToArray();
         var plannedTargetContent = "old content"u8.ToArray();
         var externallyChangedContent = "bad content"u8.ToArray();
@@ -120,11 +122,13 @@ public sealed class ExecutorTests
             await WritePlanAsync(planPath, item);
 
             var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
-                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+                CreateTask(source, target), planPath, journal, baseStore, CancellationToken.None);
 
             Assert.Equal(1, summary.TotalCount);
             Assert.Equal(0, summary.SucceededCount);
             Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.False(File.Exists(basePath));
             Assert.Equal(externallyChangedContent, target.ReadFile("docs/readme.txt"));
             Assert.Null(target.LastRecyclePath);
             Assert.False(File.Exists(planPath + ".base-changes"));
@@ -133,6 +137,13 @@ public sealed class ExecutorTests
         finally
         {
             DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
         }
     }
 
