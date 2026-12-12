@@ -10,17 +10,18 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 收口中 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
-- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`：`131bc8b`；Draft PR #3，尚未合并。
-- 最新 CI #109：Build 0 警告 / 0 错误；Test **260 项 = 253 通过 / 0 失败 / 7 跳过**；Format Verify 通过。7 项跳过依赖 SMB 环境，不代表真实商用 NAS 验收。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`：`df4f999`；Draft PR #3，尚未合并。
+- 最新代码 CI #120：Build 0 警告 / 0 错误；Test **261 项 = 254 通过 / 0 失败 / 7 跳过**；Format Verify 通过；独立 Architecture Gate **23/23 通过**。7 项跳过依赖 SMB 环境，不代表真实商用 NAS 验收。
 
 ## 2. 断点：下一步做什么（详见 `docs/任务计划.md`）
 
-**下一步任务：继续 `T1.4 计划生成与事务执行收口`**（🟡；当前测试已补入并通过 CI，剩余边界见 §10）。
+**下一步：确认首版是否要求同步空目录。** T1.4 的代码与自动化门禁已基本收口，剩余的是明确空目录同步范围。
 
-1. Executor：补齐执行窗口内存边界的自动化/基准证据，确认计划规模增长不会导致全量计划项驻留内存。
-2. Planner：当前 `PathDecision` 不包含 `EntryKind`，因此目录/空目录规则尚无法在 Planner 层表达。先明确目录创建、空目录同步及删除语义，再决定扩展模型和测试；禁止用文件测试冒充目录覆盖。
-3. D3：现有 `ArchitectureTests` 已检查项目引用、程序集依赖、P/Invoke、Core/FSW/UI 依赖边界；CI 目前把它们包含在统一 Test 步骤中，独立 job/报告尚未完成。
-4. 阶段 2（NAS 双向）之前不要扩大编码面；**T1.4 未收口不得进入 T1.5，也不合并 PR 到 main**。
+1. 非空目录：Reconciler 对两侧都存在的目录节点不生成单独动作；当复制文件需要尚不存在的父目录时，Windows 端点现在会先创建父目录，并有真实端点回归测试。
+2. 类型冲突：一侧为目录、另一侧为文件时，Reconciler 返回 Unknown，不自动覆盖；已有 ReconcilerTests 覆盖。
+3. 空目录：当前没有独立目录创建/删除计划动作，空目录不会单独同步。PRD 没有明确的空目录 FR；若首版要求支持，需要先设计 Directory Create/Delete 的 journal、回收和恢复语义，再实现，不应临时绕过事务协议。
+4. D3 独立 architecture-gate 已接入并通过 CI #120（23/23）；Reconciler 三路 Head 已实现异步枚举器释放，解决一次内存门禁波动。
+5. 空目录范围确认后：若不纳入首版，记录为已知限制并收口 T1.4；若纳入首版，先补目录事务设计。无论哪种情况，都不提前进入 T1.5。
 
 ## 3. 里程碑进度
 
@@ -31,7 +32,7 @@
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
-| 1-4 | 计划生成 + 事务执行收口 | Draft PR #3；最新 `131bc8b` | CI #109：260 项，253 通过 / 7 跳过 / 0 失败 |
+| 1-4 | 计划生成 + 事务执行收口 | Draft PR #3；最新代码 `df4f999` | CI #120：261 项，254 通过 / 7 跳过 / 0 失败；Architecture 23/23 |
 | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
@@ -110,7 +111,7 @@
 | 语义外推 | SMB 独占共享语义可能由本机重定向器强制，跨机器占用未验证 |
 | 平台 | .NET 8 已于 2026-11-10 停止支持，发布前需产品负责人确认风险接受 |
 | 功能面 | 提交实验只覆盖单文件覆盖；目录级操作、删除协议未纳入；随机模型只覆盖判定层；`FileSync.Ui` 仅窗口骨架（阶段 4） |
-| 已知技术债 | T1.4 已补 Planner / PlanStore / Executor / BaseStore 测试并通过 CI；目录/空目录语义与 Executor 执行窗口内存边界仍待验收；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
+| 已知技术债 | T1.4 的 Planner / PlanStore / Executor / BaseStore 测试已通过 CI；空目录是否纳入首版待产品确认；Reader/Executor 为流式逐项处理，整机内存曲线验收归 T1.12；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
 
 ## 7. 复跑工具（`tools/FileSync.Experiments`）
 
@@ -152,7 +153,7 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - **仍未完成**：最新 CI 需全绿；Executor 错误分类 / 重试语义独立断言；Planner 目录/空目录和分批等价测试；PlanStore 执行窗口测试。T1.4 继续保持进行中。
 
 
-## 10. 2026-12-12 接受建议后：T1.4 边界测试与验收更新
+## 10. 2026-12-12 接受建议后：T1.4 边界测试与可靠性修复
 
 - 用户确认按建议继续 T1.4，不跳过未完成的可靠性门禁。
 - 工作分支：`feat/t1-4-plan-execution-tests`；Draft PR：#3；未合并 `main`。
@@ -161,8 +162,13 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - `c85de73`：PlanStore 新增记录体截断拒绝、跨 writer batch 的逐条流式读取测试。
   - `464f2b7`：PlannerOptions 新增 `MaxEntriesPerBatch`（默认 128），将配置传递给 PlanWriter；拒绝非正数。
   - `131bc8b`：Planner 新增不同批次大小（1 / 4）生成计划等价测试，并验证非法批次大小被拒绝。
-- 最新 CI #109（run ID `48946755325`，提交 `131bc8b`）已完成并全绿：Restore / Build / Test / Format Verify / 上传测试报告均成功；Build 0 warning / 0 error。
-- TRX 报告核实：260 项，253 passed、7 skipped、0 failed。7 项跳过仍需 SMB 环境，不能当作真实商用 NAS 通过证据。
-- D3 现状：`ArchitectureTests` 已存在并由统一 `dotnet test` 执行，检查项目引用、程序集依赖、P/Invoke、Core 不依赖 FileSystemWatcher、UI 不依赖 Engine/Storage/Core；CI 尚未拆出独立 architecture job 和单独报告。
-- 重要模型边界：`PathDecision` 当前只有路径、判定、两侧观察和 Base，不含 `EntryKind`；因此 Planner 无法区分普通文件、目录和空目录。目录/空目录同步不能靠在当前 Planner 测试中伪造，需要先明确模型和产品语义。
-- **仍未完成**：Executor 执行窗口内存边界的专门验收；目录/空目录操作语义的设计决策及相应模型/测试；D3 独立 CI job/报告。T1.4 保持 🟡，不得进入 T1.5。
+  - `f0463b8`：CI 增加独立 `architecture-gate` job 和 TRX 报告。
+  - `a7ab250`：修复 Windows 端点创建嵌套目标文件时不自动创建父目录的问题。
+  - `bfa2187`：新增真实 Windows 端点测试，验证缺失的多级父目录会在创建临时文件前建立。
+  - `df4f999`：修复 Reconciler 三路 merge-walk 的 Head 枚举器未释放问题；Head 现在实现 `IAsyncDisposable`，ReconcileAsync 用 `await using` 释放三路异步枚举器。
+- CI #118 曾出现 `Reconcile_Memory_Does_Not_Grow_With_File_Count` 一次失败（10 倍文件数后存活堆增加约 2.04 MiB）。检查后发现 Reconciler 的三个 Head 没有释放底层异步枚举器；修复后 CI #120 复验通过，未放宽原有 2 MiB 阈值。
+- 最新 CI #120（run ID `48947569391`，代码提交 `df4f999`）全绿：Restore / Build / Test / Format Verify / 上传报告均成功；Build 0 warning / 0 error。
+- TRX 报告核实：261 项，254 passed、7 skipped、0 failed。7 项跳过仍需 SMB 环境，不能当作真实商用 NAS 通过证据。
+- 独立 Architecture Gate 报告：23 项，23 passed、0 failed；检查项目引用、程序集依赖、P/Invoke、Core 不依赖 FileSystemWatcher、UI 不依赖 Engine/Storage/Core。
+- 目录语义：Reconciler 已有测试验证两侧均为目录时不生成目录动作、目录/文件类型冲突时返回 Unknown；Windows 端点已能为嵌套文件创建缺失父目录。空目录仍没有独立计划动作，不会单独同步；PRD 当前未明确要求空目录同步。
+- **仍待确认**：首版是否必须同步空目录。若不要求，记录为明确产品限制即可收口 T1.4；若要求，先设计目录创建/删除的 journal、回收与恢复语义。不得把空目录功能默认为已支持。
