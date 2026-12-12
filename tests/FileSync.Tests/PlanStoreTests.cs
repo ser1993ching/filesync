@@ -177,8 +177,7 @@ public sealed class PlanStoreTests
                 await writer.CompleteAsync(CancellationToken.None);
             }
 
-            using var reader = PlanReader.Open(path);
-            var actual = await ReadAllAsync(reader);
+            var actual = await ReadAllAsync(path);
             Assert.Equal("资料/年度报告.txt", Assert.Single(actual).RelativePath.Value);
         }
         finally
