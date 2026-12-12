@@ -370,6 +370,72 @@ public sealed class PlannerTests
         }
     }
 
+
+    [Fact]
+    public async Task Planner_ProducesEquivalentPlansAcrossConfiguredBatchSizes()
+    {
+        var smallBatchPath = NewPlanPath();
+        var largeBatchPath = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var decisions = Enumerable.Range(0, 7)
+            .Select(index => CreateDecision(
+                $"docs/{index:D3}.txt",
+                SyncDecision.CreateOnB,
+                Existing(index.ToString()),
+                SideObservation.Missing(ObservationConfidence.Complete),
+                destructive: false))
+            .ToArray();
+
+        try
+        {
+            var smallBatchSummary = await new Planner(new PlannerOptions { MaxEntriesPerBatch = 1 })
+                .PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, smallBatchPath, CancellationToken.None);
+            var largeBatchSummary = await new Planner(new PlannerOptions { MaxEntriesPerBatch = 4 })
+                .PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, largeBatchPath, CancellationToken.None);
+
+            Assert.Equal(decisions.Length, smallBatchSummary.ItemCount);
+            Assert.Equal(smallBatchSummary.ItemCount, largeBatchSummary.ItemCount);
+
+            using var smallReader = PlanReader.Open(smallBatchPath);
+            using var largeReader = PlanReader.Open(largeBatchPath);
+            var smallItems = await ReadAllAsync(smallReader);
+            var largeItems = await ReadAllAsync(largeReader);
+
+            Assert.Equal(
+                smallItems.Select(item => new
+                {
+                    item.OperationId,
+                    item.Action,
+                    item.Direction,
+                    Path = item.RelativePath.Value,
+                    SourceHash = item.ExpectedSourceFingerprint?.Value,
+                    item.ExpectedLength,
+                }),
+                largeItems.Select(item => new
+                {
+                    item.OperationId,
+                    item.Action,
+                    item.Direction,
+                    Path = item.RelativePath.Value,
+                    SourceHash = item.ExpectedSourceFingerprint?.Value,
+                    item.ExpectedLength,
+                }));
+            Assert.True(smallReader.IsVerified);
+            Assert.True(largeReader.IsVerified);
+        }
+        finally
+        {
+            DeletePlan(smallBatchPath);
+            DeletePlan(largeBatchPath);
+        }
+    }
+
+    [Fact]
+    public void Planner_RejectsNonPositiveMaxEntriesPerBatch()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Planner(new PlannerOptions { MaxEntriesPerBatch = 0 }));
+    }
+
     private static SyncTask CreateTask(SyncDirection direction) => new()
     {
         TaskId = "task-1",
