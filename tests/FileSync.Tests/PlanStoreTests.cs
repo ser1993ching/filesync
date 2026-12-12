@@ -388,6 +388,72 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public async Task WriterAndReader_RoundTripDirectoryDeleteAndBaseRemovalActions()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var deleteDirectory = new SyncPlanItem
+        {
+            OperationId = "op-delete-dir-0001",
+            TaskId = "task-1",
+            ScanEpochId = epoch,
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+            TargetExpectedToExist = true,
+            ExpectedLength = 0,
+        };
+        var removeDirectoryBase = deleteDirectory with
+        {
+            OperationId = "op-remove-dir-base-0002",
+            Action = SyncAction.RemoveDirectoryBase,
+            Direction = PlanDirection.None,
+            RelativePath = RelativePath.Parse("gone"),
+            TargetExpectedToExist = false,
+        };
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-directory-actions",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(deleteDirectory, CancellationToken.None);
+                await writer.WriteAsync(removeDirectoryBase, CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            using var reader = PlanReader.Open(path);
+            var items = new List<SyncPlanItem>();
+            await foreach (var item in reader.ReadItemsAsync(CancellationToken.None))
+            {
+                items.Add(item);
+            }
+
+            Assert.Equal(2, items.Count);
+            Assert.Equal(SyncAction.DeleteDirectory, items[0].Action);
+            Assert.Equal(PlanDirection.ToB, items[0].Direction);
+            Assert.Equal("empty/nested", items[0].RelativePath.Value);
+            Assert.True(items[0].TargetExpectedToExist);
+            Assert.Null(items[0].ExpectedTargetFingerprint);
+            Assert.Equal(SyncAction.RemoveDirectoryBase, items[1].Action);
+            Assert.Equal(PlanDirection.None, items[1].Direction);
+            Assert.Equal("gone", items[1].RelativePath.Value);
+            Assert.False(items[1].TargetExpectedToExist);
+            Assert.True(reader.IsVerified);
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
     public void Decode_RejectsRecordLengthAboveConfiguredMaximum()
     {
         var invalidLength = BitConverter.GetBytes(PlanFormat.MaxRecordLength + 1);

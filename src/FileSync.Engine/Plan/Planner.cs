@@ -348,6 +348,13 @@ public sealed class Planner
                 }
 
             case SyncAction.RemoveDirectoryBase:
+                // 两侧都确认目录不存在才清理基线记录；观察不完整时不得清理。
+                if (decision.AConfidence != ObservationConfidence.Complete
+                    || decision.BConfidence != ObservationConfidence.Complete)
+                {
+                    return null;
+                }
+
                 return item;
 
             case SyncAction.AdoptBase:

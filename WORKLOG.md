@@ -248,3 +248,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 缺失侧观察不完整（Incomplete）时，目录删除候选不成立；无基线目录记录时，单侧目录只是新增，
   绝不产生删除结论。两侧都缺失且基线有目录 → `RemoveDirectoryBase`。
 
+### 16.2 计划格式与动作（T1.4-2）
+
+- `SyncAction` 末尾追加两个目录动作（既有持久化枚举值不变）：
+  `DeleteDirectory`（目录删除）与 `RemoveDirectoryBase`（清理目录基线记录）。
+- Planner 把 `DeleteDirectoryOnA/OnB` 映射为 `DeleteDirectory`（带方向、目标存在性、无指纹），
+  把 `RemoveDirectoryBase` 映射为 `RemoveDirectoryBase`；两者都受方向限制与「两侧观察完整」门禁约束
+  （目录删除还必须 `CanDelete`）。
+- **删除动作只进计划、不进执行**：Executor 遇到 `DeleteDirectory` 一律拒绝，
+  不删目录、不写 journal、不推进基线（仅空目录回收能力在 T1.5）。
+- `RemoveDirectoryBase` 写目录墓碑（Kind=Directory、Length=0、无指纹），不触碰文件系统。
+- 计划仍可复核、可分批：`PlanStore` 往返测试覆盖两个新动作。
+

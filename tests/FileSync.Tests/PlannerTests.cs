@@ -544,6 +544,147 @@ public sealed class PlannerTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new Planner(new PlannerOptions { MaxEntriesPerBatch = 0 }));
     }
 
+    // ---------------------------------------------------------------- 目录动作
+
+    [Fact]
+    public async Task Planner_WritesDirectoryDeleteActionWithoutFileFingerprint()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "empty",
+            SyncDecision.DeleteDirectoryOnB,
+            SideObservation.Missing(ObservationConfidence.Complete),
+            ExistingDirectory(),
+            destructive: true);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            Assert.Equal(1, summary.DirectoryDeleteCount);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.DeleteDirectory, item.Action);
+            Assert.Equal(PlanDirection.ToB, item.Direction);
+            Assert.True(item.TargetExpectedToExist);
+            Assert.Null(item.ExpectedTargetFingerprint);
+            Assert.Null(item.ExpectedSourceFingerprint);
+            Assert.Equal(0, item.ExpectedLength);
+            Assert.True(reader.IsVerified);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsDirectoryDeleteWhenObservationIsIncomplete()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "empty",
+            SyncDecision.DeleteDirectoryOnB,
+            SideObservation.Missing(ObservationConfidence.Complete),
+            ExistingDirectory(),
+            destructive: true,
+            aConfidence: ObservationConfidence.Incomplete);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.Equal(0, summary.DirectoryDeleteCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsReverseDirectoryDeleteForOneWayTask()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "empty",
+            SyncDecision.DeleteDirectoryOnA,
+            ExistingDirectory(),
+            SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: true);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.OneWayToB), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_WritesRemoveDirectoryBaseActionForBothSidesDeleted()
+    {
+        var path = NewPlanPath();
+        var missing = SideObservation.Missing(ObservationConfidence.Complete);
+        var decision = CreateDecision("gone", SyncDecision.RemoveDirectoryBase, missing, missing, destructive: true);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.RemoveDirectoryBase, item.Action);
+            Assert.Equal(PlanDirection.None, item.Direction);
+            Assert.Null(item.ExpectedTargetFingerprint);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsRemoveDirectoryBaseWhenObservationIsIncomplete()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "gone",
+            SyncDecision.RemoveDirectoryBase,
+            SideObservation.Missing(ObservationConfidence.Incomplete),
+            SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: true,
+            aConfidence: ObservationConfidence.Incomplete);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
     private static SyncTask CreateTask(SyncDirection direction) => new()
     {
         TaskId = "task-1",

@@ -361,6 +361,121 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDeleteDirectory_RefusesWithoutTouchingEndpointOrJournal()
+    {
+        // 目录删除在 T1.5 的仅空目录回收能力就绪前不执行：
+        // 不删目录、不写 journal、不推进基线。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-delete-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(new[] { "empty" }, summary.FailedPaths);
+            Assert.False(summary.BaseAdvanced);
+
+            // 目录必须还在，且不得产生任何 journal 记录（没有“进行中”的删除操作）。
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Empty(journal.Records);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Empty(entries);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRemoveDirectoryBase_WritesDirectoryTombstoneWithoutTouchingEndpoint()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-base-remove-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.RemoveDirectoryBase,
+            Direction = PlanDirection.None,
+            RelativePath = RelativePath.Parse("gone"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+            Assert.Equal(new[] { StateRecordType.TombstoneRecorded }, journal.Records.Select(x => x.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var tombstone = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, tombstone.Kind);
+            Assert.True(tombstone.IsTombstone);
+            Assert.Equal(0, tombstone.Length);
+            Assert.Null(tombstone.FullHash);
+            Assert.Equal(item.OperationId, tombstone.LastOperationId);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCopy_WritesJournalInTransactionOrderAndCommitsVerifiedContent()
     {
         var planPath = NewPlanPath();
