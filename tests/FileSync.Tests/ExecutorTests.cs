@@ -175,6 +175,104 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCreateDirectory_DoesNotCreateWhenPreparedJournalAppendFails()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationPrepared,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-no-prepared-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.Empty(journal.Records);
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_WhenBaselineJournalAppendFails_DoesNotAdvanceBase()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationBaselineUpdated,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-no-baseline-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(
+                new[] { StateRecordType.OperationPrepared, StateRecordType.OperationCompleted },
+                journal.Records.Select(record => record.Type));
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCreateDirectory_WhenCompletionJournalAppendFails_LeavesPreparedRecordForRecovery()
     {
         var planPath = NewPlanPath();
