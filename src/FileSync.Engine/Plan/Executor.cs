@@ -514,7 +514,10 @@ public sealed class Executor
             return "目标文件身份已变化，拒绝按旧计划操作。";
         }
 
-        if (item.ExpectedTargetFingerprint is not { Kind: FingerprintKind.Full, Value: { Length: > 0 } expectedHash } expectedFingerprint)
+        var expectedFingerprint = item.ExpectedTargetFingerprint;
+        if (expectedFingerprint is null
+            || expectedFingerprint.Kind != FingerprintKind.Full
+            || string.IsNullOrEmpty(expectedFingerprint.Value))
         {
             return "计划缺少目标完整指纹，拒绝覆盖或删除现有文件。";
         }
@@ -526,7 +529,7 @@ public sealed class Executor
 
         await using var stream = await target.OpenReadAsync(targetPath, ct).ConfigureAwait(false);
         var digest = ContentDigest.OfStream(stream, ct);
-        if (!ContentDigest.Matches(expectedHash, digest))
+        if (!ContentDigest.Matches(expectedFingerprint.Value, digest))
         {
             return "目标文件内容已变化，拒绝按旧计划操作。";
         }
