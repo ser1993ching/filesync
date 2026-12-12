@@ -639,7 +639,7 @@ public sealed class Executor
         var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (sourceMeta is not { Kind: EntryKind.Directory })
         {
-            return Failed(item, EndpointErrorKind.RequiresRescan, $"源目录已不存在或类型变化：{item.RelativePath}");
+            return Failed(item, EndpointErrorKind.NotFound, $"源目录已不存在或类型变化：{item.RelativePath}");
         }
 
         var before = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
