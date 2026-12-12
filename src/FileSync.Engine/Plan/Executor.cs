@@ -256,9 +256,11 @@ public sealed class Executor
 
         // 3. 复核目标端：目标状态与计划不符时停止（不得按旧计划覆盖）。
         var targetMeta = await target.GetMetadataAsync(targetPath, ct).ConfigureAwait(false);
-        if (item.TargetExpectedToExist != (targetMeta is not null))
+        var targetError = await ValidateTargetPreconditionAsync(item, target, targetPath, targetMeta, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "目标端状态与计划预期不符，停止自动执行。");
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
         }
 
         var commit = await CopyAndCommitAsync(item, task, journal, source, target, sourceMeta, targetPath, side, ct)
@@ -479,6 +481,59 @@ public sealed class Executor
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 复核计划生成时的目标前置条件。目标存在时必须由完整指纹证明内容仍未变化；
+    /// 文件 ID 可用时额外比较身份，不能用长度或时间戳替代内容校验。
+    /// </summary>
+    private static async Task<string?> ValidateTargetPreconditionAsync(
+        SyncPlanItem item,
+        IFileSystemEndpoint target,
+        RelativePath targetPath,
+        FileMetadata? targetMeta,
+        CancellationToken ct)
+    {
+        if (item.TargetExpectedToExist != (targetMeta is not null))
+        {
+            return "目标端状态与计划预期不符，停止自动执行。";
+        }
+
+        if (targetMeta is null)
+        {
+            return null;
+        }
+
+        if (targetMeta.Kind != EntryKind.File)
+        {
+            return "目标路径已不再是文件，停止自动执行。";
+        }
+
+        if (item.ExpectedTargetFileId is { Length: > 0 } expectedFileId
+            && targetMeta.FileId is { Length: > 0 } actualFileId
+            && !string.Equals(expectedFileId, actualFileId, StringComparison.Ordinal))
+        {
+            return "目标文件身份已变化，拒绝按旧计划操作。";
+        }
+
+        if (item.ExpectedTargetFingerprint is not { Kind: FingerprintKind.Full, Value: { Length: > 0 } expectedHash } expectedFingerprint)
+        {
+            return "计划缺少目标完整指纹，拒绝覆盖或删除现有文件。";
+        }
+
+        if (targetMeta.Length != expectedFingerprint.Length)
+        {
+            return "目标文件长度已变化，拒绝按旧计划操作。";
+        }
+
+        await using var stream = await target.OpenReadAsync(targetPath, ct).ConfigureAwait(false);
+        var digest = ContentDigest.OfStream(stream, ct);
+        if (!ContentDigest.Matches(expectedHash, digest))
+        {
+            return "目标文件内容已变化，拒绝按旧计划操作。";
+        }
+
+        return null;
+    }
+
     /// <summary>删除：移入回收区 → 验证回收对象 → 记录墓碑（规范 §4.2）。</summary>
     private async Task<ExecutionItemResult> ExecuteDeleteAsync(
         SyncPlanItem item,
@@ -496,7 +551,7 @@ public sealed class Executor
         var targetMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (targetMeta is null)
         {
-            // 目标已经不在：删除结论已成立，但仍要落墓碑。
+            // 目标已经不在：删除结论已成立，但仍要落墓碑.
             var tombstone = Tombstone(item, side);
             await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
                 .ConfigureAwait(false);
@@ -512,21 +567,12 @@ public sealed class Executor
             };
         }
 
-        // 执行前复核目标身份：文件已变化时不得按旧计划删除。
-        if (item.ExpectedLength > 0 && targetMeta.Length != item.ExpectedLength)
+        // 执行前复核目标身份与内容：文件已变化时不得按旧计划删除。
+        var targetError = await ValidateTargetPreconditionAsync(item, target, item.RelativePath, targetMeta, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "目标文件已变化，拒绝按旧计划删除。");
-        }
-
-        if (item.ExpectedTargetFingerprint?.Value is { Length: > 0 } expectedHash)
-        {
-            await using var stream = await target.OpenReadAsync(item.RelativePath, ct).ConfigureAwait(false);
-            var digest = ContentDigest.OfStream(stream, ct);
-
-            if (!ContentDigest.Matches(expectedHash, digest))
-            {
-                return Failed(item, EndpointErrorKind.PermanentIo, "目标文件内容已变化，拒绝按旧计划删除。");
-            }
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
         }
 
         // 移入回收区（移动，不是删除）。
