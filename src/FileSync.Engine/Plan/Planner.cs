@@ -184,6 +184,12 @@ public sealed class Planner
                         return null;
                     }
 
+                    // 覆盖现有目标前必须有完整指纹，执行阶段才能复核目标没有被外部修改。
+                    if (target is { Exists: true } && target.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+
                     return item with
                     {
                         ExpectedSourceFingerprint = source.Fingerprint,
@@ -203,7 +209,7 @@ public sealed class Planner
                     // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
                     var target = direction == PlanDirection.ToB ? decision.B : decision.A;
 
-                    if (target is not { Exists: true })
+                    if (target is not { Exists: true } || target.Fingerprint is not { Kind: FingerprintKind.Full })
                     {
                         return null;
                     }
@@ -213,6 +219,7 @@ public sealed class Planner
                         ExpectedTargetFingerprint = target.Fingerprint,
                         ExpectedTargetFileId = target.FileId,
                         ExpectedLength = target.Length,
+                        TargetExpectedToExist = true,
                         RecyclePath = RecyclePath(decision.Path, task.TaskId),
                     };
                 }
