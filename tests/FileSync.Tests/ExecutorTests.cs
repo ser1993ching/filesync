@@ -175,6 +175,60 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCreateDirectory_WhenCompletionJournalAppendFails_LeavesPreparedRecordForRecovery()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationCompleted,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-interrupted-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(record => record.Type));
+
+            var preparedPayload = System.Text.Json.JsonSerializer.Deserialize<OperationJournalPayload>(
+                Assert.Single(journal.Records).Payload.Span);
+            Assert.NotNull(preparedPayload);
+            Assert.Equal(item.OperationId, preparedPayload.OperationId);
+            Assert.Equal(item.RelativePath.Value, preparedPayload.Path);
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCreateDirectory_RejectsFileAtTargetPath()
     {
         var planPath = NewPlanPath();
@@ -671,6 +725,8 @@ public sealed class ExecutorTests
 
         public List<StateRecord> Records { get; } = [];
 
+        public StateRecordType? FailOnAppendType { get; init; }
+
         public ValueTask InitializeAsync(CancellationToken ct) => ValueTask.CompletedTask;
 
         public ValueTask<StateRecord> AppendAsync(
@@ -679,6 +735,11 @@ public sealed class ExecutorTests
             ReadOnlyMemory<byte> payload,
             CancellationToken ct)
         {
+            if (FailOnAppendType == type)
+            {
+                throw new IOException($"Injected journal append failure for {type}.");
+            }
+
             var record = new StateRecord
             {
                 Sequence = ++_sequence,
