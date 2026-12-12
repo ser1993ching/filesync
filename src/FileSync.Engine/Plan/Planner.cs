@@ -174,64 +174,64 @@ public sealed class Planner
         {
             case SyncAction.Copy:
             case SyncAction.KeepBoth:
-            {
-                var source = direction == PlanDirection.ToB ? decision.A : decision.B;
-                var target = direction == PlanDirection.ToB ? decision.B : decision.A;
-
-                // 源端必须存在且带完整指纹，否则不得复制（缺完整指纹即不可判定）。
-                if (source is not { Exists: true } || source.Fingerprint is not { Kind: FingerprintKind.Full })
                 {
-                    return null;
+                    var source = direction == PlanDirection.ToB ? decision.A : decision.B;
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+    
+                    // 源端必须存在且带完整指纹，否则不得复制（缺完整指纹即不可判定）。
+                    if (source is not { Exists: true } || source.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+    
+                    return item with
+                    {
+                        ExpectedSourceFingerprint = source.Fingerprint,
+                        ExpectedSourceFileId = source.FileId,
+                        ExpectedLength = source.Length,
+                        ExpectedTargetFingerprint = target?.Fingerprint,
+                        ExpectedTargetFileId = target?.FileId,
+                        TargetExpectedToExist = target is { Exists: true },
+                        AlternateTargetPath = action == SyncAction.KeepBoth
+                            ? ConflictPath(decision.Path, direction, task.TaskId)
+                            : null,
+                    };
                 }
-
-                return item with
-                {
-                    ExpectedSourceFingerprint = source.Fingerprint,
-                    ExpectedSourceFileId = source.FileId,
-                    ExpectedLength = source.Length,
-                    ExpectedTargetFingerprint = target?.Fingerprint,
-                    ExpectedTargetFileId = target?.FileId,
-                    TargetExpectedToExist = target is { Exists: true },
-                    AlternateTargetPath = action == SyncAction.KeepBoth
-                        ? ConflictPath(decision.Path, direction, task.TaskId)
-                        : null,
-                };
-            }
 
             case SyncAction.DeleteToRecycle:
-            {
-                // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
-                var target = direction == PlanDirection.ToB ? decision.B : decision.A;
-
-                if (target is not { Exists: true })
                 {
-                    return null;
+                    // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+    
+                    if (target is not { Exists: true })
+                    {
+                        return null;
+                    }
+    
+                    return item with
+                    {
+                        ExpectedTargetFingerprint = target.Fingerprint,
+                        ExpectedTargetFileId = target.FileId,
+                        ExpectedLength = target.Length,
+                        RecyclePath = RecyclePath(decision.Path, task.TaskId),
+                    };
                 }
-
-                return item with
-                {
-                    ExpectedTargetFingerprint = target.Fingerprint,
-                    ExpectedTargetFileId = target.FileId,
-                    ExpectedLength = target.Length,
-                    RecyclePath = RecyclePath(decision.Path, task.TaskId),
-                };
-            }
 
             case SyncAction.AdoptBase:
-            {
-                var source = decision.A?.Exists == true ? decision.A : decision.B;
-
-                if (source?.Fingerprint is not { Kind: FingerprintKind.Full })
                 {
-                    return null;
+                    var source = decision.A?.Exists == true ? decision.A : decision.B;
+    
+                    if (source?.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+    
+                    return item with
+                    {
+                        ExpectedSourceFingerprint = source.Fingerprint,
+                        ExpectedLength = source.Length,
+                    };
                 }
-
-                return item with
-                {
-                    ExpectedSourceFingerprint = source.Fingerprint,
-                    ExpectedLength = source.Length,
-                };
-            }
 
             case SyncAction.RemoveBase:
                 return item;
