@@ -136,6 +136,21 @@ public static class PlanFormat
         var alternatePath = ReadString(buffer, ref position, end);
         var retryClass = (RetryClass)buffer[position++];
 
+        if (!Enum.IsDefined(typeof(SyncAction), action))
+        {
+            throw new InvalidDataException($"计划项动作值无效：{(byte)action}。");
+        }
+
+        if (!Enum.IsDefined(typeof(PlanDirection), direction))
+        {
+            throw new InvalidDataException($"计划项方向值无效：{(byte)direction}。");
+        }
+
+        if (!Enum.IsDefined(typeof(RetryClass), retryClass))
+        {
+            throw new InvalidDataException($"计划项重试分类值无效：{(byte)retryClass}。");
+        }
+
         if (!RelativePath.TryCreate(path, out var relativePath))
         {
             throw new InvalidDataException($"计划项包含非法相对路径：{path}");
@@ -616,6 +631,11 @@ public sealed class PlanReader : IDisposable
         if (version > PlanFormat.CurrentVersion)
         {
             throw new NotSupportedException($"同步计划版本 {version} 高于当前支持的 {PlanFormat.CurrentVersion}。");
+        }
+
+        if (version < PlanFormat.CurrentVersion)
+        {
+            throw new InvalidDataException($"同步计划版本 {version} 已不受支持；当前版本为 {PlanFormat.CurrentVersion}。");
         }
 
         var planId = ReadString(bytes);
