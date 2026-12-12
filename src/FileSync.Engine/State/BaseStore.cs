@@ -127,7 +127,14 @@ public sealed class BaseStore
 
                 while (hasChange && PathOrder.Compare(changeEnumerator.Current.Path, path, _comparison) == 0)
                 {
-                    kept = changeEnumerator.Current;
+                    var incoming = changeEnumerator.Current;
+                    if (kept is { Exists: true } && kept.Kind != incoming.Kind)
+                    {
+                        throw new InvalidDataException(
+                            $"Base 同一路径不能从 {kept.Kind} 变更为 {incoming.Kind}：{incoming.Path}。");
+                    }
+
+                    kept = incoming;
                     hasChange = await changeEnumerator.MoveNextAsync().ConfigureAwait(false);
                 }
 
