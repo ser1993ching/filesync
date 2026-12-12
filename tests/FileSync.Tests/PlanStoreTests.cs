@@ -222,6 +222,100 @@ public sealed class PlanStoreTests
         }
     }
 
+
+    [Fact]
+    public async Task Reader_RejectsTruncatedRecordBodyEvenWhenFooterBytesRemain()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-truncated-record",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(CreateCopyItem(Guid.NewGuid()), CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            var footerLength = sizeof(int) + sizeof(uint) + 8;
+            var footerOffset = bytes.Length - footerLength;
+            Assert.True(footerOffset > 1);
+
+            // Remove the final byte of the record body but retain the intact footer.
+            var truncated = new byte[bytes.Length - 1];
+            Array.Copy(bytes, 0, truncated, 0, footerOffset - 1);
+            Array.Copy(bytes, footerOffset, truncated, footerOffset - 1, footerLength);
+            await File.WriteAllBytesAsync(path, truncated);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(path));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
+    public async Task ReaderYieldsItemsIncrementallyAcrossWriterBatchBoundaries()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        const int itemCount = 5;
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-streaming",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }, batchSize: 2))
+            {
+                for (var index = 0; index < itemCount; index++)
+                {
+                    var item = CreateCopyItem(epoch) with
+                    {
+                        OperationId = $"op-stream-{index:D4}",
+                        RelativePath = RelativePath.Parse($"docs/{index:D4}.txt"),
+                    };
+                    await writer.WriteAsync(item, CancellationToken.None);
+                }
+
+                var summary = await writer.CompleteAsync(CancellationToken.None);
+                Assert.Equal(itemCount, summary.ItemCount);
+                Assert.True(summary.Verified);
+            }
+
+            using var reader = PlanReader.Open(path);
+            Assert.False(reader.IsVerified);
+
+            await using var enumerator = reader.ReadItemsAsync(CancellationToken.None).GetAsyncEnumerator();
+            for (var index = 0; index < itemCount; index++)
+            {
+                Assert.True(await enumerator.MoveNextAsync());
+                Assert.Equal($"docs/{index:D4}.txt", enumerator.Current.RelativePath.Value);
+                Assert.False(reader.IsVerified);
+            }
+
+            Assert.False(await enumerator.MoveNextAsync());
+            Assert.True(reader.IsVerified);
+            Assert.Equal(itemCount, reader.ItemCount);
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
     private static async Task<List<SyncPlanItem>> ReadAllAsync(string path)
     {
         using var reader = PlanReader.Open(path);
