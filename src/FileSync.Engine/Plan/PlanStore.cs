@@ -258,7 +258,7 @@ public sealed class PlanWriter : IDisposable
     private readonly string _tempPath;
     private readonly FileStream _stream;
     private readonly Crc32 _crc = new();
-    private readonly byte[] _scratch = new byte[PlanFormat.MaxRecordLength];
+    private readonly byte[] _scratch = new byte[PlanFormat.MaxRecordLength + sizeof(int)];
     private readonly List<SyncPlanItem> _batch = [];
 
     private int _itemCount;
@@ -472,7 +472,7 @@ public sealed class PlanReader : IDisposable
     private const int FooterLength = sizeof(int) + sizeof(uint) + 8;
 
     private readonly FileStream _stream;
-    private readonly byte[] _buffer = new byte[PlanFormat.MaxRecordLength];
+    private readonly byte[] _buffer = new byte[PlanFormat.MaxRecordLength + sizeof(int)];
     private readonly Crc32 _crc = new();
     private bool _disposed;
 
@@ -549,7 +549,8 @@ public sealed class PlanReader : IDisposable
             }
 
             var total = sizeof(int) + length;
-            await _stream.ReadExactlyAsync(_buffer.AsMemory(0, total), ct).ConfigureAwait(false);
+            lengthBuffer.CopyTo(_buffer, 0);
+            await _stream.ReadExactlyAsync(_buffer.AsMemory(sizeof(int), length), ct).ConfigureAwait(false);
             _crc.Append(_buffer.AsSpan(0, total));
 
             PlanFormat.Decode(_buffer.AsSpan(0, total), out var item);
