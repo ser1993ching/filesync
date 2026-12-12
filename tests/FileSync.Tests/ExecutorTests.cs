@@ -8,6 +8,7 @@ using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
 using FileSync.Engine.State;
+using FileSync.Storage.Recycle;
 
 namespace FileSync.Tests;
 
@@ -844,6 +845,63 @@ public sealed class ExecutorTests
                     File.Delete(candidate);
                 }
             }
+        }
+    }
+
+    [Fact]
+    public async Task CleanupRecycleArea_DeletesUnreferencedEntriesAndKeepsInFlightOnes()
+    {
+        // 保留策略：已超期且无 Operation 引用的条目可删；仍在途的条目一律保留，并写审计记录。
+        var planPath = NewPlanPath();
+        var now = DateTimeOffset.UtcNow;
+        var endpoint = new FakeEndpoint()
+            .AddRecycleEntry("op-live", "live.txt", new byte[10], now.AddDays(-100))
+            .AddRecycleEntry("op-dead", "dead.txt", new byte[10], now.AddDays(-100));
+
+        var journal = new RecordingStateStore();
+        var liveItem = new SyncPlanItem
+        {
+            OperationId = "op-live",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("live.txt"),
+        };
+
+        try
+        {
+            // 模拟一次已准备但未完成的删除：它的回收条目不得被清理。
+            await journal.AppendAsync(
+                StateRecordType.OperationPrepared,
+                "task-1",
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                    new OperationJournalPayload { OperationId = liveItem.OperationId, Path = liveItem.RelativePath.Value }),
+                CancellationToken.None);
+
+            var reports = await new Executor(new ExecutionOptions { RecycleCleanup = new RecycleCleanupPolicy { RetentionDays = 30 } })
+                .CleanupRecycleAreaAsync(
+                    CreateTask(endpoint, new FakeEndpoint()),
+                    journal,
+                    CancellationToken.None);
+
+            // 两个端点各出一份报告；只有装了条目的那个有动作。
+            Assert.Equal(2, reports.Count);
+            var report = reports.Single(x => x.DeletedCount > 0);
+            Assert.Equal(1, report.DeletedCount);
+            Assert.Equal(1, report.SkippedReferencedCount);
+
+            Assert.True(endpoint.RecycleExists(RecyclePath.ForOperation(now.AddDays(-100), "op-live", "live.txt")));
+            Assert.False(endpoint.RecycleExists(RecyclePath.ForOperation(now.AddDays(-100), "op-dead", "dead.txt")));
+
+            // 删除动作必须可审计。
+            var purged = journal.Records.Where(x => x.Type == StateRecordType.RecycleEntryPurged).ToArray();
+            Assert.Single(purged);
+            Assert.Contains("op-dead", System.Text.Encoding.UTF8.GetString(purged[0].Payload.Span), StringComparison.Ordinal);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
         }
     }
 

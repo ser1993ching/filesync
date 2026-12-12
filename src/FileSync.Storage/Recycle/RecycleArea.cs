@@ -15,13 +15,15 @@ namespace FileSync.Storage.Recycle;
 public sealed class RecycleArea
 {
     private readonly IFileSystemEndpoint _endpoint;
+    private readonly Func<DateTimeOffset> _clock;
 
-    public RecycleArea(IFileSystemEndpoint endpoint, RecycleLayout layout)
+    public RecycleArea(IFileSystemEndpoint endpoint, RecycleLayout layout, Func<DateTimeOffset>? clock = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(layout);
 
         _endpoint = endpoint;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
         Layout = layout;
     }
 
@@ -108,7 +110,7 @@ public sealed class RecycleArea
         }
 
         var cutoff = policy.RetentionDays > 0
-            ? DateTimeOffset.UtcNow.AddDays(-policy.RetentionDays)
+            ? _clock().AddDays(-policy.RetentionDays)
             : DateTimeOffset.MinValue;
 
         // 第一遍：统计总量（流式，内存与条目数无关）。

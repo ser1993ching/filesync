@@ -370,4 +370,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   排成路径序后再写临时索引、再合并发布。内存占用与计划规模无关。
   同路径多条变更保留最后一条（与归并的“变更优先”一致）。
 
+### 17.5 容量与保留双阈值清理（T1.5-5）
+
+- 策略：字节上限（`MaxBytes`）+ 保留天数（`RetentionDays`）**双阈值**，
+  另有 `MaxEntriesPerRun` 限制单次工作量；清理可整体关闭（可暂停）。
+- 清理顺序：超期条目到期即删；总量仍超上限时按**最旧优先**继续删未过期条目。
+  因此端点必须按“由旧到新”枚举回收区（日期分桶是 `yyyyMMdd`，字典序即时间序）。
+- **误删保护**：仍被 Operation 引用的条目一律不删。引用集来自 journal 里
+  “已 `Prepared` 但未 `Completed`”的在途操作（执行器自动收集）。
+- 清理可审计：每删一条写一条 `RecycleEntryPurged` 记录（载荷含 OperationId、回收路径、字节数）。
+- 清理是流式的（两遍：先统计总量，再按序删除），内存与回收区条目数无关。
+
 

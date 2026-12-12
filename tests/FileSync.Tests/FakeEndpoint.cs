@@ -636,7 +636,11 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     public async IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        foreach (var pair in _recycle)
+        // 按「由旧到新」返回（回收路径以 yyyyMMdd 日期桶开头，字典序即时间序）：
+        // 保留策略的“最旧优先”清理依赖这个顺序。
+        var ordered = _recycle.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToList();
+
+        foreach (var pair in ordered)
         {
             ct.ThrowIfCancellationRequested();
 

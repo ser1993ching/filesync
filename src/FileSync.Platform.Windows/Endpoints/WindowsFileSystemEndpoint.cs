@@ -807,6 +807,8 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
 
         // 结构：<recycle>/<yyyyMMdd>/<OperationId>/<原名>
+        // 必须按「由旧到新」返回（日期分桶是 yyyyMMdd，字典序即时间序），
+        // 保留策略的“最旧优先”清理依赖这个顺序。
         var buckets = new List<string>();
         try
         {
@@ -816,6 +818,8 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         {
             throw Translate(ex, RelativePath.Root);
         }
+
+        buckets.Sort(StringComparer.Ordinal);
 
         foreach (var bucket in buckets)
         {
