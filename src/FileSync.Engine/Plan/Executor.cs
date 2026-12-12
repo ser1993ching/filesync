@@ -700,6 +700,15 @@ public sealed class Executor
             return Failed(item, EndpointErrorKind.NotFound, $"源端已不存在：{item.RelativePath}");
         }
 
+        if (item.ExpectedSourceFingerprint is null)
+        {
+            var otherSide = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+            if (meta.Kind != EntryKind.Directory || otherSide?.Kind != EntryKind.Directory)
+            {
+                return Failed(item, EndpointErrorKind.PermanentIo, $"计划接纳的目录已发生类型变化：{item.RelativePath}");
+            }
+        }
+
         var entry = new ScanEntry
         {
             Path = item.RelativePath,
