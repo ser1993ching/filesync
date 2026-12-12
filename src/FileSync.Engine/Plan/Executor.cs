@@ -4,6 +4,7 @@ using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
+using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.State;
 using FileSync.Platform.Windows.Endpoints;
