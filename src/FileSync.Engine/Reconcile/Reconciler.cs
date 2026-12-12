@@ -271,6 +271,16 @@ public sealed class Reconciler
         SideObservation b,
         BaseEntry? baseline)
     {
+        if (!a.Exists && !a.CanProveAbsence)
+        {
+            return Unknown($"A 侧目录缺失但观察不完整：{a.Confidence}");
+        }
+
+        if (!b.Exists && !b.CanProveAbsence)
+        {
+            return Unknown($"B 侧目录缺失但观察不完整：{b.Confidence}");
+        }
+
         var baseExists = baseline is { Exists: true, Kind: EntryKind.Directory };
 
         if (!a.Exists && !b.Exists)
