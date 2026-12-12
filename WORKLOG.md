@@ -10,7 +10,7 @@
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 ✅ / 1-5 ✅（回收区与版本区，含仅空目录回收）/ 1-6 ⬜（目录操作恢复）。
-- 主线基线 `main`：`0ae18b0`（T1.4 收口）；T1.5 在本地分支 `wip/t1-5-recycle`（**尚未推送、未开 PR**）。
+- 主线基线 `main`：`a87f300`（T1.5 已合并并推送到 GitHub + Gitee，CI 绿；合并分支 `wip/t1-5-recycle` 可保留作历史）。
 - 最新本地门禁：Build 0 warning / 0 error；Test 368 项（361 passed、7 SMB skipped、0 failed）；Architecture Gate 23 项全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
