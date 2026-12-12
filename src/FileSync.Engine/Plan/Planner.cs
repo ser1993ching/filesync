@@ -246,6 +246,14 @@ public sealed class Planner
                 {
                     var source = decision.A?.Exists == true ? decision.A : decision.B;
 
+                    if (source is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        && decision.A is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        && decision.B is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory })
+                    {
+                        // 目录没有内容指纹；双方目录已复核存在即可接纳 Directory Base。
+                        return item;
+                    }
+
                     if (source?.Fingerprint is not { Kind: FingerprintKind.Full })
                     {
                         return null;
