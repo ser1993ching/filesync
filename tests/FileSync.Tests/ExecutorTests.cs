@@ -753,6 +753,101 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDelete_OrdersFilesBeforeDirectoriesAndChildrenBeforeParents()
+    {
+        // 删除序：文件先回收 → 子目录 → 父目录。
+        // 基线合并要求路径序，因此执行序与基线序不一致时由外部排序补齐。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "inside the directory"u8.ToArray();
+        var target = new FakeEndpoint()
+            .AddFile("d/f.txt", content)
+            .AddDirectory("d/s");
+
+        var journal = new RecordingStateStore();
+        var fileDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-file-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d/f.txt"),
+            ExpectedTargetFingerprint = Fingerprint(content),
+            ExpectedLength = content.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-file-0001", "f.txt"),
+        };
+        var childDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-child-0002",
+            TaskId = "task-1",
+            ScanEpochId = fileDelete.ScanEpochId,
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d/s"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-child-0002", "s"),
+        };
+        var parentDelete = new SyncPlanItem
+        {
+            OperationId = "op-order-parent-0003",
+            TaskId = "task-1",
+            ScanEpochId = fileDelete.ScanEpochId,
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("d"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-order-parent-0003", "d"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, [fileDelete, childDelete, parentDelete]);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(3, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            // 全部删除：文件、子目录、父目录都不在了。
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d/f.txt"), CancellationToken.None));
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d/s"), CancellationToken.None));
+            Assert.Null(await target.GetMetadataAsync(RelativePath.Parse("d"), CancellationToken.None));
+
+            // 执行序：文件 → 子目录 → 父目录。
+            var completedPaths = journal.Records
+                .Where(x => x.Type == StateRecordType.OperationCompleted)
+                .Select(x => JsonSerializer.Deserialize<OperationJournalPayload>(x.Payload.Span)!.Path)
+                .ToArray();
+            Assert.Equal(new[] { "d/f.txt", "d/s", "d" }, completedPaths);
+
+            // 基线：三条墓碑，按路径序落盘。
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Equal(new[] { "d", "d/f.txt", "d/s" }, entries.Select(x => x.Path.Value));
+            Assert.All(entries, entry => Assert.True(entry.IsTombstone));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteDeleteDirectory_RefusesWhenEndpointCannotGuaranteeEmptyDirectorySemantics()
     {
         // 端点不具备“仅空目录”语义时必须拒绝自动删除目录，不得用递归删除降级。
@@ -1520,15 +1615,24 @@ public sealed class ExecutorTests
 
     private static async Task WritePlanAsync(string path, SyncPlanItem item)
     {
+        await WritePlanAsync(path, [item]);
+    }
+
+    private static async Task WritePlanAsync(string path, IReadOnlyList<SyncPlanItem> items)
+    {
         using var writer = new PlanWriter(path, new PlanHeader
         {
             PlanId = "executor-plan",
-            TaskId = item.TaskId,
-            ScanEpochId = item.ScanEpochId,
+            TaskId = "task-1",
+            ScanEpochId = items.Count > 0 ? items[0].ScanEpochId : Guid.NewGuid(),
             CreatedAtUtc = DateTimeOffset.UtcNow,
         });
 
-        await writer.WriteAsync(item, CancellationToken.None);
+        foreach (var item in items)
+        {
+            await writer.WriteAsync(item, CancellationToken.None);
+        }
+
         await writer.CompleteAsync(CancellationToken.None);
     }
 

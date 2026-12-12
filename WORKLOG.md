@@ -359,4 +359,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   | `Prepared` + `RecyclePlaceholderCreated`（无 `SourceRemoved`） | 源目录仍在且为空 → 重放移除；源目录不在 → 补记 `SourceRemoved` + `Completed` + 墓碑；源目录非空 → `NeedsAttention`（不得删） |
   | `SourceRemoved` 但无 `Completed` | 补记 `Completed` + 目录墓碑（占位目录就是回收对象） |
 
+### 17.4 删除排序与基线归并（T1.5-4）
+
+- 删除序：**文件先于目录、子目录先于父目录**。计划里已经是这个顺序（T1.4 的目录删除段），
+  Executor 严格按计划顺序执行，测试用 journal 的 `OperationCompleted` 顺序验证。
+- **发现并修掉一个真实缺陷**：基线合并是「旧基线 + 变更」两条有序流的线性归并，
+  要求变更严格按路径递增；但删除的执行序（文件先、目录后序）**不是**路径序，
+  目录删除一旦真的推进基线，变更索引就会乱序 → 索引读取直接报错。
+- 修法：Executor 把基线变更先送进**有界外部排序**（复用扫描器那套「缓冲 + 溢写段 + 多轮归并」），
+  排成路径序后再写临时索引、再合并发布。内存占用与计划规模无关。
+  同路径多条变更保留最后一条（与归并的“变更优先”一致）。
+
 

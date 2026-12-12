@@ -6,6 +6,7 @@ using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
+using FileSync.Engine.Scan;
 using FileSync.Engine.State;
 using FileSync.Platform.Windows.Endpoints;
 using FileSync.Storage.Index;
@@ -47,6 +48,12 @@ public sealed record ExecutionOptions
 
     /// <summary>回收区保留策略（字节上限 + 保留天数）。</summary>
     public RecycleCleanupPolicy RecycleCleanup { get; init; } = new();
+
+    /// <summary>
+    /// 基线变更外部排序时在内存里最多保留多少条目。
+    /// 超过就写临时排序段并归并（内存不随计划规模增长）。
+    /// </summary>
+    public int MaxBaseChangeEntriesInMemory { get; init; } = 1024;
 }
 
 /// <summary>单个计划项的执行结果。</summary>
@@ -181,9 +188,24 @@ public sealed class Executor
             };
         }
 
-        // 基线变更按路径顺序写入临时索引（计划本身就是路径有序的）。
+        // 基线变更必须按路径顺序写入临时索引（基线合并是两条有序流的线性归并）。
+        // 但计划的**执行顺序**是「文件先于目录、目录后序」，不等于路径序，
+        // 因此这里用有界外部排序把变更重新排成路径序（内存不随条目数增长）。
         var changesPath = planPath + ".base-changes";
-        var changesWriter = new ScanIndexWriter(changesPath, Guid.NewGuid(), "base-changes");
+        var spillDirectory = planPath + ".base-changes.spill";
+        var comparison = ComparisonOf(task);
+        var sorter = new DirectoryChildSorter(
+            new ScanOptions
+            {
+                IndexDirectory = Path.GetDirectoryName(Path.GetFullPath(planPath)) ?? ".",
+                SpillDirectory = spillDirectory,
+                NameComparison = comparison,
+                MaxEntriesInMemory = _options.MaxBaseChangeEntriesInMemory,
+                MaxOpenRuns = 8,
+            },
+            Comparer<ScanEntry>.Create((left, right) => PathOrder.Compare(left.Path, right.Path, comparison)));
+
+        var changeCount = 0;
 
         try
         {
@@ -202,7 +224,8 @@ public sealed class Executor
 
                     if (result.BaseEntry is { } baseEntry)
                     {
-                        await changesWriter.WriteAsync(baseEntry, ct).ConfigureAwait(false);
+                        await sorter.AddAsync(baseEntry, ct).ConfigureAwait(false);
+                        changeCount++;
                     }
                 }
                 else if (result.RetryClass == RetryClass.RequiresRescan)
@@ -218,12 +241,10 @@ public sealed class Executor
                     }
                 }
             }
-
-            await changesWriter.CompleteAsync(ct).ConfigureAwait(false);
         }
         catch
         {
-            changesWriter.Dispose();
+            sorter.Dispose();
             throw;
         }
 
@@ -231,9 +252,12 @@ public sealed class Executor
         var baseAdvanced = false;
         try
         {
-            if (baseStore is not null && changesWriter.EntryCount > 0)
+            if (baseStore is not null && changeCount > 0)
             {
-                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
+                var sorted = await sorter.CompleteAsync(ct).ConfigureAwait(false);
+                await WriteSortedChangesAsync(changesPath, sorted, comparison, ct).ConfigureAwait(false);
+
+                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: comparison);
                 await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
                 baseAdvanced = true;
             }
@@ -252,9 +276,61 @@ public sealed class Executor
         }
         finally
         {
-            changesWriter.Dispose();
+            sorter.Dispose();
             SafeDeleteLocalFile(changesPath);
+            SafeDeleteDirectory(spillDirectory);
         }
+    }
+
+    /// <summary>
+    /// 把排好序的基线变更写入临时索引。
+    ///
+    /// 基线合并是两条有序流的线性归并，因此变更必须严格递增；
+    /// 同一路径出现多次时保留**最后一条**（与归并的“变更优先”语义一致）。
+    /// </summary>
+    private static async Task WriteSortedChangesAsync(
+        string changesPath,
+        IAsyncEnumerable<ScanEntry> sorted,
+        StringComparison comparison,
+        CancellationToken ct)
+    {
+        using var writer = new ScanIndexWriter(changesPath, Guid.NewGuid(), "base-changes");
+
+        ScanEntry? pending = null;
+        await foreach (var entry in sorted.WithCancellation(ct).ConfigureAwait(false))
+        {
+            if (pending is { } previous)
+            {
+                if (PathOrder.Compare(previous.Path, entry.Path, comparison) == 0)
+                {
+                    // 同路径：保留后一条。
+                    pending = entry;
+                    continue;
+                }
+
+                await writer.WriteAsync(previous, ct).ConfigureAwait(false);
+            }
+
+            pending = entry;
+        }
+
+        if (pending is not null)
+        {
+            await writer.WriteAsync(pending, ct).ConfigureAwait(false);
+        }
+
+        await writer.CompleteAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 路径比较规则：任一端区分大小写就按区分大小写比较（与扫描/判定保持一致）。
+    /// </summary>
+    private static StringComparison ComparisonOf(SyncTask task)
+    {
+        var sensitive = task.EndpointA.Descriptor.Comparison.IsCaseSensitive
+            || task.EndpointB.Descriptor.Comparison.IsCaseSensitive;
+
+        return sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
     }
 
     // ---------------------------------------------------------------- 单项执行
@@ -1308,6 +1384,24 @@ public sealed class Executor
         catch (IOException)
         {
             // 临时基线变更索引不会被当作正式 Base；清理失败只留下可诊断的临时文件。
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>删除外部排序的临时段目录（用完即清）。</summary>
+    private static void SafeDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
         }
         catch (UnauthorizedAccessException)
         {
