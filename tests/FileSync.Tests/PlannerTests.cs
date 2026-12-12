@@ -81,6 +81,37 @@ public sealed class PlannerTests
     }
 
     [Fact]
+    public async Task Planner_AdoptsExistingDirectoriesWithoutFileFingerprints()
+    {
+        var path = NewPlanPath();
+        var directory = new SideObservation
+        {
+            Confidence = ObservationConfidence.Complete,
+            Exists = true,
+            Kind = FileSync.Abstractions.Endpoints.EntryKind.Directory,
+            Length = 0,
+        };
+        var decision = CreateDecision("same-dir", SyncDecision.AdoptDirectoryBase, directory, directory, false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.AdoptBase, item.Action);
+            Assert.Equal(PlanDirection.None, item.Direction);
+            Assert.Null(item.ExpectedSourceFingerprint);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
     public async Task Planner_SkipsReverseDirectoryCreationForOneWayTask()
     {
         var path = NewPlanPath();
