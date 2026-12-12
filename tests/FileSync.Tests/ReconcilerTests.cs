@@ -58,7 +58,7 @@ public sealed class ReconcilerTests : IDisposable
         FullHash = hash,
     };
 
-    private static ScanEntry Directory(string path) => new()
+    private static ScanEntry DirectoryEntryFor(string path) => new()
     {
         Path = RelativePath.Parse(path),
         Kind = EntryKind.Directory,
@@ -404,8 +404,8 @@ public sealed class ReconcilerTests : IDisposable
     [Fact]
     public async Task Directories_On_Both_Sides_Adopt_Directory_Base()
     {
-        var a = await ScanAsync("A", [Directory("d")]);
-        var b = await ScanAsync("B", [Directory("d")]);
+        var a = await ScanAsync("A", [DirectoryEntryFor("d")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
 
         var decision = await DecideAsync(a, b, null, "d");
 
@@ -418,7 +418,7 @@ public sealed class ReconcilerTests : IDisposable
     [Fact]
     public async Task Empty_Directory_On_A_Produces_Create_On_B()
     {
-        var a = await ScanAsync("A", [Directory("empty")]);
+        var a = await ScanAsync("A", [DirectoryEntryFor("empty")]);
         var b = await ScanAsync("B", []);
 
         var decision = await DecideAsync(a, b, null, "empty");
@@ -433,7 +433,7 @@ public sealed class ReconcilerTests : IDisposable
     public async Task Empty_Directory_On_B_Produces_Create_On_A()
     {
         var a = await ScanAsync("A", []);
-        var b = await ScanAsync("B", [Directory("empty")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
 
         var decision = await DecideAsync(a, b, null, "empty");
 
@@ -444,8 +444,8 @@ public sealed class ReconcilerTests : IDisposable
     public async Task Existing_Base_Directory_Missing_On_A_Produces_Delete_Candidate_On_B()
     {
         var a = await ScanAsync("A", []);
-        var b = await ScanAsync("B", [Directory("empty")]);
-        var baseline = await WriteIndexAsync("base-dir", [Directory("empty")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
+        var baseline = await WriteIndexAsync("base-dir", [DirectoryEntryFor("empty")]);
 
         var decision = await DecideAsync(a, b, baseline, "empty");
 
@@ -458,8 +458,8 @@ public sealed class ReconcilerTests : IDisposable
     public async Task Incomplete_Observation_Does_Not_Produce_Directory_Create_Or_Delete()
     {
         var a = await ScanAsync("A", [], complete: false, failedDirectories: ["empty"]);
-        var b = await ScanAsync("B", [Directory("empty")]);
-        var baseline = await WriteIndexAsync("base-incomplete-dir", [Directory("empty")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
+        var baseline = await WriteIndexAsync("base-incomplete-dir", [DirectoryEntryFor("empty")]);
 
         var decision = await DecideAsync(a, b, baseline, "empty");
 
@@ -470,7 +470,7 @@ public sealed class ReconcilerTests : IDisposable
     [Fact]
     public async Task Type_Conflict_Blocks_The_Entire_Descendant_Subtree()
     {
-        var a = await ScanAsync("A", [Directory("node"), File("node/child.txt", HashA)]);
+        var a = await ScanAsync("A", [DirectoryEntryFor("node"), File("node/child.txt", HashA)]);
         var b = await ScanAsync("B", [File("node", HashB)]);
 
         var reconciler = new Reconciler(new ReconcileOptions());
