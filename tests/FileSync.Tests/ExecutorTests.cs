@@ -56,6 +56,50 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCopy_AdvancesBaseOnlyAfterVerifiedTargetCommit()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "verified baseline content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var baseStore = new BaseStore(basePath);
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, baseStore, CancellationToken.None);
+
+            Assert.True(summary.BaseAdvanced);
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in baseStore.ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal("docs/readme.txt", baseline.Path.Value);
+            Assert.Equal(content.Length, baseline.Length);
+            Assert.Equal(Fingerprint(content).Value, baseline.FullHash);
+            Assert.Equal("op-executor-test-0001", baseline.LastOperationId);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCopy_RejectsTargetWhoseContentChangedAfterPlanning()
     {
         var planPath = NewPlanPath();
