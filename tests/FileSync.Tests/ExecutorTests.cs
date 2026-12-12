@@ -288,6 +288,38 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCopy_RejectsSourceWhoseContentChangedAfterPlanning()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned version"u8.ToArray();
+        var changedContent = "changed version"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", changedContent);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var item = CopyItem(plannedContent, targetExpectedToExist: false);
+        var temporaryPath = TemporaryFileNaming.CreatePath(item.RelativePath, item.OperationId);
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.False(target.FileExists(temporaryPath.Value));
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationFailed);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCopy_RejectsTargetWithDifferentStableFileIdentity()
     {
         var planPath = NewPlanPath();
