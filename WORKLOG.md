@@ -2,16 +2,20 @@
 
 > 用途：新会话读这一份就能续上，不需要回读全部历史。
 > 依据：`docs/v3-技术架构总览.md` §8 开发路线；规范文档（`docs/`）只读，实验结论写 `docs/experiments/`。
-> 规矩：每个增量 `dotnet build` 0 错 0 警告 + `dotnet test` 全绿 → 更新本文件 → `git commit`（**不 push**）。
+> **排期与任务卡以 [`docs/任务计划.md`](任务计划.md) 为准**（阶段 1–5 + 并行轨道 X/D + 门禁 G1–G5）。
+> 规矩：每个增量 `dotnet build` 0 错 0 警告 + `dotnet test` 全绿 → 更新本文件 → `git commit`，
+> 收工时 `git push origin main && git push gitee main`（GitHub 为主，Gitee 镜像）。
 
 ## 1. 当前状态（2026-12-12 收工）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 ⚠️ 半成品 / 1-5 ⬜。
-- HEAD `f2396f7`，分支 `main` 领先 `origin/main` **11 个提交**（`b04ad40` 骨架曾被误推，其余仅本地）。
+- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 半成品 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
+- HEAD `c5b99cb`，`main` 已同步 `origin`（GitHub）与 `gitee`（Gitee）。
 - 门禁：`dotnet build` 0 警告 0 错误；`dotnet test` **220 项 = 213 通过 / 0 失败 / 7 跳过**（跳过项需 SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 环境）。
 
-## 2. 断点：下一步做什么
+## 2. 断点：下一步做什么（详见 `docs/任务计划.md`）
+
+**下一步任务：`T1.4 计划生成与事务执行收口`**（🟡）。
 
 1. **补完里程碑 1-4**（`wip` 提交里已有 `Plan/Planner.cs`、`Plan/PlanStore.cs`、`Plan/Executor.cs`、`State/BaseStore.cs`，
    1893 行、**尚无测试**）：按 `CommitProtocol` 顺序实现「每步先落 journal 再动作」，补 `PlannerTests` / `ExecutorTests` / `PlanStoreTests`。
