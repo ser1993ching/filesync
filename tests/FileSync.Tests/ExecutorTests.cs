@@ -32,6 +32,7 @@ public sealed class ExecutorTests
             Assert.Equal(1, summary.SucceededCount);
             Assert.Equal(0, summary.FailedCount);
             Assert.Equal(content, target.ReadFile("docs/readme.txt"));
+            Assert.False(File.Exists(planPath + ".base-changes"));
 
             Assert.Equal(
                 new[]
@@ -82,6 +83,7 @@ public sealed class ExecutorTests
             Assert.Equal(1, summary.FailedCount);
             Assert.Equal(externallyChangedContent, target.ReadFile("docs/readme.txt"));
             Assert.Null(target.LastRecyclePath);
+            Assert.False(File.Exists(planPath + ".base-changes"));
             Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
         }
         finally
