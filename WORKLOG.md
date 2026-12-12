@@ -128,3 +128,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ```
 
 实验环境重建：`tools/smb-lab/`（WSL Samba）；SMB 相关单测靠环境变量 `FILESYNC_PROBE_SMB_ROOT` 启用，未设置时跳过。
+
+
+## 8. 2026-12-12 接续 T1.4：计划持久化与 Planner 测试
+
+- 分支：`feat/t1-4-plan-execution-tests`；Draft PR：#3。
+- 新增 4 项 `PlanStoreTests` 与 4 项 `PlannerTests`，覆盖记录往返、CRC / footer 条目数损坏、未完成临时文件清理、动作映射、单向方向限制、Unknown 跳过、删除安全复核及 OperationId 确定性。
+- 修复计划文件读取偏移：`PlanReader` 原先读取长度前缀后，又从流中重复读取一次，导致正文解码错位；现在复用已读前缀，只读取一次正文。
+- 修复计划完整性校验：回读实际 CRC 与文件尾 CRC 比较；完整读取时校验 footer 条目数；最大记录缓冲区包含长度前缀。
+- Planner 增加防御性删除门禁：只有 A/B 两侧观察完整且判定明确时才生成删除动作。
+- 新增 Windows .NET 8 GitHub Actions：Build 0 warning / 0 error；Test 228 项（221 通过、7 跳过、0 失败）；Format Verify 通过。
+- CI 格式门禁同时暴露并修正了既有文件的格式问题（Planner、CommitProtocol、LeaseRaceCommand）。
+- **未完成**：Executor 的 write-ahead / 复核 / 回滚测试；BaseStore 的内容确认与幂等测试；Planner 的目录/空目录和分批等价测试；PlanStore 的截断与执行窗口测试。T1.4 仍保持进行中，禁止推进 T1.5。
