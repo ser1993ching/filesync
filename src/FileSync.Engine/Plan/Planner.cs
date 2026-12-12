@@ -143,6 +143,13 @@ public sealed class Planner
 
         var (action, direction) = mapped.Value;
 
+        // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
+        // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
+        if (action == SyncAction.DeleteToRecycle && !decision.CanDelete)
+        {
+            return null;
+        }
+
         // 单向任务不允许反向写入。
         if (!IsDirectionAllowed(direction, task.Direction))
         {
