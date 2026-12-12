@@ -1,0 +1,156 @@
+using FileSync.Abstractions.Paths;
+using FileSync.Core.Model;
+using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
+
+namespace FileSync.Tests;
+
+public sealed class PlanStoreTests
+{
+    [Fact]
+    public async Task WriterAndReader_RoundTripHeaderAndItems()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var item = CreateCopyItem(epoch);
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-roundtrip",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }, batchSize: 1))
+            {
+                await writer.WriteAsync(item, CancellationToken.None);
+                var summary = await writer.CompleteAsync(CancellationToken.None);
+
+                Assert.True(summary.Verified);
+                Assert.Equal(1, summary.ItemCount);
+                Assert.Equal(path, summary.Path);
+            }
+
+            using var reader = PlanReader.Open(path);
+            var actual = new List<SyncPlanItem>();
+            await foreach (var entry in reader.ReadItemsAsync(CancellationToken.None))
+            {
+                actual.Add(entry);
+            }
+
+            Assert.True(reader.IsVerified);
+            Assert.Equal("plan-roundtrip", reader.Header.PlanId);
+            Assert.Equal("task-1", reader.Header.TaskId);
+            var roundTripped = Assert.Single(actual);
+            Assert.Equal(item.OperationId, roundTripped.OperationId);
+            Assert.Equal(item.RelativePath, roundTripped.RelativePath);
+            Assert.Equal(item.ExpectedSourceFingerprint, roundTripped.ExpectedSourceFingerprint);
+            Assert.Equal(item.ExpectedLength, roundTripped.ExpectedLength);
+            Assert.False(roundTripped.TargetExpectedToExist);
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
+    public async Task Reader_RejectsRecordCorruptionUsingFooterChecksum()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-corrupt",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(CreateCopyItem(Guid.NewGuid()), CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            var recordByte = bytes.Length - (sizeof(int) + sizeof(uint) + 8) - 1;
+            Assert.True(recordByte > 0);
+            bytes[recordByte] ^= 0x01;
+            await File.WriteAllBytesAsync(path, bytes);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(path));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
+    public void DisposingIncompleteWriter_RemovesTemporaryPlan()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-incomplete",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+            }
+
+            Assert.False(File.Exists(path));
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    private static async Task ReadAllAsync(string path)
+    {
+        using var reader = PlanReader.Open(path);
+        await foreach (var _ in reader.ReadItemsAsync(CancellationToken.None))
+        {
+        }
+    }
+
+    private static SyncPlanItem CreateCopyItem(Guid epoch) => new()
+    {
+        OperationId = "op-test-00000001",
+        TaskId = "task-1",
+        ScanEpochId = epoch,
+        Action = SyncAction.Copy,
+        Direction = PlanDirection.ToB,
+        RelativePath = RelativePath.Parse("docs/readme.txt"),
+        ExpectedSourceFingerprint = new ContentFingerprint
+        {
+            Kind = FingerprintKind.Full,
+            Value = new string('a', 64),
+            Length = 5,
+        },
+        ExpectedLength = 5,
+        TargetExpectedToExist = false,
+    };
+
+    private static string NewPlanPath() =>
+        Path.Combine(Path.GetTempPath(), $"filesync-plan-{Guid.NewGuid():N}.bin");
+
+    private static void DeleteIfExists(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+}
