@@ -46,6 +46,68 @@ public sealed class PlannerTests
     }
 
     [Fact]
+    public async Task Planner_PersistsCreateDirectoryWithoutFileFingerprint()
+    {
+        var path = NewPlanPath();
+        var source = new SideObservation
+        {
+            Confidence = ObservationConfidence.Complete,
+            Exists = true,
+            Kind = FileSync.Abstractions.Endpoints.EntryKind.Directory,
+            Length = 0,
+        };
+        var target = SideObservation.Missing(ObservationConfidence.Complete);
+        var decision = CreateDecision("empty/nested", SyncDecision.CreateDirectoryOnB, source, target, false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.CreateDirectory, item.Action);
+            Assert.Equal(PlanDirection.ToB, item.Direction);
+            Assert.Null(item.ExpectedSourceFingerprint);
+            Assert.Null(item.ExpectedTargetFingerprint);
+            Assert.False(item.TargetExpectedToExist);
+            Assert.True(reader.IsVerified);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsReverseDirectoryCreationForOneWayTask()
+    {
+        var path = NewPlanPath();
+        var source = SideObservation.Missing(ObservationConfidence.Complete);
+        var target = new SideObservation
+        {
+            Confidence = ObservationConfidence.Complete,
+            Exists = true,
+            Kind = FileSync.Abstractions.Endpoints.EntryKind.Directory,
+        };
+        var decision = CreateDecision("empty", SyncDecision.CreateDirectoryOnA, source, target, false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.OneWayToB), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
     public async Task Planner_SkipsUnknownAndDirectionDisallowedActions()
     {
         var path = NewPlanPath();
