@@ -201,15 +201,6 @@ public sealed class PlannerTests
         }
     }
 
-    private static async IAsyncEnumerable<PathDecision> Many(PathDecision[] items)
-    {
-        foreach (var item in items)
-        {
-            yield return item;
-            await Task.CompletedTask;
-        }
-    }
-
     private static async Task<SyncPlanItem> SingleItemAsync(PlanReader reader)
     {
         var items = await ReadAllAsync(reader);
