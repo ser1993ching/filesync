@@ -261,6 +261,93 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public void Decode_RejectsTruncatedRecordPayloadAsInvalidData()
+    {
+        var buffer = new byte[sizeof(int) + 1];
+        BinaryPrimitives.WriteInt32LittleEndian(buffer, 1);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer, out _));
+    }
+
+    [Fact]
+    public void Decode_RejectsTrailingBytesInsideRecordPayload()
+    {
+        var item = CreateCopyItem(Guid.NewGuid());
+        var encoded = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, encoded);
+        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(encoded);
+        var extended = new byte[length + 1];
+
+        encoded.AsSpan(0, length).CopyTo(extended);
+        extended[length] = 0xA5;
+        BinaryPrimitives.WriteInt32LittleEndian(extended, payloadLength + 1);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(extended, out _));
+    }
+
+    [Fact]
+    public async Task WriterAndReader_RoundTripDirectoryActionsWithoutFingerprints()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var createDirectory = new SyncPlanItem
+        {
+            OperationId = "op-create-dir-0001",
+            TaskId = "task-1",
+            ScanEpochId = epoch,
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+        var adoptDirectory = createDirectory with
+        {
+            OperationId = "op-adopt-dir-0002",
+            Action = SyncAction.AdoptBase,
+            Direction = PlanDirection.None,
+            RelativePath = RelativePath.Parse("shared"),
+        };
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-directory-roundtrip",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(createDirectory, CancellationToken.None);
+                await writer.WriteAsync(adoptDirectory, CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            using var reader = PlanReader.Open(path);
+            var items = new List<SyncPlanItem>();
+            await foreach (var item in reader.ReadItemsAsync(CancellationToken.None))
+            {
+                items.Add(item);
+            }
+
+            Assert.Equal(2, items.Count);
+            Assert.Equal(SyncAction.CreateDirectory, items[0].Action);
+            Assert.Equal(PlanDirection.ToB, items[0].Direction);
+            Assert.Equal("empty", items[0].RelativePath.Value);
+            Assert.Null(items[0].ExpectedSourceFingerprint);
+            Assert.Equal(SyncAction.AdoptBase, items[1].Action);
+            Assert.Equal(PlanDirection.None, items[1].Direction);
+            Assert.Equal("shared", items[1].RelativePath.Value);
+            Assert.Null(items[1].ExpectedSourceFingerprint);
+            Assert.True(reader.IsVerified);
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
     public void Decode_RejectsRecordLengthAboveConfiguredMaximum()
     {
         var invalidLength = BitConverter.GetBytes(PlanFormat.MaxRecordLength + 1);
