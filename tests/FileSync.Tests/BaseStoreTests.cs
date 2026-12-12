@@ -118,12 +118,14 @@ public sealed class BaseStoreTests
         try
         {
             await store.WriteAsync(Many(Entry("File.txt", 1, "old")), CancellationToken.None);
-            await store.WriteAsync(Many(Entry("file.txt", 2, "new")), CancellationToken.None);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.WriteAsync(Many(Entry("file.txt", 2, "new")), CancellationToken.None));
 
             var actual = Assert.Single(await ReadAllAsync(store));
-            Assert.Equal("file.txt", actual.Path.Value);
-            Assert.Equal(2, actual.Length);
-            Assert.Equal("new", actual.LastOperationId);
+            Assert.Equal("File.txt", actual.Path.Value);
+            Assert.Equal(1, actual.Length);
+            Assert.Equal("old", actual.LastOperationId);
         }
         finally
         {
