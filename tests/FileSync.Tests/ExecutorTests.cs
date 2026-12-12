@@ -75,6 +75,58 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteAdoptBase_RecordsDirectoryWithoutInventingFingerprint()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var endpointA = new FakeEndpoint().AddDirectory("empty");
+        var endpointB = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-adopt-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.AdoptBase,
+            Direction = PlanDirection.None,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(endpointA, endpointB), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.True(summary.BaseAdvanced);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, baseline.Kind);
+            Assert.Equal(0, baseline.Length);
+            Assert.Null(baseline.FullHash);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCreateDirectory_RejectsFileAtTargetPath()
     {
         var planPath = NewPlanPath();
