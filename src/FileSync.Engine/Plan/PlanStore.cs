@@ -112,6 +112,10 @@ public static class PlanFormat
 
         var operationId = ReadString(buffer, ref position, end);
         var taskId = ReadString(buffer, ref position, end);
+        if (string.IsNullOrWhiteSpace(operationId) || string.IsNullOrWhiteSpace(taskId))
+        {
+            throw new InvalidDataException("计划项必须包含非空 OperationId 和 TaskId。");
+        }
 
         EnsureAvailable(position, end, 16);
         var epochBytes = buffer.Slice(position, 16);
