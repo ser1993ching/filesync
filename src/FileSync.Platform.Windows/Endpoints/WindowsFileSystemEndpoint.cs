@@ -320,6 +320,33 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
     }
 
+    // ---------------------------------------------------------------- 目录
+
+    public async ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var absolute = Resolve(path);
+
+        try
+        {
+            if (File.Exists(absolute))
+            {
+                throw new EndpointException(EndpointErrorKind.PermanentIo, $"目标路径已是文件，不能创建目录：{path}", path);
+            }
+
+            Directory.CreateDirectory(absolute);
+            await Task.CompletedTask;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+    }
+
     // ---------------------------------------------------------------- 读写
 
     public async ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct)
