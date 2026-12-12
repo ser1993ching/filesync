@@ -91,6 +91,39 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public async Task Reader_RejectsFooterItemCountMismatch()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-count",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.WriteAsync(CreateCopyItem(Guid.NewGuid()), CancellationToken.None);
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            var footerOffset = bytes.Length - (sizeof(int) + sizeof(uint) + 8);
+            BitConverter.GetBytes(2).CopyTo(bytes, footerOffset);
+            await File.WriteAllBytesAsync(path, bytes);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(path));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
     public void DisposingIncompleteWriter_RemovesTemporaryPlan()
     {
         var path = NewPlanPath();
