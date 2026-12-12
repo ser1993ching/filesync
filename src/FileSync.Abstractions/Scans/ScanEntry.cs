@@ -39,6 +39,15 @@ public sealed record ScanEntry
     /// </summary>
     public string? FullHash { get; init; }
 
+    /// <summary>
+    /// 是否是墓碑（已确认删除的基线记录）。
+    /// 只可能出现在 Base 索引里；扫描索引永远不带墓碑。
+    /// </summary>
+    public bool IsTombstone { get; init; }
+
+    /// <summary>最近一次成功提交该路径的 OperationId（只可能出现在 Base 索引里）。</summary>
+    public string? LastOperationId { get; init; }
+
     /// <summary>是否是目录。</summary>
     public bool IsDirectory => Kind == EntryKind.Directory;
 

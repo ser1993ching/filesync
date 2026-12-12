@@ -84,6 +84,15 @@ public sealed record ScanResult
     /// <summary>发生名称冲突的目录（有界）。该子树停止自动写入。</summary>
     public IReadOnlyList<string> ConflictedPaths { get; init; } = [];
 
+    /// <summary>
+    /// 被跳过的路径（有界）：联接/符号链接等未跟随的条目。
+    /// 这些路径下的内容本轮未被观察，缺失不得视为删除。
+    /// </summary>
+    public IReadOnlyList<string> SkippedPaths { get; init; } = [];
+
+    /// <summary>被跳过的路径总数，可能大于 <see cref="SkippedPaths"/> 长度。</summary>
+    public int SkippedPathCount { get; init; }
+
     /// <summary>遍历方式。</summary>
     public ScanTraversalMode TraversalMode { get; init; } = ScanTraversalMode.FullTraversal;
 

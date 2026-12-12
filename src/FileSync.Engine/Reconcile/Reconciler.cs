@@ -1,0 +1,436 @@
+using System.Runtime.CompilerServices;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.Scans;
+using FileSync.Abstractions.Tasks;
+using FileSync.Core.Merge;
+using FileSync.Core.Model;
+using FileSync.Engine.Model;
+using FileSync.Storage.Index;
+
+namespace FileSync.Engine.Reconcile;
+
+/// <summary>三方判定配置。</summary>
+public sealed record ReconcileOptions
+{
+    /// <summary>
+    /// 名称比较规则。必须与扫描时使用的规则一致（任务级规则：
+    /// 任一端区分大小写 → 区分大小写；否则不区分）。
+    /// </summary>
+    public StringComparison NameComparison { get; init; } = StringComparison.OrdinalIgnoreCase;
+}
+
+/// <summary>
+/// 单个路径的三方判定结果。
+///
+/// 删除类结论必须同时满足：判定不是 Unknown、两侧观察都是 Complete。
+/// 「未扫描到」永远不能变成「不存在」（v3 同步引擎 §1 第 2 条）。
+/// </summary>
+public sealed record PathDecision
+{
+    public required RelativePath Path { get; init; }
+
+    public required MergeResult Result { get; init; }
+
+    /// <summary>A 侧本轮观察的可信度。</summary>
+    public required ObservationConfidence AConfidence { get; init; }
+
+    /// <summary>B 侧本轮观察的可信度。</summary>
+    public required ObservationConfidence BConfidence { get; init; }
+
+    /// <summary>是否可以产生删除动作（必须两侧观察都完整）。</summary>
+    public bool CanDelete =>
+        !Result.IsUnknown
+        && Result.IsDestructive
+        && AConfidence == ObservationConfidence.Complete
+        && BConfidence == ObservationConfidence.Complete;
+
+    /// <summary>是否需要执行动作。</summary>
+    public bool RequiresAction =>
+        Result.Decision is not SyncDecision.NoAction and not SyncDecision.Unknown;
+
+    /// <summary>是否必须停下来人工处理。</summary>
+    public bool NeedsAttention => Result.IsUnknown || Result.RequiresConflictCopy;
+}
+
+/// <summary>
+/// 三方判定接入扫描结果（v3 同步引擎 §3、§5）。
+///
+/// 数据来源：两侧的扫描索引（A、B）+ Base 索引，三者都按同一前序遍历序排列，
+/// 因此可以做一次**三方 merge-walk**：内存里只保留三路的当前条目，
+/// 不随文件数增长（v3 低内存存储与扫描架构 §1、§3）。
+///
+/// 判定规则全部复用 <see cref="ThreeWayMerge"/>（阶段 0 实验三已逐行验证）。
+/// 本类只负责：
+/// 1. 把扫描条目转成观察（缺失 = 缺失，可信度按子树粒度）；
+/// 2. 处理名称冲突与类型冲突（必须停下来人工处理）；
+/// 3. 保证 Unknown / Incomplete 不产生删除结论。
+/// </summary>
+public sealed class Reconciler
+{
+    private readonly ReconcileOptions _options;
+
+    public Reconciler(ReconcileOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _options = options;
+    }
+
+    /// <summary>
+    /// 对两侧扫描结果与 Base 做三方判定，按路径顺序产出判定。
+    /// </summary>
+    /// <param name="scanA">A 端扫描结果（必须带索引路径）。</param>
+    /// <param name="scanB">B 端扫描结果（必须带索引路径）。</param>
+    /// <param name="baseIndexPath">Base 索引路径；首次同步时为 null（等价于 Base 不存在）。</param>
+    /// <param name="ct">取消令牌。</param>
+    public async IAsyncEnumerable<PathDecision> ReconcileAsync(
+        ScanResult scanA,
+        ScanResult scanB,
+        string? baseIndexPath,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(scanA);
+        ArgumentNullException.ThrowIfNull(scanB);
+
+        if (string.IsNullOrEmpty(scanA.IndexPath))
+        {
+            throw new ArgumentException("A 端扫描结果没有索引路径，无法判定。", nameof(scanA));
+        }
+
+        if (string.IsNullOrEmpty(scanB.IndexPath))
+        {
+            throw new ArgumentException("B 端扫描结果没有索引路径，无法判定。", nameof(scanB));
+        }
+
+        // 名称冲突需要「看到下一个路径」才能确认，因此判定流带一项延迟。
+        PathDecision? pending = null;
+
+        await foreach (var raw in DecideAsync(scanA, scanB, baseIndexPath, ct).ConfigureAwait(false))
+        {
+            var decision = raw;
+
+            if (pending is not null)
+            {
+                var conflict = DetectNameConflict(pending.Path, decision.Path);
+                if (conflict is not null)
+                {
+                    pending = pending with { Result = conflict };
+                    decision = decision with { Result = conflict };
+                }
+
+                yield return pending;
+            }
+
+            pending = decision;
+        }
+
+        if (pending is not null)
+        {
+            yield return pending;
+        }
+    }
+
+    private async IAsyncEnumerable<PathDecision> DecideAsync(
+        ScanResult scanA,
+        ScanResult scanB,
+        string? baseIndexPath,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        using var aReader = ScanIndexReader.Open(scanA.IndexPath!, nameComparison: _options.NameComparison);
+        using var bReader = ScanIndexReader.Open(scanB.IndexPath!, nameComparison: _options.NameComparison);
+        using var baseReader = string.IsNullOrEmpty(baseIndexPath)
+            ? null
+            : ScanIndexReader.Open(baseIndexPath!, nameComparison: _options.NameComparison);
+
+        var a = new Head<ScanEntry>(aReader.ReadEntriesAsync(ct));
+        var b = new Head<ScanEntry>(bReader.ReadEntriesAsync(ct));
+        var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var hasA = await a.EnsureAsync(ct).ConfigureAwait(false);
+            var hasB = await b.EnsureAsync(ct).ConfigureAwait(false);
+            var hasBase = await baseline.EnsureAsync(ct).ConfigureAwait(false);
+
+            if (!hasA && !hasB && !hasBase)
+            {
+                yield break;
+            }
+
+            var path = MinPath(a.Current, b.Current, baseline.Current);
+            var comparison = _options.NameComparison;
+
+            ScanEntry? aEntry = null;
+            ScanEntry? bEntry = null;
+            ScanEntry? baseEntry = null;
+            var aIsDirectory = false;
+            var bIsDirectory = false;
+
+            if (hasA && PathOrder.Compare(a.Current!.Path, path, comparison) == 0)
+            {
+                if (a.Current.IsDirectory)
+                {
+                    aIsDirectory = true;
+                }
+                else
+                {
+                    aEntry = a.Current;
+                }
+
+                a.Consume();
+            }
+
+            if (hasB && PathOrder.Compare(b.Current!.Path, path, comparison) == 0)
+            {
+                if (b.Current.IsDirectory)
+                {
+                    bIsDirectory = true;
+                }
+                else
+                {
+                    bEntry = b.Current;
+                }
+
+                b.Consume();
+            }
+
+            if (hasBase && PathOrder.Compare(baseline.Current!.Path, path, comparison) == 0)
+            {
+                baseEntry = baseline.Current;
+                baseline.Consume();
+            }
+
+            // 两侧都是目录：目录本身不产生复制/删除动作（子项各自判定）。
+            if (aIsDirectory && bIsDirectory)
+            {
+                continue;
+            }
+
+            // 一侧是目录、另一侧是文件或缺失：类型冲突，停止自动处理。
+            var aConfidence = ConfidenceFor(scanA, path);
+            var bConfidence = ConfidenceFor(scanB, path);
+
+            if (aIsDirectory || bIsDirectory)
+            {
+                yield return new PathDecision
+                {
+                    Path = path,
+                    Result = Unknown($"路径类型冲突：{(aIsDirectory ? "A" : "B")} 侧是目录"),
+                    AConfidence = aConfidence,
+                    BConfidence = bConfidence,
+                };
+
+                continue;
+            }
+
+            var state = new PathState
+            {
+                Path = path,
+                A = BuildObservation(aEntry, aConfidence),
+                B = BuildObservation(bEntry, bConfidence),
+                Base = BuildBaseEntry(baseEntry),
+                HasNameConflict = IsUnderAny(path, scanA.ConflictedPaths) || IsUnderAny(path, scanB.ConflictedPaths),
+            };
+
+            yield return new PathDecision
+            {
+                Path = path,
+                Result = ThreeWayMerge.Decide(state),
+                AConfidence = aConfidence,
+                BConfidence = bConfidence,
+            };
+        }
+    }
+
+    // ---------------------------------------------------------------- 辅助
+
+    private MergeResult? DetectNameConflict(RelativePath previous, RelativePath current)
+    {
+        if (previous == current)
+        {
+            return null;
+        }
+
+        if (PathOrder.CompareKeys(previous, current, _options.NameComparison) != 0)
+        {
+            return null;
+        }
+
+        return Unknown($"名称冲突：{previous} 与 {current} 的比较键相同但原始名称不同");
+    }
+
+    private static MergeResult Unknown(string reason) => new()
+    {
+        Decision = SyncDecision.Unknown,
+        Reason = reason,
+        IsDestructive = false,
+        RequiresConflictCopy = false,
+    };
+
+    private RelativePath MinPath(ScanEntry? a, ScanEntry? b, ScanEntry? baseline)
+    {
+        var result = a?.Path ?? b?.Path ?? baseline!.Path;
+
+        if (a is not null && PathOrder.Compare(a.Path, result, _options.NameComparison) < 0)
+        {
+            result = a.Path;
+        }
+
+        if (b is not null && PathOrder.Compare(b.Path, result, _options.NameComparison) < 0)
+        {
+            result = b.Path;
+        }
+
+        if (baseline is not null && PathOrder.Compare(baseline.Path, result, _options.NameComparison) < 0)
+        {
+            result = baseline.Path;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 观察可信度：失败子树与跳过路径下的条目一律 Incomplete；
+    /// 其余条目在本轮扫描完整的前提下为 Complete。
+    ///
+    /// 失败与跳过都被精确定位到具体目录时，**只影响受影响的子树**
+    /// （规范 §3.1：任意子目录枚举失败，应将受影响子树标记为 Unknown，
+    /// 不得把它的所有后代当作已删除）。清单被截断时保守地整体降级。
+    /// </summary>
+    private static ObservationConfidence ConfidenceFor(ScanResult scan, RelativePath path)
+    {
+        if (IsUnderAny(path, scan.FailedDirectories))
+        {
+            return ObservationConfidence.Incomplete;
+        }
+
+        if (IsUnderAny(path, scan.SkippedPaths))
+        {
+            return ObservationConfidence.Incomplete;
+        }
+
+        if (!scan.IsComplete)
+        {
+            // 失败清单或跳过清单被截断 → 无法定位全部原因，保守降级。
+            if (scan.FailedDirectoryCount > scan.FailedDirectories.Count)
+            {
+                return ObservationConfidence.Incomplete;
+            }
+
+            if (scan.SkippedPathCount > scan.SkippedPaths.Count)
+            {
+                return ObservationConfidence.Incomplete;
+            }
+        }
+
+        return ObservationConfidence.Complete;
+    }
+
+    private static SideObservation BuildObservation(ScanEntry? entry, ObservationConfidence confidence)
+    {
+        if (entry is null)
+        {
+            return SideObservation.Missing(confidence);
+        }
+
+        return new SideObservation
+        {
+            Confidence = ObservationConfidence.Complete,
+            Exists = true,
+            Length = entry.Length,
+            LastWriteTimeUtc = entry.LastWriteTimeUtc,
+            FileId = entry.FileId,
+            Fingerprint = entry.FullHash is { Length: > 0 } hash
+                ? ContentFingerprint.Full(hash, entry.Length)
+                : null,
+            Kind = entry.Kind,
+        };
+    }
+
+    private static BaseEntry? BuildBaseEntry(ScanEntry? entry)
+    {
+        if (entry is null)
+        {
+            return null;
+        }
+
+        return new BaseEntry
+        {
+            Path = entry.Path,
+            Kind = entry.Kind,
+            IsTombstone = entry.IsTombstone,
+            Fingerprint = entry.FullHash is { Length: > 0 } hash
+                ? ContentFingerprint.Full(hash, entry.Length)
+                : null,
+            Length = entry.Length,
+            LastWriteTimeUtc = entry.LastWriteTimeUtc,
+            LastOperationId = entry.LastOperationId,
+        };
+    }
+
+    private static bool IsUnderAny(RelativePath path, IReadOnlyList<string> roots)
+    {
+        for (var i = 0; i < roots.Count; i++)
+        {
+            if (!RelativePath.TryCreate(roots[i], out var root))
+            {
+                continue;
+            }
+
+            if (root.IsRoot)
+            {
+                // 根目录失败：整轮观察都不可信。
+                return true;
+            }
+
+            if (path == root || path.IsUnder(root))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 三路流的头部游标：只缓存一路的当前条目，内存占用与文件数无关。
+    /// </summary>
+    private sealed class Head<T>(IAsyncEnumerable<T>? source)
+    {
+        private readonly IAsyncEnumerator<T>? _enumerator = source?.GetAsyncEnumerator();
+
+        public T? Current { get; private set; }
+
+        public bool HasValue { get; private set; }
+
+        public async ValueTask<bool> EnsureAsync(CancellationToken ct)
+        {
+            if (HasValue)
+            {
+                return true;
+            }
+
+            if (_enumerator is null)
+            {
+                return false;
+            }
+
+            if (await _enumerator.MoveNextAsync().ConfigureAwait(false))
+            {
+                Current = _enumerator.Current;
+                HasValue = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        public void Consume()
+        {
+            HasValue = false;
+            Current = default;
+        }
+    }
+}

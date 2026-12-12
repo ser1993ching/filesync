@@ -1,3 +1,4 @@
+using FileSync.Engine.Reconcile;
 using FileSync.Engine.Scan;
 using FileSync.Storage.Index;
 
@@ -106,5 +107,50 @@ public sealed class ScannerMemoryTests : IDisposable
 
         Assert.True(reader.IsVerified);
         Assert.Equal(510, count);
+    }
+
+    [Fact]
+    public async Task Reconcile_Memory_Does_Not_Grow_With_File_Count()
+    {
+        // 三方 merge-walk 只保留三路的当前条目，内存占用必须与文件数无关。
+        var small = await MeasureReconcileRetainedHeapAsync(100, 100);
+        var large = await MeasureReconcileRetainedHeapAsync(200, 500);
+
+        Assert.True(large < 8 * 1024 * 1024, $"10 万文件判定后存活堆 {large / 1024.0:F1} KB，超出预算。");
+        Assert.True(small < 8 * 1024 * 1024, $"1 万文件判定后存活堆 {small / 1024.0:F1} KB，超出预算。");
+
+        var growth = large - small;
+        Assert.True(growth < 2 * 1024 * 1024, $"文件数 10 倍后存活堆增加 {growth / 1024.0:F1} KB，疑似按文件数增长。");
+    }
+
+    private async Task<long> MeasureReconcileRetainedHeapAsync(int directoryCount, int filesPerDirectory)
+    {
+        var scanner = new Scanner(Options());
+        var endpointA = new SyntheticEndpoint(directoryCount, filesPerDirectory);
+        var endpointB = new SyntheticEndpoint(directoryCount, filesPerDirectory);
+
+        var scanA = await scanner.ScanAsync(endpointA, CancellationToken.None);
+        var scanB = await scanner.ScanAsync(endpointB, CancellationToken.None);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+
+        var reconciler = new Reconciler(new ReconcileOptions());
+        var decisions = 0;
+        await foreach (var decision in reconciler.ReconcileAsync(scanA, scanB, null, CancellationToken.None))
+        {
+            decisions++;
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        var after = GC.GetTotalMemory(forceFullCollection: true);
+
+        Assert.Equal(directoryCount * filesPerDirectory, decisions);
+
+        return after - before;
     }
 }

@@ -25,6 +25,14 @@ public static class PathOrder
     }
 
     /// <summary>
+    /// 只比较比较键（不附加原文字典序收尾）。
+    /// 比较键相同但原始名称不同的两个路径就是**名称冲突**：
+    /// 例如区分大小写时 "Report.txt" 与 "report.txt"（v3 同步引擎 §3.2、§5）。
+    /// </summary>
+    public static int CompareKeys(RelativePath left, RelativePath right, StringComparison comparison) =>
+        CompareSegmentWise(left.Value, right.Value, comparison);
+
+    /// <summary>
     /// 比较两个单级名称（同一目录下的兄弟项）。
     /// 主键按给定规则比较；比较键相同但原始名称不同时按序号比较，
     /// 保证「比较键相同的项必定相邻」，名称冲突检测依赖这一点。

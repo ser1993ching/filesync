@@ -106,6 +106,8 @@ public sealed class Scanner
             TemporaryFileCount = state.TemporaryFileCount,
             IndexPath = summary.Path,
             ConflictedPaths = state.ConflictedPaths,
+            SkippedPaths = state.SkippedPaths,
+            SkippedPathCount = (int)state.SkippedPathCount,
             TraversalMode = ScanTraversalMode.FullTraversal,
             Duration = DateTimeOffset.UtcNow - epoch.StartedAtUtc,
         };
@@ -220,9 +222,11 @@ public sealed class Scanner
                 }
 
                 // 联接/符号链接不跟随，避免环路；其他类型同样跳过。
+                // 被跳过的路径本轮没有观察，其缺失不得视为删除 → 记录下来。
                 if ((raw.Attributes & FileAttributes.ReparsePoint) != 0 || raw.Kind == EntryKind.Other)
                 {
                     state.SkippedPathCount++;
+                    state.OnSkippedPath(raw.Path);
                     continue;
                 }
 
@@ -375,6 +379,7 @@ public sealed class Scanner
 
         private readonly List<string> _failedDirectories = [];
         private readonly List<string> _conflictedPaths = [];
+        private readonly List<string> _skippedPaths = [];
 
         public long EntryCount { get; private set; }
 
@@ -401,6 +406,8 @@ public sealed class Scanner
         public IReadOnlyList<string> FailedDirectories => _failedDirectories;
 
         public IReadOnlyList<string> ConflictedPaths => _conflictedPaths;
+
+        public IReadOnlyList<string> SkippedPaths => _skippedPaths;
 
         public void OnEntry(ScanEntry entry)
         {
@@ -449,6 +456,20 @@ public sealed class Scanner
             if (_conflictedPaths.Count < MaxRecordedDirectories)
             {
                 _conflictedPaths.Add(directory.Value);
+            }
+        }
+
+        public void OnSkippedPath(RelativePath path)
+        {
+            HasSkippedPaths = true;
+
+            // 被跳过的路径本轮没有被观察：扫描不算完整，
+            // 缺失不得据此判定为删除。
+            IsComplete = false;
+
+            if (_skippedPaths.Count < MaxRecordedDirectories)
+            {
+                _skippedPaths.Add(path.Value);
             }
         }
     }

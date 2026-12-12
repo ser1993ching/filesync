@@ -19,6 +19,7 @@ namespace FileSync.Storage.Index;
 ///   int32  pathByteCount
 ///   bytes  path          (UTF-8)
 ///   byte   kind
+///   byte   flags         (bit0 = 墓碑)
 ///   int64  length
 ///   int64  lastWriteUtcTicks
 ///   int32  attributes
@@ -26,7 +27,10 @@ namespace FileSync.Storage.Index;
 ///   bytes  fileId        (UTF-8)
 ///   int32  hashByteCount
 ///   bytes  fullHash      (UTF-8, 十六进制)
+///   int32  operationIdByteCount
+///   bytes  operationId   (UTF-8)
 /// </code>
+/// </summary>
 /// </summary>
 public static class ScanIndexFormat
 {
@@ -42,6 +46,9 @@ public static class ScanIndexFormat
     /// <summary>单条记录的最大长度上限，防止损坏文件引发巨量分配。</summary>
     public const int MaxRecordLength = 64 * 1024;
 
+    /// <summary>记录标志位：墓碑（已确认删除的基线记录）。</summary>
+    public const byte TombstoneFlag = 1;
+
     /// <summary>把一条记录编码进缓冲区，返回写入的字节数。</summary>
     public static int Encode(ScanEntry entry, Span<byte> buffer)
     {
@@ -50,14 +57,17 @@ public static class ScanIndexFormat
         var pathBytes = Encoding.UTF8.GetByteCount(entry.Path.Value);
         var fileIdBytes = entry.FileId is null ? 0 : Encoding.UTF8.GetByteCount(entry.FileId);
         var hashBytes = entry.FullHash is null ? 0 : Encoding.UTF8.GetByteCount(entry.FullHash);
+        var operationIdBytes = entry.LastOperationId is null ? 0 : Encoding.UTF8.GetByteCount(entry.LastOperationId);
 
         var payloadLength = sizeof(int) + pathBytes
+            + sizeof(byte)
             + sizeof(byte)
             + sizeof(long)
             + sizeof(long)
             + sizeof(int)
             + sizeof(int) + fileIdBytes
-            + sizeof(int) + hashBytes;
+            + sizeof(int) + hashBytes
+            + sizeof(int) + operationIdBytes;
 
         if (buffer.Length < payloadLength + sizeof(int))
         {
@@ -75,6 +85,7 @@ public static class ScanIndexFormat
         position += pathBytes;
 
         buffer[position++] = (byte)entry.Kind;
+        buffer[position++] = entry.IsTombstone ? (byte)TombstoneFlag : (byte)0;
 
         BinaryPrimitives.WriteInt64LittleEndian(buffer[position..], entry.Length);
         position += sizeof(long);
@@ -99,6 +110,14 @@ public static class ScanIndexFormat
         {
             Encoding.UTF8.GetBytes(entry.FullHash!, buffer[position..]);
             position += hashBytes;
+        }
+
+        BinaryPrimitives.WriteInt32LittleEndian(buffer[position..], operationIdBytes);
+        position += sizeof(int);
+        if (operationIdBytes > 0)
+        {
+            Encoding.UTF8.GetBytes(entry.LastOperationId!, buffer[position..]);
+            position += operationIdBytes;
         }
 
         return position;
@@ -134,6 +153,8 @@ public static class ScanIndexFormat
         position += pathLength;
 
         var kind = (EntryKind)buffer[position++];
+
+        var flags = buffer[position++];
 
         var length = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
         position += sizeof(long);
@@ -172,6 +193,20 @@ public static class ScanIndexFormat
             position += hashLength;
         }
 
+        var operationIdLength = BinaryPrimitives.ReadInt32LittleEndian(buffer[position..]);
+        position += sizeof(int);
+        string? operationId = null;
+        if (operationIdLength > 0)
+        {
+            if (position + operationIdLength > end)
+            {
+                throw new InvalidDataException("扫描记录的操作标识段非法。");
+            }
+
+            operationId = Encoding.UTF8.GetString(buffer.Slice(position, operationIdLength));
+            position += operationIdLength;
+        }
+
         if (!RelativePath.TryCreate(path, out var relativePath))
         {
             throw new InvalidDataException($"扫描记录包含非法相对路径：{path}");
@@ -186,6 +221,8 @@ public static class ScanIndexFormat
             Attributes = attributes,
             FileId = fileId,
             FullHash = hash,
+            IsTombstone = (flags & TombstoneFlag) != 0,
+            LastOperationId = operationId,
         };
 
         return position;
@@ -199,8 +236,9 @@ public static class ScanIndexFormat
         var pathBytes = Encoding.UTF8.GetByteCount(entry.Path.Value);
         var fileIdBytes = entry.FileId is null ? 0 : Encoding.UTF8.GetByteCount(entry.FileId);
         var hashBytes = entry.FullHash is null ? 0 : Encoding.UTF8.GetByteCount(entry.FullHash);
+        var operationIdBytes = entry.LastOperationId is null ? 0 : Encoding.UTF8.GetByteCount(entry.LastOperationId);
 
-        return sizeof(int) + pathBytes + sizeof(byte) + sizeof(long) + sizeof(long) + sizeof(int)
-            + sizeof(int) + fileIdBytes + sizeof(int) + hashBytes;
+        return sizeof(int) + pathBytes + sizeof(byte) + sizeof(byte) + sizeof(long) + sizeof(long) + sizeof(int)
+            + sizeof(int) + fileIdBytes + sizeof(int) + hashBytes + sizeof(int) + operationIdBytes;
     }
 }
