@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Storage.Index;
