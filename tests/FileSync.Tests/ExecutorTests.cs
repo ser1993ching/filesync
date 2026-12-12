@@ -127,6 +127,46 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteCreateDirectory_IsIdempotentWhenTargetAlreadyExistsAsDirectory()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-idempotent-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(
+                new[] {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(record => record.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCreateDirectory_RejectsFileAtTargetPath()
     {
         var planPath = NewPlanPath();
