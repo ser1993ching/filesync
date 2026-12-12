@@ -184,22 +184,53 @@
   - `FileSync.Platform.Windows.Endpoints.AtomicReplace.TryReplace` —— 公开的原子替换原语。
 - 回归门禁：`tests/FileSync.Tests/AtomicReplaceTests.cs`（5 个断言）。
 
+### 里程碑 1-1：端点抽象、能力档案与提交协议（阶段 1 起手）
+
+- 契约（`FileSync.Abstractions`）：
+  - `IFileSystemEndpoint` 补齐端点原语：流式枚举、元数据、读写、临时文件、Flush、
+    提交、**端点内移动 `MoveAsync`**、回收区、删除。枚举是"物理视图"（含临时文件），
+    "什么是用户文件"由扫描器判断。
+  - `TemporaryFileNaming` —— 临时文件命名约定（`.{目标名}.filesync-tmp.{操作标识}`），
+    目标名过长按单级名称上限截断；解析取**最后一个**标记，目标名本身含标记也能正确还原。
+  - `TemporaryFile` —— 端点返回的临时文件句柄（路径 + 可写流），
+    调用方不需要知道端点怎么生成临时文件名。
+  - `ContentDigest` —— SHA-256 增量摘要（128 KB 固定缓冲），
+    放在 Abstractions 是因为平台层与引擎层都要用，两者是同层兄弟不能互相引用。
+  - **`CommitProtocol`** —— 提交协议的唯一实现（Abstractions 层），本地端点与 NAS 端点共用：
+    复核临时文件（长度 + 摘要）→ 复核目标身份 → 旧版本移入回收区 → 提交（按能力分支）
+    → 提交后复核。提交失败且正式路径为空时把旧版本搬回（不留空目标）；
+    正式路径被他人占用时不覆盖，旧版本留在回收区。
+- 平台实现（`FileSync.Platform.Windows`）：
+  - `WindowsFileSystemEndpoint` —— 本地 NTFS 与 UNC/SMB 共用一套代码，差异只来自能力档案。
+    原子替换走 `FileRenameInfoEx`（`AtomicReplace.TryReplace`），降级路径走不覆盖式改名，
+    目标已存在就失败（绝不静默覆盖别人刚写入的文件）。
+  - 端点不可达（Win32 53/59 等）与"文件不存在"严格区分：查询返回不存在时会再探测可达性，
+    不可达抛 `EndpointUnavailable`（否则远端会被当成空目录 → 批量删除）。
+  - 读写一律 `FileShare.ReadWrite | FileShare.Delete`（实验六结论）。
+  - `WindowsErrorClassifier` 补 80/183（目标已存在 → 永久性冲突）。
+- 门禁：`tests/FileSync.Tests/WindowsFileSystemEndpointTests.cs`（每例独占临时目录）、
+  `CommitProtocolTests.cs`（用内存假端点注入提交阶段故障）、`TemporaryFileNamingTests.cs`；
+  假端点 `FakeEndpoint` 升级为完整实现并复用同一个 `CommitProtocol`。
+- **实现过程中查出的两个真实缺陷**（都已修）：
+  1. `FileInfo.Exists` 对**目录恒为 false** —— 用它判断目录会让子目录整个消失
+     （枚举与元数据两处都中招），改用 `File.GetAttributes`。
+  2. 提交前必须**释放临时文件的写入句柄**：改名之后句柄仍指向正式路径上的文件，
+     别的程序再以独占方式打开它就会失败（Windows 共享模式冲突）。
+- 测试总数 167：160 通过 / 0 失败 / 7 跳过（跳过项是需要 SMB 环境的用例）。
+
 ## 进行中
 
-- 阶段 0 退出条件复核；随后进入阶段 1（可靠同步核心）。
+- 阶段 1（可靠同步核心）已启动；里程碑 1-1（端点抽象 + 能力档案 + 提交协议）已完成。
 
 ## 下一步
 
-1. **阶段 0 退出条件复核**（总览 §8）：逐条对照清单，确认每个关键语义都有可复现实验结论、
-   每个不可靠能力都有安全降级方案。
-2. **进入阶段 1：可靠同步核心** —— 端点抽象、扫描、三方判定接入、计划、事务执行、回收区、恢复。
-   建议顺序（上游依赖最少的前置优先）：
-   a. 端点抽象（`IFileSystemEndpoint` 的 Windows 实现 + FakeEndpoint）+ 端点能力档案；
-   b. 扫描器（流式、有界内存，对齐实验七的曲线）；
-   c. 三方判定接入扫描结果（复用 `ThreeWayMerge`）；
-   d. 计划生成与事务执行（按实验八的协议重写）；
-   e. 回收区与恢复器（按实验八的判定表）。
-3. 阶段 1 期间继续跟进两个环境缺口：管理员权限复测 USN、真实商用 NAS 探测。
+1. **阶段 1 里程碑 1-2：扫描器** —— 流式、有界内存（对齐实验七的曲线：100 万文件存活堆 ~450 KB）。
+   必须用 `TemporaryFileNaming` 过滤临时文件；端点不可达时抛端点级错误（不完整扫描），
+   不得返回空目录冒充成功。
+2. **阶段 1 里程碑 1-3**：三方判定接入扫描结果（复用 `ThreeWayMerge`）。
+3. **阶段 1 里程碑 1-4**：计划生成与事务执行（按 `CommitProtocol` 的顺序重放，每一步先落 journal 再动作）。
+4. **阶段 1 里程碑 1-5**：回收区与恢复器（按实验八的判定表）。
+5. 阶段 1 期间继续跟进两个环境缺口：管理员权限复测 USN、真实商用 NAS 探测。
 
 ## 已知风险与未决问题
 
@@ -220,6 +251,13 @@
 - Git Bash 会把 UNC 路径与相关环境变量里的 `\\` 折叠成 `\`：命令行传 UNC 会失效，
   环境变量必须在 Windows 侧（PowerShell）设置。工具已用 `--unc-server` / `--unc-share` 规避。
 - WSL 里的 Samba 对 `interfaces` 匹配很敏感（`0.0.0.0/8` 只覆盖 0.x 段），实验环境不要限制 `interfaces`。
+- **端点枚举是「物理视图」**：临时文件与目标同目录，必然出现在枚举结果里。
+  扫描器必须用 `TemporaryFileNaming` 过滤，否则会把半截临时文件当用户文件同步出去。
+- **提交前必须释放临时文件的写入句柄**：改名之后句柄仍指向正式路径上的那个文件，
+  别的程序以独占方式打开它会失败（Windows 共享模式冲突）。
+- 目录元数据不能用 `FileInfo.Exists` 判断（对目录恒为 false），必须用 `File.GetAttributes`。
+- `IFileSystemEndpoint` 的临时文件契约：路径由端点给出（`TemporaryFile` 句柄），
+  调用方不自己拼文件名；同一 operationId 的残留临时文件会被替换。
 
 ## 最近一次 commit
 
@@ -230,4 +268,5 @@
 - `469189f feat(platform): 阶段 0 实验四 —— SMB/UNC 端点能力探测与降级提交协议`
 - `9478134 feat(platform): 阶段 0 实验五 —— SMB 断线/重连/权限变化与错误码映射`
 - `5291c0d feat(platform): 阶段 0 实验六 —— NAS 任务租约与双客户端竞争`
-- （下一步：提交里程碑 0-8 / 0-9）
+- `5110252 feat(platform): 阶段 0 实验七/八 —— 扫描内存曲线、提交协议崩溃恢复与退出复核`
+- （本次提交：里程碑 1-1 端点抽象 + 能力档案 + 提交协议）

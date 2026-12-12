@@ -1,0 +1,566 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using FileSync.Abstractions.Content;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Platform.Windows.Native;
+
+namespace FileSync.Platform.Windows.Endpoints;
+
+/// <summary>
+/// Windows 文件系统端点实现。本地 NTFS 与 UNC/SMB 共用一套代码，行为差异由能力档案决定。
+///
+/// 依据阶段 0 实验的结论（docs/experiments/）：
+/// - 实验一、四：原子替换用 `FileRenameInfoEx`；SMB 不支持该原语，必须走降级协议；
+/// - 实验四：降级协议 = 旧版本移入回收区 → 新文件移入正式路径；
+/// - 实验五：端点不可达（Win32 53/59）不得映射成"文件不存在"；
+/// - 实验六：读写一律以 `FileShare.ReadWrite | FileShare.Delete` 打开，避免互相阻塞；
+/// - 实验八：恢复与提交都必须先保住旧版本，再提交新版本。
+///
+/// 提交顺序本身由 <see cref="CommitProtocol"/> 实现，端点只提供原语；
+/// 本地 NTFS 的结论不得外推到 NAS，能力分支一律读 <see cref="EndpointDescriptor.Capabilities"/>。
+/// </summary>
+public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
+{
+    private readonly string _root;
+    private readonly bool _resolveFileIds;
+
+    public WindowsFileSystemEndpoint(EndpointDescriptor descriptor, bool resolveFileIds = false)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+
+        Descriptor = descriptor;
+        _root = descriptor.CanonicalRootPath;
+        _resolveFileIds = resolveFileIds;
+    }
+
+    public EndpointDescriptor Descriptor { get; }
+
+    /// <summary>
+    /// 探测能力并构造端点。能力档案来自真实探测，未探测的能力按保守（不保证原子）处理。
+    /// </summary>
+    public static WindowsFileSystemEndpoint CreateProbed(string rootPath, bool resolveFileIds = false)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(rootPath);
+
+        var probe = new EndpointCapabilityProbe(rootPath);
+        var report = probe.Probe();
+        var descriptor = BuildDescriptor(report);
+
+        return new WindowsFileSystemEndpoint(descriptor, resolveFileIds);
+    }
+
+    /// <summary>把能力探测报告转成端点能力档案。</summary>
+    public static EndpointDescriptor BuildDescriptor(EndpointCapabilityReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        var isRemote = report.Kind == EndpointKind.SmbUnc;
+        var capabilities = report.Capabilities;
+        var fileLocking = report.Find("文件锁 / 独占共享")?.Support == CapabilitySupport.Supported;
+        var supportsAds = report.Find("备用数据流（ADS）")?.Support == CapabilitySupport.Supported;
+
+        return new EndpointDescriptor
+        {
+            EndpointId = $"{report.Kind}:{report.VolumeName}",
+            Kind = report.Kind,
+            OriginalRootPath = report.ProbeRoot,
+            CanonicalRootPath = report.ProbeRoot,
+            FileSystemType = report.FileSystemType,
+            ServerIdentity = isRemote ? report.VolumeName.Split('\\')[0] : report.VolumeRoot,
+            RootIdentity = isRemote ? report.VolumeName : $"0x{report.VolumeSerialNumber:X8}",
+            Comparison = PathComparisonRules.WindowsNtfs with
+            {
+                SupportsAlternateDataStreams = supportsAds,
+            },
+            Timestamps = new TimestampSemantics(TimestampPrecision.Nanosecond, true, false),
+            FileIdentity = new FileIdentitySemantics(
+                IsStable: capabilities.HasFlag(EndpointCapabilities.StableFileId),
+                Scope: isRemote ? "共享" : "卷",
+                SurvivesRestart: capabilities.HasFlag(EndpointCapabilities.PersistentFileId)),
+            Durability = new DurabilitySemantics(
+                AtomicCreate: capabilities.HasFlag(EndpointCapabilities.AtomicCreate),
+                SameDirectoryRename: capabilities.HasFlag(EndpointCapabilities.SameDirectoryRename),
+                AtomicReplace: capabilities.HasFlag(EndpointCapabilities.AtomicReplace),
+                DurableFlush: capabilities.HasFlag(EndpointCapabilities.DurableFlush),
+                FileLocking: fileLocking),
+            Capabilities = capabilities,
+            AvailableBytes = null,
+            CapabilityVersion = 1,
+            ProbedAt = report.ProbedAtUtc,
+        };
+    }
+
+    // ---------------------------------------------------------------- 路径
+
+    /// <summary>把端点内相对路径解析为系统绝对路径。</summary>
+    private string Resolve(RelativePath path)
+    {
+        if (path.IsRoot)
+        {
+            return _root;
+        }
+
+        return Path.Combine(_root, path.Value.Replace(RelativePath.Separator, Path.DirectorySeparatorChar));
+    }
+
+    /// <summary>原生调用需要扩展长度前缀；托管 API 不需要。</summary>
+    private static string ToExtendedPath(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        return path.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + path[2..]
+            : @"\\?\" + path;
+    }
+
+    // ---------------------------------------------------------------- 探测
+
+    public ValueTask<EndpointProbeResult> ProbeAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var probe = new EndpointCapabilityProbe(Descriptor.CanonicalRootPath);
+        var report = probe.Probe();
+
+        return ValueTask.FromResult(new EndpointProbeResult
+        {
+            IsReachable = true,
+            Descriptor = BuildDescriptor(report),
+            Warnings = report.Unproven,
+            UnsupportedOperations = report.Findings
+                .Where(f => f.Support == CapabilitySupport.Unsupported)
+                .Select(f => f.Name)
+                .ToArray(),
+            ProbedAtUtc = report.ProbedAtUtc,
+            CapabilityVersion = 1,
+        });
+    }
+
+    // ---------------------------------------------------------------- 枚举
+
+    /// <summary>
+    /// 流式枚举直接子项。任何时刻只持有当前目录的条目，不累积整棵树。
+    ///
+    /// 临时文件也会被枚举出来：端点是文件系统的忠实视图，
+    /// "哪些是用户文件"由扫描器用 TemporaryFileNaming 判断。
+    /// </summary>
+    public async IAsyncEnumerable<DirectoryEntry> EnumerateAsync(
+        RelativePath directory,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var absolute = Resolve(directory);
+
+        // 目录枚举本身是同步 I/O，这里用同步枚举器流式产出，不把整目录物化成列表。
+        var files = EnumerateSafely(() => Directory.EnumerateFiles(absolute), directory);
+        var directories = EnumerateSafely(() => Directory.EnumerateDirectories(absolute), directory);
+
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var entry = await DescribeAsync(file, ct).ConfigureAwait(false);
+            if (entry is not null)
+            {
+                yield return entry;
+            }
+        }
+
+        foreach (var child in directories)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var entry = await DescribeAsync(child, ct).ConfigureAwait(false);
+            if (entry is not null)
+            {
+                yield return entry;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 建立目录枚举器。打开枚举器时的错误（目录不存在、被拒绝）立刻转成端点错误；
+    /// 枚举过程中出现的错误在取下一项时抛出，同样由调用方看到。
+    /// </summary>
+    private static IEnumerable<string> EnumerateSafely(Func<IEnumerable<string>> factory, RelativePath directory)
+    {
+        try
+        {
+            return factory();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, directory);
+        }
+    }
+
+    /// <summary>
+    /// 取一个条目的元数据。文件在枚举后消失属于正常竞态，返回 null 而不是报错。
+    /// </summary>
+    private async Task<DirectoryEntry?> DescribeAsync(string absolute, CancellationToken ct)
+    {
+        FileAttributes attributes;
+        long length = 0;
+
+        try
+        {
+            // FileInfo.Exists 对目录恒为 false，目录必须用属性判断。
+            attributes = File.GetAttributes(absolute);
+
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                length = new FileInfo(absolute).Length;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, null);
+        }
+
+        var isDirectory = (attributes & FileAttributes.Directory) != 0;
+        var relative = ToRelative(absolute);
+        var fileId = _resolveFileIds && !isDirectory
+            ? TryGetFileId(absolute)
+            : null;
+
+        await Task.CompletedTask;
+        ct.ThrowIfCancellationRequested();
+
+        return new DirectoryEntry
+        {
+            Path = relative,
+            Kind = isDirectory ? EntryKind.Directory : EntryKind.File,
+            Length = length,
+            LastWriteTimeUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(absolute), TimeSpan.Zero),
+            Attributes = attributes,
+            FileId = fileId,
+        };
+    }
+
+    /// <summary>把系统绝对路径还原成端点内相对路径。</summary>
+    private RelativePath ToRelative(string absolute)
+    {
+        if (absolute.StartsWith(_root, StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = absolute[_root.Length..].Trim(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return rest.Length == 0 ? RelativePath.Root : RelativePath.Parse(rest.Replace(Path.DirectorySeparatorChar, RelativePath.Separator));
+        }
+
+        return RelativePath.Parse(Path.GetFileName(absolute));
+    }
+
+    // ---------------------------------------------------------------- 元数据
+
+    public async ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = Resolve(path);
+        FileAttributes attributes;
+        long length;
+
+        try
+        {
+            // FileInfo.Exists 对目录恒为 false，目录必须用属性判断。
+            attributes = File.GetAttributes(absolute);
+            length = (attributes & FileAttributes.Directory) == 0 ? new FileInfo(absolute).Length : 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // 端点不可达与文件不存在必须区分开：不可达要抛端点级错误。
+            ProbeReachability(absolute);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+
+        var isDirectory = (attributes & FileAttributes.Directory) != 0;
+        var fileId = TryGetFileId(absolute);
+
+        await Task.CompletedTask;
+
+        return new FileMetadata
+        {
+            Path = path,
+            Kind = isDirectory ? EntryKind.Directory : EntryKind.File,
+            Length = length,
+            LastWriteTimeUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(absolute), TimeSpan.Zero),
+            Attributes = attributes,
+            FileId = fileId,
+        };
+    }
+
+    /// <summary>
+    /// 当查询返回"不存在"时，确认端点本身是可达的。
+    /// UNC 上服务端不可达也会报路径不存在，若不区分就会把远端当成空目录（批量删除风险）。
+    /// </summary>
+    private void ProbeReachability(string absolute)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(absolute) ?? _root;
+            using var enumerator = Directory
+                .EnumerateFileSystemEntries(directory, "*", new EnumerationOptions { IgnoreInaccessible = false, RecurseSubdirectories = false })
+                .GetEnumerator();
+
+            _ = enumerator.MoveNext();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, null);
+        }
+    }
+
+    // ---------------------------------------------------------------- 读写
+
+    public async ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            // 共享读写 + 共享删除：既不阻塞别人，也不被别人阻塞（实验六结论）。
+            var stream = new FileStream(
+                Resolve(path),
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                ContentDigest.BufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            await Task.CompletedTask;
+            return stream;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+    }
+
+    public async ValueTask<TemporaryFile> CreateNewTemporaryAsync(
+        RelativePath targetPath,
+        string operationId,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // 临时文件必须与目标同目录（同卷），且名称唯一、不覆盖既有文件。
+        var temporary = TemporaryFileNaming.CreatePath(targetPath, operationId);
+        var absolute = Resolve(temporary);
+
+        try
+        {
+            // 同一 operationId 的残留临时文件属于本次操作，直接替换，避免 CREATE_NEW 失败。
+            if (File.Exists(absolute))
+            {
+                File.Delete(absolute);
+            }
+
+            var stream = new FileStream(
+                absolute,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete,
+                ContentDigest.BufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            await Task.CompletedTask;
+            return new TemporaryFile(temporary, stream);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, temporary);
+        }
+    }
+
+    public async ValueTask FlushFileAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            using var handle = File.OpenHandle(
+                Resolve(path),
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.None);
+
+            if (!WindowsNative.FlushFileBuffers(handle))
+            {
+                var error = Marshal.GetLastWin32Error();
+                throw new EndpointException(
+                    WindowsErrorClassifier.Classify(error),
+                    $"FlushFileBuffers 失败，Win32 错误 {error}",
+                    path);
+            }
+
+            await Task.CompletedTask;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+    }
+
+    // ---------------------------------------------------------------- 提交
+
+    /// <summary>
+    /// 提交由 <see cref="CommitProtocol"/> 统一实现，端点只提供原语：
+    /// 复核（读文件）、旧版本移入回收区（移动）、提交（按能力分支的改名）、
+    /// 提交后复核。这样本地端点与 NAS 端点走的是同一套协议，行为差异只来自能力档案。
+    /// </summary>
+    public async ValueTask<CommitResult> CommitAsync(CommitRequest request, CancellationToken ct) =>
+        await CommitProtocol.ExecuteAsync(this, request, ct).ConfigureAwait(false);
+
+    // ---------------------------------------------------------------- 移动
+
+    /// <summary>
+    /// 端点内的移动（改名）。是否允许覆盖取决于端点能力：
+    /// 有原子替换能力时按 Windows 语义覆盖；没有时目标已存在就失败，绝不静默覆盖他人文件。
+    /// </summary>
+    public async ValueTask<MoveResult> MoveAsync(
+        RelativePath source,
+        RelativePath target,
+        bool replaceExisting,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var sourceAbsolute = Resolve(source);
+        var targetAbsolute = Resolve(target);
+
+        try
+        {
+            var atomic = Descriptor.Capabilities.HasFlag(EndpointCapabilities.AtomicReplace);
+
+            if (replaceExisting && atomic)
+            {
+                if (!AtomicReplace.TryReplace(sourceAbsolute, targetAbsolute, out var error))
+                {
+                    return FailedMove(
+                        WindowsErrorClassifier.Classify(error),
+                        $"原子替换失败，Win32 错误 {error}");
+                }
+
+                await Task.CompletedTask;
+                return new MoveResult { Succeeded = true, UsedAtomicReplace = true };
+            }
+
+            // 降级路径：不覆盖式改名。目标已存在说明有别人动过，不得静默覆盖。
+            if (replaceExisting && File.Exists(targetAbsolute))
+            {
+                return FailedMove(
+                    EndpointErrorKind.PermanentIo,
+                    "目标已存在且端点不具备原子替换能力，拒绝覆盖。");
+            }
+
+            File.Move(sourceAbsolute, targetAbsolute);
+            await Task.CompletedTask;
+            return new MoveResult { Succeeded = true, UsedAtomicReplace = false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var translated = Translate(ex, target);
+            return FailedMove(translated.Kind, translated.Message);
+        }
+    }
+
+    private static MoveResult FailedMove(EndpointErrorKind kind, string message) => new()
+    {
+        Succeeded = false,
+        UsedAtomicReplace = false,
+        ErrorKind = kind,
+        ErrorMessage = message,
+    };
+
+    // ---------------------------------------------------------------- 回收区与删除
+
+    public async ValueTask MoveToRecycleAsync(RelativePath source, RelativePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var sourceAbsolute = Resolve(source);
+        var recycleAbsolute = Resolve(recyclePath);
+
+        try
+        {
+            var directory = Path.GetDirectoryName(recycleAbsolute);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            // 移动而不是删除：旧版本必须可恢复。
+            File.Move(sourceAbsolute, recycleAbsolute);
+            await Task.CompletedTask;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, source);
+        }
+    }
+
+    public async ValueTask DeleteAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            File.Delete(Resolve(path));
+            await Task.CompletedTask;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
+        }
+    }
+
+    // ---------------------------------------------------------------- 辅助
+
+    /// <summary>取文件身份标识（卷序列号 + 文件索引）。不可用时返回 null。</summary>
+    private static string? TryGetFileId(string absolute)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(
+                ToExtendedPath(absolute),
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.None);
+
+            if (!WindowsNative.GetFileInformationByHandle(handle, out var info))
+            {
+                return null;
+            }
+
+            var index = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            return $"{info.VolumeSerialNumber:X8}:{index:X16}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>把底层异常转成结构化的端点错误。</summary>
+    private static EndpointException Translate(Exception ex, RelativePath? path)
+    {
+        var kind = WindowsErrorClassifier.Classify(ex);
+        return new EndpointException(kind, ex.Message, path, ex);
+    }
+}

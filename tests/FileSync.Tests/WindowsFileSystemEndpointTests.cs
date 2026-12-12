@@ -1,0 +1,334 @@
+using System.Text;
+using FileSync.Abstractions.Content;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Platform.Windows.Endpoints;
+
+namespace FileSync.Tests;
+
+/// <summary>
+/// Windows 端点实现的回归门禁（阶段 1 里程碑 1-1）。
+///
+/// 每个用例独占一个临时目录：端点的提交会真的改动目标文件，
+/// 共享目录会让用例之间互相污染。
+///
+/// 覆盖：流式枚举（含临时文件的可见性与可识别性）、元数据、读写、临时文件、
+/// 提交协议（含旧版本保留）、回收区与删除、端点能力档案。
+/// </summary>
+public sealed class WindowsFileSystemEndpointTests : IDisposable
+{
+    private readonly string _root;
+    private readonly WindowsFileSystemEndpoint _endpoint;
+
+    public WindowsFileSystemEndpointTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "filesync-endpoint-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+
+        Directory.CreateDirectory(Path.Combine(_root, "sub"));
+        File.WriteAllText(Path.Combine(_root, "a.txt"), "alpha");
+        File.WriteAllText(Path.Combine(_root, "b.txt"), "bravo");
+        File.WriteAllText(Path.Combine(_root, "sub", "c.txt"), "charlie");
+
+        _endpoint = WindowsFileSystemEndpoint.CreateProbed(_root);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root))
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task Enumerate_Returns_Direct_Children_Only()
+    {
+        var entries = await EnumerateAsync(RelativePath.Root);
+
+        var names = entries.Select(e => e.Path.Value).OrderBy(v => v, StringComparer.Ordinal).ToArray();
+
+        Assert.Equal(["a.txt", "b.txt", "sub"], names);
+        Assert.DoesNotContain("sub/c.txt", names);
+    }
+
+    [Fact]
+    public async Task Enumerate_Includes_Temporary_Files_And_They_Are_Identifiable()
+    {
+        // 端点是文件系统的忠实视图：临时文件会出现在枚举结果里，
+        // 但必须能被扫描器用统一命名约定识别出来。
+        using var temporary = await _endpoint.CreateNewTemporaryAsync(RelativePath.Parse("a.txt"), "op-1", CancellationToken.None);
+
+        var entries = await EnumerateAsync(RelativePath.Root);
+
+        var temp = entries.Single(e => e.Path.Value == temporary.Path.Value);
+        Assert.Equal(EntryKind.File, temp.Kind);
+        Assert.True(TemporaryFileNaming.IsTemporaryFileName(temp.Path.Name));
+        Assert.True(TemporaryFileNaming.TryParse(temp.Path.Name, out var targetName, out var operationId));
+        Assert.Equal("a.txt", targetName);
+        Assert.Equal("op-1", operationId);
+    }
+
+    [Fact]
+    public async Task Enumerate_Reports_Length_And_Kind()
+    {
+        var entries = await EnumerateAsync(RelativePath.Root);
+
+        var a = entries.Single(e => e.Path.Value == "a.txt");
+        var sub = entries.Single(e => e.Path.Value == "sub");
+
+        Assert.Equal(EntryKind.File, a.Kind);
+        Assert.Equal(5, a.Length);
+        Assert.Equal(EntryKind.Directory, sub.Kind);
+    }
+
+    [Fact]
+    public async Task GetMetadata_Returns_Null_For_Missing_File()
+    {
+        var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("missing.txt"), CancellationToken.None);
+
+        Assert.Null(metadata);
+    }
+
+    [Fact]
+    public async Task GetMetadata_Returns_Length_And_FileId()
+    {
+        var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("a.txt"), CancellationToken.None);
+
+        Assert.NotNull(metadata);
+        Assert.Equal(5, metadata!.Length);
+        Assert.False(string.IsNullOrEmpty(metadata.FileId));
+    }
+
+    [Fact]
+    public async Task GetMetadata_Of_Directory_Reports_Directory_Kind()
+    {
+        var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("sub"), CancellationToken.None);
+
+        Assert.NotNull(metadata);
+        Assert.Equal(EntryKind.Directory, metadata!.Kind);
+        Assert.Equal(0, metadata.Length);
+    }
+
+    [Fact]
+    public async Task OpenRead_Returns_Content()
+    {
+        await using var stream = await _endpoint.OpenReadAsync(RelativePath.Parse("a.txt"), CancellationToken.None);
+        using var reader = new StreamReader(stream);
+
+        Assert.Equal("alpha", await reader.ReadToEndAsync());
+    }
+
+    [Fact]
+    public async Task OpenRead_Of_Missing_File_Throws_NotFound()
+    {
+        var exception = await Assert.ThrowsAsync<EndpointException>(async () =>
+            await _endpoint.OpenReadAsync(RelativePath.Parse("missing.txt"), CancellationToken.None));
+
+        Assert.Equal(EndpointErrorKind.NotFound, exception.Kind);
+    }
+
+    [Fact]
+    public async Task CreateNewTemporary_Uses_Shared_Naming_Contract()
+    {
+        using var temporary = await _endpoint.CreateNewTemporaryAsync(RelativePath.Parse("a.txt"), "op-1", CancellationToken.None);
+
+        Assert.Equal(TemporaryFileNaming.Create("a.txt", "op-1"), temporary.Path.Name);
+        Assert.Equal(_root, Path.GetDirectoryName(Absolute(temporary.Path)));
+        Assert.True(File.Exists(Absolute(temporary.Path)));
+    }
+
+    [Fact]
+    public async Task CreateNewTemporary_Replaces_Leftover_Of_Same_Operation()
+    {
+        // 同 operationId 的残留临时文件属于本次操作，必须能被重新创建。
+        var first = await _endpoint.CreateNewTemporaryAsync(RelativePath.Parse("a.txt"), "op-1", CancellationToken.None);
+        await first.Content.WriteAsync("stale"u8.ToArray());
+        await first.Content.FlushAsync();
+        var firstPath = first.Path;
+        first.Dispose();
+
+        using var second = await _endpoint.CreateNewTemporaryAsync(RelativePath.Parse("a.txt"), "op-1", CancellationToken.None);
+
+        Assert.Equal(firstPath, second.Path);
+        Assert.Equal(0, new FileInfo(Absolute(second.Path)).Length);
+    }
+
+    [Fact]
+    public async Task Commit_Replaces_Target_And_Preserves_Old_Version_In_Recycle()
+    {
+        // 规范 §4.1：覆盖必须先把旧版本移入回收区，否则旧版本会被静默丢失。
+        var content = Encoding.UTF8.GetBytes("new-content");
+        var temporary = await CreateTemporaryAsync(content);
+        var expectedHash = ContentDigest.OfFile(Absolute(temporary.Path), CancellationToken.None);
+
+        // 提交前必须释放写入句柄：改名之后句柄仍指向正式路径上的文件。
+        temporary.Dispose();
+
+        var result = await _endpoint.CommitAsync(
+            new CommitRequest
+            {
+                TemporaryPath = temporary.Path,
+                TargetPath = RelativePath.Parse("a.txt"),
+                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                ExpectedLength = content.Length,
+                ExpectedFullHash = expectedHash,
+            },
+            CancellationToken.None);
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.Equal("new-content", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, ".recycle", "a.txt")));
+    }
+
+    [Fact]
+    public async Task Commit_Rejects_Digest_Mismatch_And_Leaves_Target_Untouched()
+    {
+        var content = Encoding.UTF8.GetBytes("new-content");
+        var temporary = await CreateTemporaryAsync(content);
+        temporary.Dispose();
+
+        var result = await _endpoint.CommitAsync(
+            new CommitRequest
+            {
+                TemporaryPath = temporary.Path,
+                TargetPath = RelativePath.Parse("a.txt"),
+                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                ExpectedLength = content.Length,
+                ExpectedFullHash = new string('0', 64),
+            },
+            CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(EndpointErrorKind.PermanentIo, result.ErrorKind);
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
+        Assert.False(Directory.Exists(Path.Combine(_root, ".recycle")));
+    }
+
+    [Fact]
+    public async Task Commit_Without_Recycle_Path_Refuses_To_Overwrite()
+    {
+        var content = Encoding.UTF8.GetBytes("new-content");
+        var temporary = await CreateTemporaryAsync(content);
+        var expectedHash = ContentDigest.OfFile(Absolute(temporary.Path), CancellationToken.None);
+        temporary.Dispose();
+
+        var result = await _endpoint.CommitAsync(
+            new CommitRequest
+            {
+                TemporaryPath = temporary.Path,
+                TargetPath = RelativePath.Parse("a.txt"),
+                RecyclePath = null,
+                ExpectedLength = content.Length,
+                ExpectedFullHash = expectedHash,
+            },
+            CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(EndpointErrorKind.UnsupportedCapability, result.ErrorKind);
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
+    }
+
+    [Fact]
+    public async Task Commit_When_Recycle_Location_Unusable_Keeps_Target_And_Reports_Classified_Error()
+    {
+        // ".recycle" 是一个普通文件，回收区建不出来：旧版本必须留在原处，错误必须分类。
+        File.WriteAllText(Path.Combine(_root, ".recycle"), "not-a-directory");
+
+        var content = Encoding.UTF8.GetBytes("new-content");
+        var temporary = await CreateTemporaryAsync(content);
+        var expectedHash = ContentDigest.OfFile(Absolute(temporary.Path), CancellationToken.None);
+        temporary.Dispose();
+
+        var result = await _endpoint.CommitAsync(
+            new CommitRequest
+            {
+                TemporaryPath = temporary.Path,
+                TargetPath = RelativePath.Parse("a.txt"),
+                RecyclePath = RelativePath.Parse(".recycle/a.txt"),
+                ExpectedLength = content.Length,
+                ExpectedFullHash = expectedHash,
+            },
+            CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.NotEqual(EndpointErrorKind.Unknown, result.ErrorKind);
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_root, "a.txt")));
+    }
+
+    [Fact]
+    public async Task MoveToRecycle_Moves_Instead_Of_Deleting()
+    {
+        await _endpoint.MoveToRecycleAsync(
+            RelativePath.Parse("b.txt"),
+            RelativePath.Parse(".recycle/b.txt"),
+            CancellationToken.None);
+
+        Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
+        Assert.Equal("bravo", await File.ReadAllTextAsync(Path.Combine(_root, ".recycle", "b.txt")));
+    }
+
+    [Fact]
+    public async Task Delete_Removes_File()
+    {
+        await _endpoint.DeleteAsync(RelativePath.Parse("b.txt"), CancellationToken.None);
+
+        Assert.False(File.Exists(Path.Combine(_root, "b.txt")));
+    }
+
+    [Fact]
+    public void Descriptor_Reflects_Probed_Capabilities()
+    {
+        var descriptor = _endpoint.Descriptor;
+
+        Assert.Equal(EndpointKind.LocalNtfs, descriptor.Kind);
+        Assert.True(descriptor.Capabilities.HasFlag(EndpointCapabilities.AtomicCreate));
+        Assert.True(descriptor.Capabilities.HasFlag(EndpointCapabilities.AtomicReplace));
+        Assert.False(descriptor.Capabilities.HasFlag(EndpointCapabilities.DurableFlush));
+        Assert.True(descriptor.Durability.AtomicReplace);
+        Assert.False(descriptor.Durability.DurableFlush);
+    }
+
+    [Fact]
+    public async Task Flush_Succeeds_But_Does_Not_Claim_Durability()
+    {
+        await _endpoint.FlushFileAsync(RelativePath.Parse("a.txt"), CancellationToken.None);
+
+        // Flush 成功不等于掉电持久化，端点不得声明 DurableFlush。
+        Assert.False(_endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.DurableFlush));
+    }
+
+    // ---------------------------------------------------------------- 辅助
+
+    private async Task<List<DirectoryEntry>> EnumerateAsync(RelativePath directory)
+    {
+        var entries = new List<DirectoryEntry>();
+        await foreach (var entry in _endpoint.EnumerateAsync(directory, CancellationToken.None))
+        {
+            entries.Add(entry);
+        }
+
+        return entries;
+    }
+
+    private async Task<TemporaryFile> CreateTemporaryAsync(byte[] content)
+    {
+        var temporary = await _endpoint.CreateNewTemporaryAsync(RelativePath.Parse("a.txt"), "op-1", CancellationToken.None);
+        await temporary.Content.WriteAsync(content);
+        await temporary.Content.FlushAsync();
+
+        return temporary;
+    }
+
+    private string Absolute(RelativePath relative) =>
+        Path.Combine(_root, relative.Value.Replace('/', Path.DirectorySeparatorChar));
+}

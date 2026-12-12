@@ -47,6 +47,10 @@ public static class WindowsErrorClassifier
         206 => EndpointErrorKind.PathTooLong,        // ERROR_FILENAME_EXCED_RANGE
         1117 => EndpointErrorKind.InvalidName,       // ERROR_DIRECTORY
 
+        // 目标已存在：降级协议下不得覆盖他人文件，按永久性冲突处理。
+        80 => EndpointErrorKind.PermanentIo,         // ERROR_FILE_EXISTS
+        183 => EndpointErrorKind.PermanentIo,        // ERROR_ALREADY_EXISTS
+
         // 容量与磁盘。
         112 => EndpointErrorKind.OutOfSpace,         // ERROR_DISK_FULL
 
