@@ -1,4 +1,4 @@
-# 实验结论：SMB / UNC 端点能力探测
+# 实验结论：SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） / UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径） 端点能力探测
 
 > 阶段 0 技术验证实验（实验四）。结论来自可复现的观察，不是假设。
 > 规范来源：`docs/v3-NAS与本地文件系统适配层.md` §7 / §10，`docs/v3-文件操作事务与崩溃恢复.md` §3.3 / §8。
@@ -6,7 +6,7 @@
 
 ## 1. 目的
 
-实验一只在本地 NTFS 上验证过提交原语。总览 §7 要求「真实 NAS 验证必须在阶段 0 开始」，
+实验一只在本地 NTFS（New Technology File System，新技术文件系统） 上验证过提交原语。总览 §7 要求「真实 NAS（Network Attached Storage，网络附加存储） 验证必须在阶段 0 开始」，
 `docs/v3-NAS与本地文件系统适配层.md` §10 要求「真实集成测试至少覆盖 Windows NTFS + 两种 SMB 服务端」。
 本实验把同一套能力探测跑到三种真实端点上，答案出能力差异矩阵，而不是把本地结论外推到 NAS。
 
@@ -16,7 +16,7 @@
 |---|---|---|---|
 | 本地 NTFS | `E:\` | 本机 NTFS 卷 | 实验一同一端点，作为对照组 |
 | Windows SMB | `\\localhost\E$` | Windows 内置 SMB 服务端 | 管理共享，走 Windows 重定向器 |
-| Samba SMB | `\\172.22.255.186\filesync` | WSL 内的 Samba 4.15.13 | 与 Windows 服务端**不同的实现** |
+| Samba SMB | `\\172.22.255.186\filesync` | WSL（Windows Subsystem for Linux，适用于 Linux 的 Windows 子系统） 内的 Samba 4.15.13 | 与 Windows 服务端**不同的实现** |
 
 Samba 端点的搭建步骤见 `tools/smb-lab/`（脚本 + 说明），可完整重建。
 
@@ -35,7 +35,7 @@ dotnet run --project tools/FileSync.Experiments -- endpoint --unc-server 172.22.
 | 原子创建（CREATE_NEW 不覆盖） | 支持 | 支持 | 支持 |
 | 替换（目标未打开，`File.Move overwrite`） | 支持 | 支持 | 支持 |
 | 替换（目标已打开且共享 Delete，`File.Move overwrite`） | 被拒绝 | 被拒绝 | 被拒绝 |
-| 非 POSIX 替换语义（目标被独占打开） | 被拒绝 | 被拒绝 | 被拒绝 |
+| 非 POSIX（Portable Operating System Interface，可移植操作系统接口） 替换语义（目标被独占打开） | 被拒绝 | 被拒绝 | 被拒绝 |
 | **原子替换（`FileRenameInfoEx`）** | **支持** | **不支持** | **不支持** |
 | **降级提交协议（旧版本移入回收区 → 新文件移入 → 复核）** | 支持 | 支持 | 支持 |
 | 同目录重命名（句柄保持打开） | 支持 | 支持 | 支持 |
@@ -44,9 +44,9 @@ dotnet run --project tools/FileSync.Experiments -- endpoint --unc-server 172.22.
 | 时间戳精度 | 100ns | 100ns | 100ns |
 | 文件 ID 稳定性（重开 / 重命名不变，复制改变） | 支持 | 支持 | 支持 |
 | 大小写折叠 | 不敏感 | 不敏感 | 不敏感 |
-| 长路径（> MAX_PATH） | 支持 | 支持 | 支持 |
-| **备用数据流（ADS）** | 支持 | 支持 | **不支持** |
-| USN Journal | 不支持（权限不足） | 不适用 | 不适用 |
+| 长路径（> MAX_PATH（260 字符路径上限，Windows 传统 API 的路径长度限制）） | 支持 | 支持 | 支持 |
+| **备用数据流（ADS（Alternate Data Stream，备用数据流））** | 支持 | 支持 | **不支持** |
+| USN（Update Sequence Number，更新序列号） Journal | 不支持（权限不足） | 不适用 | 不适用 |
 
 推导出的端点能力：
 
@@ -55,9 +55,9 @@ dotnet run --project tools/FileSync.Experiments -- endpoint --unc-server 172.22.
 
 关键差异证据：
 
-- `FileRenameInfoEx` 在两种 SMB 服务端上全部三个场景都返回 **Win32 错误 87**（`ERROR_INVALID_PARAMETER`），
+- `FileRenameInfoEx` 在两种 SMB 服务端上全部三个场景都返回 **Win32（Windows 32-bit API，Windows 平台原生应用编程接口） 错误 87**（`ERROR_INVALID_PARAMETER`），
   连「目标未被打开」这一最宽松的场景也不支持。Windows 重定向器不转发 `FileRenameInfo` 的扩展类目。
-- Samba 的 ADS 写入失败，HRESULT `0x8007007B`（`ERROR_INVALID_NAME`）；同一探测项在 NTFS 与 Windows SMB 上成功。
+- Samba 的 ADS 写入失败，HRESULT（结果状态码，Windows 原生 API 与 COM 的 32 位返回值） `0x8007007B`（`ERROR_INVALID_NAME`）；同一探测项在 NTFS 与 Windows SMB 上成功。
 - Samba 与 Windows SMB 的卷序列号不同（`2586763073` vs `448776294`）→ 文件 ID 是**服务端本地概念**，不可跨端点比较。
 
 ## 4. 落地决策
@@ -83,8 +83,8 @@ dotnet run --project tools/FileSync.Experiments -- endpoint --unc-server 172.22.
    遇到目标端无法表达的条目标记 `UnsupportedName`，不得改名后覆盖另一文件。
 
 6. **SMB 端点没有可依赖的持久变化日志。**
-   `UsnJournal` 能力在 SMB 上恒为 false；扫描必须完整遍历子树，禁止凭目录 mtime / 条目数跳过内容审计，
-   并按规范要求做周期对账。SMB Change Notification / FSW 只能当提示。
+   `UsnJournal` 能力在 SMB 上恒为 false；扫描必须完整遍历子树，禁止凭目录 mtime（modification time，文件修改时间） / 条目数跳过内容审计，
+   并按规范要求做周期对账。SMB Change Notification / FSW（FileSystemWatcher，文件系统变化监视器） 只能当提示。
 
 7. **共享冲突一律当可重试错误。**
    三种端点在目标被独占打开时都拒绝替换（`0x80070005` / `0x80070020`）。

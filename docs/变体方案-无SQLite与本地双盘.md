@@ -14,7 +14,7 @@
 
 ## 双端模型
 
-A/B 是对等端点，默认双向同步；本地盘 ↔ NAS/SMB 的两个方向都是 P0。NAS 不需要安装 Agent。NAS 与本地端点能力差异由 IFileSystemEndpoint 描述。
+A/B 是对等端点，默认双向同步；本地盘 ↔ NAS（Network Attached Storage，网络附加存储）/SMB 的两个方向都是 P0。NAS 不需要安装 Agent。NAS 与本地端点能力差异由 IFileSystemEndpoint 描述。
 
 详细规范：
 - [低内存存储与扫描架构](v3-低内存存储与扫描架构.md)

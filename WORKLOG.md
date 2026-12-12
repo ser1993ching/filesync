@@ -9,7 +9,7 @@
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 ⚠️ 半成品 / 1-5 ⬜。
 - HEAD `f2396f7`，分支 `main` 领先 `origin/main` **11 个提交**（`b04ad40` 骨架曾被误推，其余仅本地）。
-- 门禁：`dotnet build` 0 警告 0 错误；`dotnet test` **220 项 = 213 通过 / 0 失败 / 7 跳过**（跳过项需 SMB 环境）。
+- 门禁：`dotnet build` 0 警告 0 错误；`dotnet test` **220 项 = 213 通过 / 0 失败 / 7 跳过**（跳过项需 SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 环境）。
 
 ## 2. 断点：下一步做什么
 
@@ -18,7 +18,7 @@
    要求覆盖：计划可复核、执行前重验前置条件、异常经 `WindowsErrorClassifier` 分类、失败不留空目标。
 2. **里程碑 1-5**：回收区与恢复器（按 `docs/experiments/08-commit-and-recovery.md` 判定表）+ 扫描 checkpoint 续扫
    （1-2 遗留：当前「取消即丢弃」，规范 §3 要求未完成目录可续扫）。
-3. 环境缺口并行跟进：管理员权限复测 USN、真实商用 NAS 探测（工具已支持 UNC，拿到设备直接跑）。
+3. 环境缺口并行跟进：管理员权限复测 USN（Update Sequence Number，更新序列号）、真实商用 NAS（Network Attached Storage，网络附加存储） 探测（工具已支持 UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径），拿到设备直接跑）。
 4. 阶段 2（NAS 双向）之前不要扩大编码面；**阶段 1 未收口就不要碰阶段 3/4**。
 
 ## 3. 里程碑进度
@@ -26,7 +26,7 @@
 | 里程碑 | 内容 | 提交 | 报告/门禁 |
 |---|---|---|---|
 | 骨架 | 7 模块 + 分层门禁 + 路径安全基线 | `b04ad40` | `ArchitectureTests`、`RelativePathTests` |
-| 0-1~0-9 | 九项技术验证：NTFS 能力、Journal 崩溃、三方状态机、SMB 能力、SMB 故障、租约竞争、扫描内存、提交协议、退出复核 | `52a497b`…`5110252` | `docs/experiments/0[1-8]-*.md`、`00-phase0-exit-assessment.md` |
+| 0-1~0-9 | 九项技术验证：NTFS（New Technology File System，新技术文件系统） 能力、Journal 崩溃、三方状态机、SMB 能力、SMB 故障、租约竞争、扫描内存、提交协议、退出复核 | `52a497b`…`5110252` | `docs/experiments/0[1-8]-*.md`、`00-phase0-exit-assessment.md` |
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
@@ -37,7 +37,7 @@
 
 **提交与恢复**
 - 原子替换只能用 `SetFileInformationByHandle(FileRenameInfoEx)` + `REPLACE_IF_EXISTS|POSIX_SEMANTICS`；
-  `File.Move(overwrite)` 在目标被任何句柄打开时直接失败（Win32 5）。
+  `File.Move(overwrite)` 在目标被任何句柄打开时直接失败（Win32（Windows 32-bit API，Windows 平台原生应用编程接口） 5）。
 - SMB 服务端**不支持** `FileRenameInfoEx`（Win32 87）→ 提交必须按 `EndpointCapabilities.AtomicReplace` 分支，
   降级协议 = 旧版本移入回收区 → 新文件移入正式路径 → 内容复核。
 - 恢复重放提交阶段时**必须重放「旧目标移入回收区」**，否则原子替换静默覆盖旧版本。
@@ -60,7 +60,7 @@
 - 扫描结果必须流式落盘为有序索引：条目放 `List` 约 319 B/文件（1 万→100 万文件 = 304 MB 堆），不可接受。
 - 存活堆与文件数无关（1 万→100 万，实测 440~450 KB 稳定；产品扫描器 5 倍文件数只多 8 KB）。
 - 单目录宽目录用「有界缓冲 + 溢写排序段 + 多轮归并」；索引按前序遍历序严格递增（乱序会漏项）。
-- USN 不可用 → 一律完整遍历；**禁止**凭目录 mtime/条目数跳过子树。
+- USN 不可用 → 一律完整遍历；**禁止**凭目录 mtime（modification time，文件修改时间）/条目数跳过子树。
 
 **判定语义**
 - 「已变」必须由完整指纹证明；Metadata/Quick 不足以判定，缺指纹即 `Unknown`。
@@ -92,10 +92,10 @@
 | 15 | 半截临时文件被当用户文件同步 | 端点枚举是"物理视图"，临时文件与目标同目录 | 扫描器用 `TemporaryFileNaming` 过滤 |
 | 16 | 升级协议在 NAS 上直接失败 | 把本地 NTFS 的 `RenameInfoEx` 结论外推到 SMB（错误 87） | 能力档案分支 + 降级协议 |
 | 17 | 同一路径在不同机器判定不一致 | 大小写不敏感卷上用了全局 `OrdinalIgnoreCase` | 路径比较按端点声明的规则 |
-| 18 | 长路径原生调用失败 | 托管 API 不受 MAX_PATH 限制，原生调用不受此保护 | 原生层自行加 `\\?\` 前缀 |
+| 18 | 长路径原生调用失败 | 托管 API（Application Programming Interface，应用程序编程接口） 不受 MAX_PATH（260 字符路径上限，Windows 传统 API 的路径长度限制） 限制，原生调用不受此保护 | 原生层自行加 `\\?\` 前缀 |
 | 19 | 校验算法选型踩空 | .NET 8 的 `System.IO.Hashing` 只有 `Crc32`，`Crc32C` 自 .NET 9 | 统一 CRC-32/ISO-HDLC，算法标识写 Flags |
 | 20 | 命令行传 UNC 路径被吃掉反斜杠 | Git Bash 折叠 `\\` | 工具改用 `--unc-server`/`--unc-share`；跨进程参数走作业文件 |
-| 21 | WSL Samba 起不来/不可连 | `interfaces = 0.0.0.0/8` 只覆盖 0.x 段 | 实验环境不限制 `interfaces` |
+| 21 | WSL（Windows Subsystem for Linux，适用于 Linux 的 Windows 子系统） Samba 起不来/不可连 | `interfaces = 0.0.0.0/8` 只覆盖 0.x 段 | 实验环境不限制 `interfaces` |
 | 22 | mtime/size 判"没变化"却内容变了 | 元数据只可快速筛选，不能证明未变 | 变化结论一律由完整指纹驱动 |
 
 ## 6. 未闭环项与风险

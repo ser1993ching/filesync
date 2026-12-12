@@ -1,4 +1,4 @@
-> **v3.0 一致性说明：** 本文仅定义 UI 呈现、交互和轻量化实现。任务状态、进度、冲突和恢复数据必须通过 Host/IPC 获取；UI 不得直接操作文件系统、Journal 或 Base。若本文与 [v3 技术架构总览](v3-技术架构总览.md) 或 [PRD](PRD.md) 冲突，以后两者为准。
+> **v3.0 一致性说明：** 本文仅定义 UI（User Interface，用户界面） 呈现、交互和轻量化实现。任务状态、进度、冲突和恢复数据必须通过 Host/IPC 获取；UI 不得直接操作文件系统、Journal 或 Base。若本文与 [v3 技术架构总览](v3-技术架构总览.md) 或 [PRD](PRD.md) 冲突，以后两者为准。
 
 # UI 方案｜自绘窗口（零 UI 框架）· 首轮差异确认
 
@@ -11,8 +11,8 @@
 
 | 档位 | 实现 | UI 额外内存 | 适用 |
 |---|---|---|---|
-| T0 默认 | CLI 菜单（`init` 交互问答） | **0**（复用引擎进程） | 脚本、服务、远程终端 |
-| **T1 `--ui`（本方案）** | **Win32 + GDI 自绘，独立小 exe** | **+4~8MB 工作集**（无托管大对象） | 你要的"窗口看差异再选" |
+| T0 默认 | CLI（Command-Line Interface，命令行界面） 菜单（`init` 交互问答） | **0**（复用引擎进程） | 脚本、服务、远程终端 |
+| **T1 `--ui`（本方案）** | **Win32（Windows 32-bit API，Windows 平台原生应用编程接口） + GDI（Graphics Device Interface，图形设备接口） 自绘，独立小 exe** | **+4~8MB 工作集**（无托管大对象） | 你要的"窗口看差异再选" |
 | T2 `--report` | 生成静态 HTML/CSV，用系统默认浏览器打开 | 本进程 **0**（浏览器内存另算） | 只想看，不想点 |
 
 T1 与 T0 共享同一套引擎与同一份 `firstrun.idx`，行为一致（用 `--ui` 只是换渲染层）。
@@ -38,7 +38,7 @@ FileSync.Host.exe (服务, 33MB)  ──named pipe──▶  FileSync.Ui.exe (�
 |---|---|---|---|
 | `firstrun.idx` | 定长记录（40B）：`cls, size, mtimeA, mtimeB, hash16, off, len` | 引擎清点阶段 | **memory-mapped 只读**；按 offset 随机取，不整块加载 |
 | `firstrun.paths` | UTF-8 路径池（A 侧/B 侧相对路径） | 引擎 | mmap，按 `off/len` 取当前可见行的路径 |
-| pipe 协议 | JSON 单行：`stats` / `page(cls,offset,limit)` / `detail(id)` / `decide(name)` | 引擎应答 | 每次 ≤ 50 行，UI 侧只存当前页 |
+| pipe 协议 | JSON（JavaScript Object Notation，JavaScript 对象表示法） 单行：`stats` / `page(cls,offset,limit)` / `detail(id)` / `decide(name)` | 引擎应答 | 每次 ≤ 50 行，UI 侧只存当前页 |
 
 - 10 万条差异 → `idx` ≈ 4MB 磁盘，UI **常驻内存只放当前页 50 行**（约 10KB）。
 - 滚动 = 重新 `page(offset)`；排序在引擎侧完成（UI 不做排序、不建索引）。
@@ -88,7 +88,7 @@ FileSync.Host.exe (服务, 33MB)  ──named pipe──▶  FileSync.Ui.exe (�
 - 打开只需 1 次 `stats` + 1 次 `page`（50 行）；滚动逐页取。
 - 选 `2/3/4` 时弹出**自绘确认条**（不是 MessageBox，避免弹窗样式/内存差异），显示"将移动 3311 个文件到 trash、覆盖 2211 个"，按 `Y` 才提交。
 - **提交契约**：`decide` 请求带上启动时的清单指纹；引擎比对当前指纹，不一致则**拒绝**（退出码 8）并要求重新清点，避免按旧数据执行破坏性操作。
-- `[R]` 调引擎生成 CSV/MD 报告并用默认编辑器打开（UI 不渲染全量）。
+- `[R]` 调引擎生成 CSV（Comma-Separated Values，逗号分隔值）/MD 报告并用默认编辑器打开（UI 不渲染全量）。
 
 ---
 
@@ -112,7 +112,7 @@ FileSync.Host.exe (服务, 33MB)  ──named pipe──▶  FileSync.Ui.exe (�
 | 步骤 | 内容 | 验收 |
 |---|---|---|
 | S1（1d） | 窗口骨架 + 三区布局 + `stats` 渲染 + `1–5` 键盘选择 + 退出 | 打开一个真实 pair，数字与 CLI 一致 |
-| S2（1d） | 虚拟滚动 + `page()` 分页 + 选中项详情（两侧 mtime/size/hash） | 10 万条差异下滚动流畅，内存不随滚动增长 |
+| S2（1d） | 虚拟滚动 + `page()` 分页 + 选中项详情（两侧 mtime（modification time，文件修改时间）/size/hash） | 10 万条差异下滚动流畅，内存不随滚动增长 |
 | S3（0.5d） | 确认浮层（破坏性二次确认）+ 提交决策 + 执行进度（读列表逐条刷新） | `prefer-a` 的 trash 数量与提示一致 |
 | S4（0.5d） | DPI、高对比度配色、窗口缩放（`WM_SIZE` 重建缓冲）、崩溃兜底（UI 挂了不影响引擎） | 125%/150% 缩放不模糊 |
 
@@ -133,7 +133,7 @@ FileSync.Host.exe (服务, 33MB)  ──named pipe──▶  FileSync.Ui.exe (�
 
 ## 9. 结论
 
-- 用 **Win32 + GDI 自绘、独立 `FileSync.Ui.exe`、mmap 只读 + 分页 IPC、虚拟列表 + 键盘操作**，可以把"首轮差异确认 UI"做到 **4–7MB**，约等于 WPF 的 1/8。
+- 用 **Win32 + GDI 自绘、独立 `FileSync.Ui.exe`、mmap 只读 + 分页 IPC（Inter-Process Communication，进程间通信）、虚拟列表 + 键盘操作**，可以把"首轮差异确认 UI"做到 **4–7MB**，约等于 WPF 的 1/8。
 - 不引入任何 UI 框架/第三方库；代码量约 1000 行，集中在 `ui/` 一个目录，引擎零改动。
 - 默认仍是 T0 CLI；`--ui` 是可选增强，"无 UI 也能完整工作"这条原则不变。
 

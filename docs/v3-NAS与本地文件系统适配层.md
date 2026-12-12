@@ -1,13 +1,13 @@
-# FileSync v3.0：NAS 与本地文件系统适配层
+# FileSync v3.0：NAS（Network Attached Storage，网络附加存储） 与本地文件系统适配层
 
 > 状态：实现规范（Normative）
-> 目标：让同步核心只依赖端点能力，不依赖 Windows API、SMB 细节或 UI。
+> 目标：让同步核心只依赖端点能力，不依赖 Windows API（Application Programming Interface，应用程序编程接口）、SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 细节或 UI（User Interface，用户界面）。
 
 ## 1. 分层原则
 
 - Core 只处理相对路径、观察结果、指纹、Base、冲突与 SyncPlan。
 - Abstractions 定义端点和变化源接口。
-- Platform.Windows 实现 NTFS、SMB/UNC、FSW、USN、凭据与 Windows 原生能力。
+- Platform.Windows 实现 NTFS（New Technology File System，新技术文件系统）、SMB/UNC、FSW（FileSystemWatcher，文件系统变化监视器）、USN（Update Sequence Number，更新序列号）、凭据与 Windows 原生能力。
 - Engine 编排扫描、计划、执行、重试和恢复。
 - UI/Host 不得绕过 Engine 直接操作同步数据。
 
@@ -96,7 +96,7 @@ public interface IFileSystemEndpoint
 ## 6. 本地 NTFS 端点
 
 - 使用当前用户上下文访问用户目录和映射盘；不要默认 LocalSystem 能访问交互用户映射盘。
-- UNC 是 NAS 连接的一等配置形式；映射盘仅作为用户会话中的路径别名。
+- UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径） 是 NAS 连接的一等配置形式；映射盘仅作为用户会话中的路径别名。
 - USN 只用于 NTFS 变化加速，不能替代完整性审计。
 - USN checkpoint 必须绑定 VolumeId 与 JournalId；JournalId 改变、NextUsn 超出有效范围、读取失败或权限不足时，丢弃增量可信度并触发全量对账。
 - 文件 ID 可用于识别重命名，但必须处理硬链接、复制、卷迁移和 ID 重用边界。
@@ -105,7 +105,7 @@ public interface IFileSystemEndpoint
 
 - 不要求 NAS 安装 Agent；通过 SMB2/3 与 UNC 路径访问。
 - SMB Change Notification/FSW 只是提示，不是可靠事件日志；断线、缓冲溢出、NAS 实现差异可能丢事件。
-- NAS 必须有周期对账和内容审计；目录 mtime/条目数不构成跳过子树的充分证据。
+- NAS 必须有周期对账和内容审计；目录 mtime（modification time，文件修改时间）/条目数不构成跳过子树的充分证据。
 - 远端不可访问、认证失败、权限不足、目录枚举中断，必须返回端点级错误或 Incomplete Scan，不得返回空目录冒充成功。
 - SMB 凭据通过 Windows Credential Manager 或 DPAPI 保护；不得写入配置明文、日志、崩溃报告。
 - 网络路径下原子替换、Flush、文件锁、时间精度等均需实机探测/验证；不支持的能力应导致安全降级或拒绝危险动作。

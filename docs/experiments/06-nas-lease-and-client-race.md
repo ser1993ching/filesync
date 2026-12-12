@@ -1,4 +1,4 @@
-# 实验结论：NAS 任务租约与双客户端竞争
+# 实验结论：NAS（Network Attached Storage，网络附加存储） 任务租约与双客户端竞争
 
 > 阶段 0 技术验证实验（实验六）。结论来自可复现的观察，不是假设。
 > 规范来源：`docs/v3-NAS与本地文件系统适配层.md` §8 多客户端任务租约。
@@ -8,7 +8,7 @@
 
 总览 §8 阶段 0 要求验证「NAS 任务租约与双客户端竞争」。
 规范 §8 规定了租约的内容、原子创建、续租、接管与释放规则，但这些规则在 Windows 端点上是否成立、
-哪些操作在 SMB 上会失败，必须实测。
+哪些操作在 SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 上会失败，必须实测。
 
 要回答的问题：
 
@@ -21,7 +21,7 @@
 
 - 端点：本地 NTFS（`E:\code\filesync\artifacts\lease-lab`）与 Samba 共享（`\\172.22.255.186\filesync`）。
 - **竞争者用多个独立进程模拟**（每个进程一个独立的 SMB 会话），因此参数经由作业文件传递：
-  UNC 路径经命令行与 Git Bash 传递会被折叠掉反斜杠。
+  UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径） 路径经命令行与 Git Bash 传递会被折叠掉反斜杠。
 - 所有竞争者等待到同一时刻（作业文件里的 `startAtUtcTicks`）再发起抢占，保证真的形成竞争。
 - 租约记录为定长 512 字节的键值文本，含 `version / taskId / ownerId / leaseId / instance / heartbeatUtc / expiresUtc`。
 
@@ -29,9 +29,9 @@
 
 ## 3. 观测结果
 
-| 场景 | 本地 NTFS | Samba SMB |
+| 场景 | 本地 NTFS（New Technology File System，新技术文件系统） | Samba SMB |
 |---|---|---|
-| 并发抢占（6 个独立客户端） | 成功 1，失败 5（失败方均收到 Win32 **80** `ERROR_FILE_EXISTS`） | 成功 1，失败 5（同样全部是 Win32 80） |
+| 并发抢占（6 个独立客户端） | 成功 1，失败 5（失败方均收到 Win32（Windows 32-bit API，Windows 平台原生应用编程接口） **80** `ERROR_FILE_EXISTS`） | 成功 1，失败 5（同样全部是 Win32 80） |
 | 续租（读者用默认 `File.ReadAllText`） | 原子替换失败 **44/87**，降级原地写 44 次；读者 62 206 次读取中 **BUSY 3 878 次、MALFORMED 0 次** | 原子替换失败 **55/80**，降级原地写 12 次；读者 14 772 次读取中 **BUSY 145 次、MALFORMED 0 次** |
 | 续租（读者用 `FileShare.ReadWrite\|Delete`） | 原子替换失败 **44/87**，降级原地写 44 次；读者 **BUSY 0 次、MALFORMED 0 次** | 原子替换失败 **53/70**，降级原地写 53 次；读者 **BUSY 0 次、MALFORMED 0 次** |
 | 非持有者释放（LeaseId 不匹配） | 拒绝=True，租约文件仍在=True | 拒绝=True，租约文件仍在=True |
