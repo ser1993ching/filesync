@@ -139,4 +139,5 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - Planner 增加防御性删除门禁：只有 A/B 两侧观察完整且判定明确时才生成删除动作。
 - 新增 Windows .NET 8 GitHub Actions：Build 0 warning / 0 error；Test 228 项（221 通过、7 跳过、0 失败）；Format Verify 通过。
 - CI 格式门禁同时暴露并修正了既有文件的格式问题（Planner、CommitProtocol、LeaseRaceCommand）。
-- **未完成**：Executor 的 write-ahead / 复核 / 回滚测试；BaseStore 的内容确认与幂等测试；Planner 的目录/空目录和分批等价测试；PlanStore 的截断与执行窗口测试。T1.4 仍保持进行中，禁止推进 T1.5。
+- ExecutorTests（8 项）与 BaseStoreTests（6 项）已补入：覆盖 journal 顺序、目标前置条件、不可用端点不生成半成品、提交失败保留旧目标、短读清理、文件身份复核、Base 合并/幂等/墓碑/排序等；另新增源内容在计划后变化时拒绝提交的回归测试（待 CI 验证）。
+- **仍未完成**：Executor 错误分类语义的独立断言；Planner 目录/空目录规则与分批等价测试；PlanStore 记录体截断及执行窗口测试；T1.4 目标测试数 ≥250。T1.4 仍保持进行中，禁止推进 T1.5。
