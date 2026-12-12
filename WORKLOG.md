@@ -327,4 +327,17 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 新增能力标志 `EndpointCapabilities.EmptyDirectoryRecycle`，由能力探测实测：
   非递归删除空目录成功 + 非空目录被拒且内容不受影响。
 
+### 17.2 文件删除协议（T1.5-2）
+
+- 执行顺序固定为：**入回收区 → journal 记 `OperationRecycled` → 确认正式路径已消失 → `OperationCompleted` → `TombstoneRecorded` → 推进基线墓碑**。
+- 移入回收区是同卷改名（不是复制、不是立即永久删除）；回收对象必须先验证存在，才写 `Recycled`。
+- 端点未配置回收区时**拒绝删除**（没有回收区就等于永久删除）。
+- 失败语义：回收区满 / 回收失败 → 删除失败、源文件原封不动、不写 `Recycled`、不写墓碑、基线不推进。
+- **留给 T1.6 的恢复语义（文件删除）**：
+  | 观察 | 恢复动作 |
+  |---|---|
+  | 只有 `Prepared` | 源文件仍在 → 重放整个删除；源文件已不在且回收区也无 → `RecoveryRequired` |
+  | `Prepared` + `Recycled`（无 `Completed`） | 内容已在回收区 → 确认正式路径已空 → 补记 `Completed` + 墓碑（幂等） |
+  | `Completed` 但基线未更新 | 只补基线墓碑 |
+
 
