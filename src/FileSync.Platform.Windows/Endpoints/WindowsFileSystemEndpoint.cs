@@ -693,6 +693,44 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
     }
 
+    public async ValueTask<Stream> OpenRecycleReadAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = ResolveRecycle(recyclePath);
+
+        try
+        {
+            if (!File.Exists(absolute))
+            {
+                throw new EndpointException(
+                    EndpointErrorKind.NotFound,
+                    $"回收区里找不到条目：{recyclePath}",
+                    RelativePath.Root);
+            }
+
+            // 共享读写 + 共享删除：与正式路径同一套打开语义。
+            var stream = new FileStream(
+                absolute,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                ContentDigest.BufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            await Task.CompletedTask;
+            return stream;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, RelativePath.Root);
+        }
+    }
+
     public async ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

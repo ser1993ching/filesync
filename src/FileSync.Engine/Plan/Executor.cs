@@ -116,6 +116,18 @@ public sealed record OperationJournalPayload
 
     public long ExpectedLength { get; init; }
 
+    /// <summary>
+    /// 目标端预期旧版本的完整摘要（覆盖场景必填）。
+    /// 恢复器据此判断「正式目标仍符合预期旧状态」（规范 §5 第 2、4 行）。
+    /// </summary>
+    public string? ExpectedTargetHash { get; init; }
+
+    /// <summary>目标端预期旧版本的长度。</summary>
+    public long ExpectedTargetLength { get; init; }
+
+    /// <summary>目标端原本是否存在（false = 首次创建）。</summary>
+    public bool TargetExpectedToExist { get; init; }
+
     public string? RecyclePath { get; init; }
 
     public string Side { get; init; } = "b";
@@ -1439,6 +1451,9 @@ public sealed class Executor
             TempPath = tempPath?.Value,
             ExpectedHash = item.ExpectedSourceFingerprint?.Value,
             ExpectedLength = item.ExpectedLength,
+            ExpectedTargetHash = item.ExpectedTargetFingerprint?.Value,
+            ExpectedTargetLength = item.ExpectedTargetFingerprint?.Length ?? 0,
+            TargetExpectedToExist = item.TargetExpectedToExist,
             RecyclePath = recyclePath ?? item.RecyclePath?.Value,
             Side = side,
         };

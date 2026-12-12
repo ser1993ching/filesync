@@ -52,6 +52,13 @@ public interface IFileSystemEndpoint
     ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct);
 
     /// <summary>
+    /// 流式读取回收区条目内容（规范 §5 第 5 行「验证回收版本」用）。
+    /// 条目不存在时抛出 <see cref="EndpointException"/>（NotFound）；
+    /// 回收区里是目录占位时同样报 NotFound（目录没有内容指纹）。
+    /// </summary>
+    ValueTask<Stream> OpenRecycleReadAsync(RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>
     /// 创建回收占位目录（目录回收用）：回收区里为一次目录删除留下一个唯一空目录。
     /// 幂等：已存在且为空目录视为成功；已存在但非空必须报冲突。
     /// </summary>

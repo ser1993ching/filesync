@@ -122,6 +122,9 @@ public sealed class SyntheticEndpoint : IFileSystemEndpoint
     public ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct) =>
         throw new NotSupportedException();
 
+    public ValueTask<Stream> OpenRecycleReadAsync(RecyclePath recyclePath, CancellationToken ct) =>
+        throw new NotSupportedException();
+
     public ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct) =>
         throw new NotSupportedException();
 

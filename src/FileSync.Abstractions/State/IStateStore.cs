@@ -34,6 +34,12 @@ public enum StateRecordType
     OperationRecyclePlaceholderCreated,
     OperationSourceRemoved,
     RecycleEntryPurged,
+
+    // 启动恢复器（v3 文件操作事务与崩溃恢复 §5）。
+    // RecoveryResolved：恢复已把该操作收敛（补记完成 / 丢弃重试 / 停手重扫）。
+    // RecoveryRequired：证据不足，必须人工恢复；恢复器禁止猜测。
+    RecoveryResolved,
+    RecoveryRequired,
 }
 
 /// <summary>
@@ -82,6 +88,15 @@ public sealed record StateRecoveryReport
 
     /// <summary>中间损坏位置；非空表示进入只读诊断模式。</summary>
     public long? CorruptAtSequence { get; init; }
+
+    /// <summary>中间损坏的字节偏移；恢复前必须记录这个位置。</summary>
+    public long? CorruptAtOffset { get; init; }
+
+    /// <summary>中间损坏原因（供诊断展示）。</summary>
+    public string? CorruptReason { get; init; }
+
+    /// <summary>是否必须停机（中间损坏 / 序号不连续），不得继续写入。</summary>
+    public bool RequiresReadOnlyDiagnosis { get; init; }
 
     public IReadOnlyList<string> Diagnostics { get; init; } = [];
 }

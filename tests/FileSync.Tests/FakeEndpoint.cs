@@ -561,6 +561,21 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         });
     }
 
+    public ValueTask<Stream> OpenRecycleReadAsync(RecyclePath recyclePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (!_recycle.TryGetValue(recyclePath.Value, out var entry) || entry.Kind != EntryKind.File)
+        {
+            throw new EndpointException(
+                EndpointErrorKind.NotFound,
+                $"回收区里找不到文件条目：{recyclePath}",
+                RelativePath.Root);
+        }
+
+        return ValueTask.FromResult<Stream>(new MemoryStream(entry.Content, writable: false));
+    }
+
     public ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

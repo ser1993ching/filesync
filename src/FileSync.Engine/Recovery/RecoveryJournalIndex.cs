@@ -1,0 +1,222 @@
+using System.Text.Json;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
+
+namespace FileSync.Engine.Recovery;
+
+/// <summary>
+/// 恢复器读取的 journal 操作载荷。
+///
+/// 与 <see cref="Plan.OperationJournalPayload"/> 一一对应；读侧全部可空，
+/// 这样旧记录或半截记录不会让解析直接抛异常（缺字段即「证据不足」，不是崩溃）。
+/// </summary>
+public sealed class RecoveryOperationPayload
+{
+    public string? Action { get; init; }
+
+    public string? OperationId { get; init; }
+
+    public string? Path { get; init; }
+
+    public string? TempPath { get; init; }
+
+    public string? ExpectedHash { get; init; }
+
+    public long ExpectedLength { get; init; }
+
+    public string? ExpectedTargetHash { get; init; }
+
+    public long ExpectedTargetLength { get; init; }
+
+    public bool TargetExpectedToExist { get; init; }
+
+    public string? RecyclePath { get; init; }
+
+    public string? Side { get; init; }
+}
+
+/// <summary>
+/// journal 重放结果：未完成的操作清单。
+///
+/// 内存边界：只保留**未完成**的操作。已完成的操作在遇到终态记录时立即丢弃，
+/// 因此内存占用与「同时未完成的操作数」相关，与 journal 总长度无关。
+/// </summary>
+public sealed class RecoveryJournalIndex
+{
+    private readonly Dictionary<string, PendingOperation> _pendingById = new(StringComparer.Ordinal);
+
+    private readonly List<PendingOperation> _pending = [];
+
+    private RecoveryJournalIndex()
+    {
+    }
+
+    /// <summary>未完成的操作（按 journal 出现顺序）。</summary>
+    public IReadOnlyList<PendingOperation> PendingOperations => _pending;
+
+    /// <summary>未完成操作数。</summary>
+    public int Count => _pending.Count;
+
+    /// <summary>
+    /// 重放 journal，收集未完成的操作。
+    ///
+    /// 同一个操作的多条记录在 journal 里是连续的一段（状态提交者串行追加），
+    /// 因此这里按「记录块」推进内存：块结束就结算一次，完结的操作立即丢弃。
+    /// </summary>
+    public static async Task<RecoveryJournalIndex> BuildAsync(
+        IAsyncEnumerable<StateRecord> records,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        var index = new RecoveryJournalIndex();
+        PendingOperation? block = null;
+
+        await foreach (var record in records.WithCancellation(ct).ConfigureAwait(false))
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var payload = Parse(record.Payload);
+            var operationId = payload?.OperationId;
+
+            // 非操作记录（基线、任务元数据等）不参与恢复判定。
+            if (string.IsNullOrEmpty(operationId))
+            {
+                continue;
+            }
+
+            if (block is null || !string.Equals(block.OperationId, operationId, StringComparison.Ordinal))
+            {
+                index.CloseBlock(block);
+                block = index.BlockFor(operationId!, record.TaskId);
+            }
+
+            Apply(block, payload!);
+            block.Records.Add(record.Type);
+            block.LastRecordType = record.Type;
+
+            if (IsTerminal(record.Type))
+            {
+                block.Resolved = true;
+            }
+        }
+
+        index.CloseBlock(block);
+        return index;
+    }
+
+    /// <summary>终态记录：出现后该操作不再需要自动恢复。</summary>
+    private static bool IsTerminal(StateRecordType type) =>
+        type is StateRecordType.OperationCompleted
+            or StateRecordType.RecoveryResolved
+            or StateRecordType.RecoveryRequired;
+
+    /// <summary>
+    /// 结算一个记录块：未终结的操作登记为待恢复。
+    /// 已登记过的操作不重复登记（同一操作跨块出现时合并状态）。
+    /// </summary>
+    private void CloseBlock(PendingOperation? block)
+    {
+        if (block is null || block.Resolved)
+        {
+            return;
+        }
+
+        if (_pendingById.TryAdd(block.OperationId, block))
+        {
+            _pending.Add(block);
+        }
+    }
+
+    /// <summary>取得（或新建）某个操作的记录对象。</summary>
+    private PendingOperation BlockFor(string operationId, string taskId)
+    {
+        if (_pendingById.TryGetValue(operationId, out var existing))
+        {
+            existing.TaskId = taskId;
+            return existing;
+        }
+
+        return new PendingOperation
+        {
+            OperationId = operationId,
+            TaskId = taskId,
+        };
+    }
+
+    /// <summary>把载荷里的最新事实合并进操作对象（空值不覆盖已有值）。</summary>
+    private static void Apply(PendingOperation operation, RecoveryOperationPayload payload)
+    {
+        if (!string.IsNullOrEmpty(payload.Action))
+        {
+            operation.Action = payload.Action!;
+        }
+
+        if (!string.IsNullOrEmpty(payload.Path)
+            && RelativePath.TryCreate(payload.Path!, out var path))
+        {
+            operation.Path = path;
+        }
+
+        if (!string.IsNullOrEmpty(payload.TempPath)
+            && RelativePath.TryCreate(payload.TempPath!, out var temp))
+        {
+            operation.TempPath = temp;
+        }
+
+        if (!string.IsNullOrEmpty(payload.ExpectedHash))
+        {
+            operation.ExpectedHash = payload.ExpectedHash;
+        }
+
+        if (payload.ExpectedLength > 0)
+        {
+            operation.ExpectedLength = payload.ExpectedLength;
+        }
+
+        if (!string.IsNullOrEmpty(payload.ExpectedTargetHash))
+        {
+            operation.ExpectedTargetHash = payload.ExpectedTargetHash;
+        }
+
+        if (payload.ExpectedTargetLength > 0)
+        {
+            operation.ExpectedTargetLength = payload.ExpectedTargetLength;
+        }
+
+        if (payload.TargetExpectedToExist)
+        {
+            operation.TargetExpectedToExist = true;
+        }
+
+        if (!string.IsNullOrEmpty(payload.RecyclePath) && RecyclePath.TryParse(payload.RecyclePath, out var recycle))
+        {
+            operation.RecyclePath = recycle;
+        }
+
+        if (!string.IsNullOrEmpty(payload.Side))
+        {
+            operation.Side = payload.Side!;
+        }
+    }
+
+    /// <summary>解析操作载荷；不是操作记录或载荷损坏时返回 null。</summary>
+    private static RecoveryOperationPayload? Parse(ReadOnlyMemory<byte> payload)
+    {
+        if (payload.Length == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<RecoveryOperationPayload>(payload.Span);
+        }
+        catch (JsonException)
+        {
+            // 载荷损坏：这条记录不提供证据，交由判定阶段按「证据不足」处理。
+            return null;
+        }
+    }
+}
