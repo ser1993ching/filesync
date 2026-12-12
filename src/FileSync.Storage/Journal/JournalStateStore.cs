@@ -61,7 +61,7 @@ public sealed class JournalStateStore : IStateStore, IDisposable
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var writer = EnsureWriter();
+            var writer = await EnsureWriterAsync().ConfigureAwait(false);
             return await writer.AppendAsync(type, taskId, payload, ct).ConfigureAwait(false);
         }
         finally
@@ -202,14 +202,14 @@ public sealed class JournalStateStore : IStateStore, IDisposable
     }
 
     /// <summary>取（必要时打开）写入器；打开时按现有尾记录接续序号。</summary>
-    private JournalWriter EnsureWriter()
+    private async Task<JournalWriter> EnsureWriterAsync()
     {
         if (_writer is not null)
         {
             return _writer;
         }
 
-        var start = ReadLastSequence();
+        var start = await ReadLastSequenceAsync().ConfigureAwait(false);
         _writer = new JournalWriter(JournalPath, flushEachRecord: true, startSequence: start);
         return _writer;
     }
@@ -217,28 +217,22 @@ public sealed class JournalStateStore : IStateStore, IDisposable
     /// <summary>
     /// 读出最后一条完整记录的序号。
     /// 追加必须接续这个序号（实验八结论 8），否则重放会判定「序号不连续」。
+    ///
+    /// 注意：异步迭代器（async iterator）的 <c>MoveNextAsync()</c> 返回值**不能阻塞等待**
+    /// （<c>GetAwaiter().GetResult()</c> 会抛 NotSupportedException），必须用 <c>await foreach</c>。
     /// </summary>
-    private long ReadLastSequence()
+    private async Task<long> ReadLastSequenceAsync()
     {
         var reader = new JournalReader(JournalPath);
         long last = 0;
 
-        var enumerator = reader.ReplayAsync(0, CancellationToken.None).GetAsyncEnumerator();
-        try
+        await foreach (var record in reader.ReplayAsync(0, CancellationToken.None).ConfigureAwait(false))
         {
-            while (enumerator.MoveNextAsync().GetAwaiter().GetResult())
-            {
-                last = enumerator.Current.Sequence;
-            }
-        }
-        finally
-        {
-            enumerator.DisposeAsync().GetAwaiter().GetResult();
+            last = record.Sequence;
         }
 
         return last + 1;
     }
-
     public void Dispose()
     {
         if (_disposed)

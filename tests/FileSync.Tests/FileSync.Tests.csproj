@@ -24,8 +24,21 @@
     <ProjectReference Include="..\..\src\FileSync.Ui\FileSync.Ui.csproj" />
   </ItemGroup>
 
+  <!-- 崩溃注入工作进程：只参与构建，不被本工程引用（它跑在独立进程里被强杀）。 -->
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.CrashWorker\FileSync.CrashWorker.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- 崩溃注入测试需要知道工作进程程序集的位置。 -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>CrashWorkerAssembly</_Parameter1>
+      <_Parameter2>$(ArtifactsPath)bin\FileSync.CrashWorker\$(Configuration)\FileSync.CrashWorker.dll</_Parameter2>
+    </AssemblyAttribute>
   </ItemGroup>
 
   <!-- 分层门禁需要读取各项目的 csproj 以校验依赖方向。 -->

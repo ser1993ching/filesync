@@ -404,7 +404,7 @@ public sealed class StartupRecovery
             ? "源端已变化且临时文件与预期不符，已丢弃临时文件，需重新扫描。"
             : "临时文件不完整，已删除临时文件并标记 Retryable。";
 
-        var tempPath = operation.TempPath;
+        var tempPath = evidence.TempPath;
         if (tempPath is not null && evidence.TempExists)
         {
             if (!_options.AllowTemporaryDeletion)

@@ -33,6 +33,9 @@ public sealed record RecoveryEvidence
     /// <summary>临时文件是否存在。</summary>
     public bool TempExists { get; init; }
 
+    /// <summary>临时文件路径（journal 里有就用 journal 的，否则按命名约定找回的）。</summary>
+    public RelativePath? TempPath { get; init; }
+
     /// <summary>临时文件长度。</summary>
     public long TempLength { get; init; }
 
@@ -185,6 +188,7 @@ public static class RecoveryEvidenceCollector
             TargetLastWriteTimeUtc = targetMeta?.LastWriteTimeUtc ?? DateTimeOffset.UtcNow,
             TargetHash = targetHash,
             TempExists = tempExists,
+            TempPath = tempPath,
             TempLength = tempLength,
             TempHash = tempHash,
             RecycleExists = recycleExists,
