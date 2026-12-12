@@ -519,8 +519,78 @@ public sealed class RecoveryTests
         Assert.Contains(report.Diagnostics, text => text.Contains("截断"));
     }
 
+    [Fact]
+    public async Task 行7_journal操作记录载荷损坏_要求人工恢复且不自动处置()
+    {
+        var content = Encoding("新内容");
+        var source = new FakeEndpoint().AddFile("file.txt", content);
+        var target = new FakeEndpoint().AddFile("file.txt", content);
+
+        var journal = new InMemoryStateStore();
+
+        // 载荷损坏的操作记录：既不知道是哪个操作，也不能猜测。
+        await journal.AppendAsync(
+            StateRecordType.OperationPrepared,
+            TaskId,
+            Encoding("{ 这不是合法 JSON"),
+            CancellationToken.None);
+
+        var report = await new StartupRecovery().RecoverAsync(
+            CreateTask(source, target), journal, null, CancellationToken.None);
+
+        // 证据不足 → 要求人工恢复，不允许进入监控与新计划阶段。
+        Assert.Equal(1, report.ManualRecoveryCount);
+        Assert.False(report.CanStartMonitoring);
+        Assert.Contains(report.Diagnostics, text => text.Contains("载荷不可读"));
+
+        // 不得对无法归属的记录做任何自动处置。
+        Assert.Empty(report.Outcomes);
+        Assert.Single(journal.Records);
+    }
+
     // ---------------------------------------------------------------- 目录与删除类操作
 
+    [Fact]
+    public async Task KeepBoth_崩溃后旧版本在冲突副本_回滚旧版本不留空目标()
+    {
+        var newContent = Encoding("新内容");
+        var oldContent = Encoding("旧内容");
+
+        var source = new FakeEndpoint().AddFile("file.txt", newContent);
+
+        // 旧版本已被改名到冲突副本，正式路径暂时不存在。
+        var target = new FakeEndpoint().AddFile("conflict/file.txt", oldContent);
+
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-keepboth-1",
+            TaskId = TaskId,
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.KeepBoth,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("file.txt"),
+            AlternateTargetPath = RelativePath.Parse("conflict/file.txt"),
+            ExpectedSourceFingerprint = ContentFingerprint.Full(HashOf(newContent), newContent.Length),
+            ExpectedLength = newContent.Length,
+            ExpectedTargetFingerprint = ContentFingerprint.Full(HashOf(oldContent), oldContent.Length),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(DateTimeOffset.UtcNow, "op-keepboth-1", "file.txt"),
+        };
+
+        var journal = new InMemoryStateStore();
+        await AppendAsync(journal, StateRecordType.OperationPrepared, item);
+
+        var report = await new StartupRecovery().RecoverAsync(
+            CreateTask(source, target), journal, null, CancellationToken.None);
+
+        var outcome = Assert.Single(report.Outcomes);
+        Assert.Equal(RecoveryDecision.RestoreFromRecycle, outcome.Decision);
+        Assert.True(outcome.RequiresRescan);
+
+        // 不得留下空目标：旧版本从冲突副本搬回正式路径。
+        Assert.Equal(oldContent, target.ReadFile("file.txt"));
+        Assert.False(target.FileExists("conflict/file.txt"));
+    }
     [Fact]
     public async Task 目录创建_崩溃后目标已存在_补记完成并推进目录基线()
     {
@@ -760,6 +830,7 @@ public sealed class RecoveryTests
             ExpectedTargetLength = item.ExpectedTargetFingerprint?.Length ?? 0,
             TargetExpectedToExist = item.TargetExpectedToExist,
             RecyclePath = item.RecyclePath?.Value,
+            AlternateTargetPath = item.AlternateTargetPath?.Value,
             Side = "b",
         };
 

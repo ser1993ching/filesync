@@ -48,6 +48,9 @@ public sealed class PendingOperation
     /// <summary>回收位置（回收区命名空间）。</summary>
     public RecyclePath? RecyclePath { get; set; }
 
+    /// <summary>冲突副本路径（KeepBoth 才有）：旧版本被改名到这里。</summary>
+    public RelativePath? AlternateTargetPath { get; set; }
+
     /// <summary>该操作出现过的记录类型。</summary>
     public HashSet<StateRecordType> Records { get; } = [];
 

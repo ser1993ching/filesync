@@ -130,6 +130,12 @@ public sealed record OperationJournalPayload
 
     public string? RecyclePath { get; init; }
 
+    /// <summary>
+    /// 冲突副本路径（KeepBoth 才有）：旧版本被改名到这里。
+    /// 恢复器据此判断「旧版本是否还在冲突副本里」。
+    /// </summary>
+    public string? AlternateTargetPath { get; init; }
+
     public string Side { get; init; } = "b";
 }
 
@@ -1455,6 +1461,7 @@ public sealed class Executor
             ExpectedTargetLength = item.ExpectedTargetFingerprint?.Length ?? 0,
             TargetExpectedToExist = item.TargetExpectedToExist,
             RecyclePath = recyclePath ?? item.RecyclePath?.Value,
+            AlternateTargetPath = item.AlternateTargetPath?.Value,
             Side = side,
         };
 

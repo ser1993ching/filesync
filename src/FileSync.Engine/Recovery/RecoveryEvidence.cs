@@ -83,6 +83,15 @@ public sealed record RecoveryEvidence
 
     /// <summary>回收区里的旧版本是否与预期一致（行 5 的判据）。</summary>
     public bool RecycleMatchesOldVersion { get; init; }
+
+    /// <summary>冲突副本路径（KeepBoth 才有）。</summary>
+    public RelativePath? AlternateTargetPath { get; init; }
+
+    /// <summary>冲突副本是否存在（KeepBoth：旧版本被改名到了那里）。</summary>
+    public bool AlternateExists { get; init; }
+
+    /// <summary>冲突副本里是不是预期旧版本。</summary>
+    public bool AlternateIsOldVersion { get; init; }
 }
 
 /// <summary>
@@ -177,6 +186,22 @@ public static class RecoveryEvidenceCollector
             }
         }
 
+        // 5. 冲突副本（KeepBoth：旧版本被改名到了那里）。
+        var alternateExists = false;
+        var alternateIsOldVersion = false;
+
+        if (operation.AlternateTargetPath is { } alternatePath)
+        {
+            var alternateMeta = await target.GetMetadataAsync(alternatePath, ct).ConfigureAwait(false);
+            if (alternateMeta is { Kind: EntryKind.File })
+            {
+                alternateExists = true;
+                var alternateHash = await HashAsync(target, alternatePath, ct).ConfigureAwait(false);
+                alternateIsOldVersion = operation.ExpectedTargetHash is { Length: > 0 } expectedOld
+                    && ContentDigest.Matches(expectedOld, alternateHash);
+            }
+        }
+
         var expectedHash = operation.ExpectedHash;
 
         return new RecoveryEvidence
@@ -220,6 +245,9 @@ public static class RecoveryEvidenceCollector
                 && (operation.ExpectedTargetHash is { Length: > 0 } recycleOldHash
                     ? recycleHash is not null && ContentDigest.Matches(recycleOldHash, recycleHash)
                     : operation.ExpectedTargetLength > 0 && recycleLength == operation.ExpectedTargetLength),
+            AlternateTargetPath = operation.AlternateTargetPath,
+            AlternateExists = alternateExists,
+            AlternateIsOldVersion = alternateIsOldVersion,
         };
     }
 

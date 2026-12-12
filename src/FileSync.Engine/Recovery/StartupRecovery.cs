@@ -112,6 +112,14 @@ public sealed class StartupRecovery
         // 2. 重放 journal，找未完成的操作。
         var index = await RecoveryJournalIndex.BuildAsync(journal.ReplayAsync(0, ct), ct).ConfigureAwait(false);
 
+        // 载荷损坏、无法归属的操作记录：证据不足，不得猜测（规范 §5 第 7 行）。
+        if (index.UnreadableOperationRecords > 0)
+        {
+            diagnostics.Add(
+                $"journal 中有 {index.UnreadableOperationRecords} 条操作记录载荷不可读，无法归属到具体操作："
+                + "按「证据不足」处理，要求人工恢复，本次不对这些记录做任何自动处置。");
+        }
+
         var outcomes = new List<RecoveryOutcome>();
         var baseChanges = new List<ScanEntry>();
 
@@ -135,7 +143,8 @@ public sealed class StartupRecovery
         // 3. 幂等推进 Base。
         var baseAdvanced = await AdvanceBaseAsync(task, baseStore, baseChanges, ct).ConfigureAwait(false);
 
-        var manual = outcomes.Count(outcome => outcome.RequiresManualRecovery);
+        var manual = outcomes.Count(outcome => outcome.RequiresManualRecovery)
+            + index.UnreadableOperationRecords;
         var retryable = outcomes.Count(outcome => outcome.Retryable);
         var resolved = outcomes.Count(outcome => outcome.Resolved);
 
@@ -329,11 +338,11 @@ public sealed class StartupRecovery
 
         if (!result.Succeeded)
         {
-            // 提交失败：旧版本还在回收区，必须搬回正式路径，不留空目标。
-            var restored = await TryRestoreFromRecycleAsync(operation, target, ct).ConfigureAwait(false);
+            // 提交失败：旧版本还在回收区（或冲突副本里），必须搬回正式路径，不留空目标。
+            var restored = await TryRestoreOldVersionAsync(operation, evidence, target, ct).ConfigureAwait(false);
 
             return restored
-                ? await CommitFailedAsync(operation, journal, $"继续提交失败，已把旧版本从回收区搬回：{result.ErrorMessage}", ct).ConfigureAwait(false)
+                ? await CommitFailedAsync(operation, journal, $"继续提交失败，已把旧版本搬回正式路径：{result.ErrorMessage}", ct).ConfigureAwait(false)
                 : await RequireManualAsync(operation, journal, $"继续提交失败且回滚失败，正式路径当前为空，旧版本仍在回收区：{result.ErrorMessage}", ct).ConfigureAwait(false);
         }
 
@@ -364,13 +373,13 @@ public sealed class StartupRecovery
         List<ScanEntry> baseChanges,
         CancellationToken ct)
     {
-        if (!evidence.RecycleMatchesOldVersion)
+        if (!evidence.RecycleMatchesOldVersion && !evidence.AlternateIsOldVersion)
         {
-            return await RequireManualAsync(operation, journal, "回收区里的旧版本与记录不匹配，禁止回滚。", ct).ConfigureAwait(false);
+            return await RequireManualAsync(operation, journal, "回收区（或冲突副本）里的旧版本与记录不匹配，禁止回滚。", ct).ConfigureAwait(false);
         }
 
         var target = EndpointFor(task, operation.Side);
-        var restored = await TryRestoreFromRecycleAsync(operation, target, ct).ConfigureAwait(false);
+        var restored = await TryRestoreOldVersionAsync(operation, evidence, target, ct).ConfigureAwait(false);
 
         if (!restored)
         {
@@ -887,26 +896,46 @@ public sealed class StartupRecovery
         ExpectedFullHash = operation.ExpectedHash ?? string.Empty,
     };
 
-    /// <summary>把旧版本从回收区搬回正式路径（不留空目标）。</summary>
-    private static async Task<bool> TryRestoreFromRecycleAsync(
+    /// <summary>
+    /// 把旧版本搬回正式路径（不留空目标）。
+    ///
+    /// 旧版本可能在两个地方：
+    /// - 回收区（覆盖协议：旧目标移入回收区）；
+    /// - 冲突副本（KeepBoth：旧文件被改名到冲突副本）。
+    /// </summary>
+    private static async Task<bool> TryRestoreOldVersionAsync(
         PendingOperation operation,
+        RecoveryEvidence evidence,
         IFileSystemEndpoint target,
         CancellationToken ct)
     {
-        if (operation.RecyclePath is not { } recycle)
+        if (operation.RecyclePath is { } recycle && evidence.RecycleMatchesOldVersion)
         {
-            return false;
+            try
+            {
+                var moved = await target.MoveFromRecycleAsync(recycle, operation.Path, ct).ConfigureAwait(false);
+                return moved.Succeeded;
+            }
+            catch (EndpointException)
+            {
+                return false;
+            }
         }
 
-        try
+        if (operation.AlternateTargetPath is { } alternate && evidence.AlternateIsOldVersion)
         {
-            var moved = await target.MoveFromRecycleAsync(recycle, operation.Path, ct).ConfigureAwait(false);
-            return moved.Succeeded;
+            try
+            {
+                var moved = await target.MoveAsync(alternate, operation.Path, replaceExisting: false, ct).ConfigureAwait(false);
+                return moved.Succeeded;
+            }
+            catch (EndpointException)
+            {
+                return false;
+            }
         }
-        catch (EndpointException)
-        {
-            return false;
-        }
+
+        return false;
     }
 
     /// <summary>目录下的第一个子项；目录为空返回 null。</summary>

@@ -33,6 +33,8 @@ public sealed class RecoveryOperationPayload
 
     public string? RecyclePath { get; init; }
 
+    public string? AlternateTargetPath { get; init; }
+
     public string? Side { get; init; }
 }
 
@@ -59,6 +61,14 @@ public sealed class RecoveryJournalIndex
     public int Count => _pending.Count;
 
     /// <summary>
+    /// 载荷损坏、无法归属到具体操作的记录数。
+    ///
+    /// 这类记录意味着「journal 损坏且证据不足」：既不知道是哪个操作，也不能猜测，
+    /// 必须要求人工恢复（规范 §5 第 7 行）。
+    /// </summary>
+    public int UnreadableOperationRecords { get; private set; }
+
+    /// <summary>
     /// 重放 journal，收集未完成的操作。
     ///
     /// 同一个操作的多条记录在 journal 里是连续的一段（状态提交者串行追加），
@@ -83,6 +93,12 @@ public sealed class RecoveryJournalIndex
             // 非操作记录（基线、任务元数据等）不参与恢复判定。
             if (string.IsNullOrEmpty(operationId))
             {
+                if (IsOperationRecord(record.Type))
+                {
+                    // 操作记录但载荷不可读：无法归属，证据不足。
+                    index.UnreadableOperationRecords++;
+                }
+
                 continue;
             }
 
@@ -109,6 +125,24 @@ public sealed class RecoveryJournalIndex
     /// <summary>终态记录：出现后该操作不再需要自动恢复。</summary>
     private static bool IsTerminal(StateRecordType type) =>
         type is StateRecordType.OperationCompleted
+            or StateRecordType.RecoveryResolved
+            or StateRecordType.RecoveryRequired;
+
+    /// <summary>是否属于「操作类」记录（载荷里应当带 OperationId）。</summary>
+    private static bool IsOperationRecord(StateRecordType type) =>
+        type is StateRecordType.OperationPrepared
+            or StateRecordType.OperationTempCreated
+            or StateRecordType.OperationCopying
+            or StateRecordType.OperationTempFlushed
+            or StateRecordType.OperationVerified
+            or StateRecordType.OperationCommitIntent
+            or StateRecordType.OperationTargetCommitted
+            or StateRecordType.OperationCompleted
+            or StateRecordType.OperationFailed
+            or StateRecordType.OperationBaselineUpdated
+            or StateRecordType.OperationRecycled
+            or StateRecordType.OperationRecyclePlaceholderCreated
+            or StateRecordType.OperationSourceRemoved
             or StateRecordType.RecoveryResolved
             or StateRecordType.RecoveryRequired;
 
@@ -193,6 +227,12 @@ public sealed class RecoveryJournalIndex
         if (!string.IsNullOrEmpty(payload.RecyclePath) && RecyclePath.TryParse(payload.RecyclePath, out var recycle))
         {
             operation.RecyclePath = recycle;
+        }
+
+        if (!string.IsNullOrEmpty(payload.AlternateTargetPath)
+            && RelativePath.TryCreate(payload.AlternateTargetPath, out var alternate))
+        {
+            operation.AlternateTargetPath = alternate;
         }
 
         if (!string.IsNullOrEmpty(payload.Side))

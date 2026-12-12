@@ -51,11 +51,17 @@ public static class RecoveryDecider
                 return RecoveryDecision.ReplayCommit;
             }
 
-            // 正式目标已不在（降级协议窗口）。
+            // 正式目标已不在（降级协议窗口 / KeepBoth 把旧版本改名的场景）。
             if (!evidence.TargetExists)
             {
                 // 行 5：旧目标已进入回收区、新目标尚未提交 → 验证回收版本后继续提交。
                 if (evidence.RecycleExists && evidence.RecycleMatchesOldVersion)
+                {
+                    return RecoveryDecision.ReplayCommitAfterRecycle;
+                }
+
+                // KeepBoth：旧版本被改名到冲突副本 → 同样可以继续提交。
+                if (evidence.AlternateExists && evidence.AlternateIsOldVersion)
                 {
                     return RecoveryDecision.ReplayCommitAfterRecycle;
                 }
@@ -97,6 +103,12 @@ public static class RecoveryDecider
         {
             // 行 5 的退化分支：旧版本在回收区、新版本不可用 → 回滚旧版本，不得留下空目标。
             if (evidence.RecycleExists && evidence.RecycleMatchesOldVersion)
+            {
+                return RecoveryDecision.RestoreFromRecycle;
+            }
+
+            // KeepBoth：旧版本在冲突副本里 → 同样必须把它搬回，不得留下空目标。
+            if (evidence.AlternateExists && evidence.AlternateIsOldVersion)
             {
                 return RecoveryDecision.RestoreFromRecycle;
             }
