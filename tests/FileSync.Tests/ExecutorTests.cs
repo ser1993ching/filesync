@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.State;
@@ -48,6 +49,13 @@ public sealed class ExecutorTests
                     StateRecordType.OperationBaselineUpdated,
                 },
                 journal.Records.Select(record => record.Type));
+
+            var preparedPayload = JsonSerializer.Deserialize<OperationJournalPayload>(
+                journal.Records[0].Payload.Span);
+            Assert.NotNull(preparedPayload);
+            Assert.Equal(item.OperationId, preparedPayload.OperationId);
+            Assert.Equal(item.RelativePath.Value, preparedPayload.Path);
+            Assert.Equal("b", preparedPayload.Side);
 
             var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
             await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
