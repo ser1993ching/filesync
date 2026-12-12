@@ -232,6 +232,40 @@ public sealed class ExecutorTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteCopy_RejectsTargetWithDifferentStableFileIdentity()
+    {
+        var planPath = NewPlanPath();
+        var sourceContent = "new version"u8.ToArray();
+        var targetContent = "old version"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", sourceContent);
+        var target = new FakeEndpoint { IsFlushReliable = true, IsFileIdStable = true }
+            .AddFile("docs/readme.txt", targetContent);
+        var journal = new RecordingStateStore();
+        var item = CopyItem(sourceContent, targetExpectedToExist: true) with
+        {
+            ExpectedTargetFingerprint = Fingerprint(targetContent),
+            ExpectedTargetFileId = "stale-file-id",
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(targetContent, target.ReadFile("docs/readme.txt"));
+            Assert.Null(target.LastRecyclePath);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
     private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
     {
         OperationId = "op-executor-test-0001",
