@@ -155,6 +155,39 @@ public sealed class BaseStoreTests
         }
     }
 
+    [Fact]
+    public async Task WriteAsync_RejectsChangingAnExistingBasePathBetweenFileAndDirectory()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+        var directory = new ScanEntry
+        {
+            Path = RelativePath.Parse("same"),
+            Kind = EntryKind.Directory,
+            Length = 0,
+            LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
+            Attributes = FileAttributes.Directory,
+            LastOperationId = "dir",
+        };
+
+        try
+        {
+            await store.WriteAsync(Many(directory), CancellationToken.None);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.WriteAsync(Many(Entry("same", 1, "file")), CancellationToken.None));
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.Equal(EntryKind.Directory, actual.Kind);
+            Assert.Null(actual.FullHash);
+            Assert.Equal("dir", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
     private static ScanEntry Entry(string path, long length, string operationId) => new()
     {
         Path = RelativePath.Parse(path),
