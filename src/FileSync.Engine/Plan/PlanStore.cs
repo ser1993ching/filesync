@@ -131,7 +131,13 @@ public static class PlanFormat
         var targetHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
         position += sizeof(long);
         var targetFileId = ReadString(buffer, ref position, end);
-        var targetExists = buffer[position++] != 0;
+        var targetExistsByte = buffer[position++];
+        if (targetExistsByte is not (0 or 1))
+        {
+            throw new InvalidDataException($"计划项目标存在标记无效：{targetExistsByte}。");
+        }
+
+        var targetExists = targetExistsByte == 1;
         var recyclePath = ReadString(buffer, ref position, end);
         var alternatePath = ReadString(buffer, ref position, end);
         var retryClass = (RetryClass)buffer[position++];
