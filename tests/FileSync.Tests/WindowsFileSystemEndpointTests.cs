@@ -120,6 +120,29 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task GetMetadata_ReturnsNullForMissingNestedPathWhenParentDoesNotExist()
+    {
+        var metadata = await _endpoint.GetMetadataAsync(
+            RelativePath.Parse("new-parent/deeper/empty"),
+            CancellationToken.None);
+
+        Assert.Null(metadata);
+    }
+
+    [Fact]
+    public async Task CreateDirectory_CreatesNestedDirectoryAndIsIdempotent()
+    {
+        var path = RelativePath.Parse("new-parent/deeper/empty");
+
+        await _endpoint.CreateDirectoryAsync(path, CancellationToken.None);
+        await _endpoint.CreateDirectoryAsync(path, CancellationToken.None);
+
+        Assert.True(Directory.Exists(Path.Combine(_root, "new-parent", "deeper", "empty")));
+        var metadata = await _endpoint.GetMetadataAsync(path, CancellationToken.None);
+        Assert.Equal(EntryKind.Directory, metadata?.Kind);
+    }
+
+    [Fact]
     public async Task GetMetadata_Returns_Length_And_FileId()
     {
         var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("a.txt"), CancellationToken.None);
