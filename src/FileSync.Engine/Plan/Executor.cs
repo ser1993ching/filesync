@@ -629,11 +629,18 @@ public sealed class Executor
         IStateStore journal,
         CancellationToken ct)
     {
+        var source = item.Direction == PlanDirection.ToB ? task.EndpointA : task.EndpointB;
         var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
         var side = item.Direction == PlanDirection.ToB ? "b" : "a";
 
         await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
             .ConfigureAwait(false);
+
+        var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (sourceMeta is not { Kind: EntryKind.Directory })
+        {
+            return Failed(item, EndpointErrorKind.RequiresRescan, $"源目录已不存在或类型变化：{item.RelativePath}");
+        }
 
         var before = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (before is { Kind: EntryKind.File })
