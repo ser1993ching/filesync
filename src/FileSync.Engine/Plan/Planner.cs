@@ -14,6 +14,9 @@ public sealed record PlannerOptions
 
     /// <summary>回收区里是否按任务隔离。</summary>
     public bool IsolateRecycleByTask { get; init; } = true;
+
+    /// <summary>计划写入器每批暂存的最大条目数；不影响计划顺序或内容。</summary>
+    public int MaxEntriesPerBatch { get; init; } = 128;
 }
 
 /// <summary>计划生成结果。</summary>
@@ -50,6 +53,7 @@ public sealed class Planner
     public Planner(PlannerOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxEntriesPerBatch, 1);
         _options = options;
     }
 
@@ -84,7 +88,7 @@ public sealed class Planner
             TaskId = task.TaskId,
             ScanEpochId = scanEpochId,
             CreatedAtUtc = DateTimeOffset.UtcNow,
-        });
+        }, batchSize: _options.MaxEntriesPerBatch);
 
         await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
         {
@@ -143,6 +147,13 @@ public sealed class Planner
 
         var (action, direction) = mapped.Value;
 
+        // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
+        // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
+        if (action == SyncAction.DeleteToRecycle && !decision.CanDelete)
+        {
+            return null;
+        }
+
         // 单向任务不允许反向写入。
         if (!IsDirectionAllowed(direction, task.Direction))
         {
@@ -167,64 +178,93 @@ public sealed class Planner
         {
             case SyncAction.Copy:
             case SyncAction.KeepBoth:
-            {
-                var source = direction == PlanDirection.ToB ? decision.A : decision.B;
-                var target = direction == PlanDirection.ToB ? decision.B : decision.A;
-
-                // 源端必须存在且带完整指纹，否则不得复制（缺完整指纹即不可判定）。
-                if (source is not { Exists: true } || source.Fingerprint is not { Kind: FingerprintKind.Full })
                 {
-                    return null;
+                    var source = direction == PlanDirection.ToB ? decision.A : decision.B;
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+
+                    // 源端必须存在且带完整指纹，否则不得复制（缺完整指纹即不可判定）。
+                    if (source is not { Exists: true } || source.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+
+                    // 覆盖现有目标前必须有完整指纹，执行阶段才能复核目标没有被外部修改。
+                    if (target is { Exists: true } && target.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+
+                    return item with
+                    {
+                        ExpectedSourceFingerprint = source.Fingerprint,
+                        ExpectedSourceFileId = source.FileId,
+                        ExpectedLength = source.Length,
+                        ExpectedTargetFingerprint = target?.Fingerprint,
+                        ExpectedTargetFileId = target?.FileId,
+                        TargetExpectedToExist = target is { Exists: true },
+                        AlternateTargetPath = action == SyncAction.KeepBoth
+                            ? ConflictPath(decision.Path, direction, task.TaskId)
+                            : null,
+                    };
                 }
-
-                return item with
-                {
-                    ExpectedSourceFingerprint = source.Fingerprint,
-                    ExpectedSourceFileId = source.FileId,
-                    ExpectedLength = source.Length,
-                    ExpectedTargetFingerprint = target?.Fingerprint,
-                    ExpectedTargetFileId = target?.FileId,
-                    TargetExpectedToExist = target is { Exists: true },
-                    AlternateTargetPath = action == SyncAction.KeepBoth
-                        ? ConflictPath(decision.Path, direction, task.TaskId)
-                        : null,
-                };
-            }
 
             case SyncAction.DeleteToRecycle:
-            {
-                // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
-                var target = direction == PlanDirection.ToB ? decision.B : decision.A;
-
-                if (target is not { Exists: true })
                 {
-                    return null;
+                    // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+
+                    if (target is not { Exists: true } || target.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+
+                    return item with
+                    {
+                        ExpectedTargetFingerprint = target.Fingerprint,
+                        ExpectedTargetFileId = target.FileId,
+                        ExpectedLength = target.Length,
+                        TargetExpectedToExist = true,
+                        RecyclePath = RecyclePath(decision.Path, task.TaskId),
+                    };
                 }
 
-                return item with
+            case SyncAction.CreateDirectory:
                 {
-                    ExpectedTargetFingerprint = target.Fingerprint,
-                    ExpectedTargetFileId = target.FileId,
-                    ExpectedLength = target.Length,
-                    RecyclePath = RecyclePath(decision.Path, task.TaskId),
-                };
-            }
+                    var source = direction == PlanDirection.ToB ? decision.A : decision.B;
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+
+                    if (source is not { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        || target is not { Exists: false, Confidence: ObservationConfidence.Complete })
+                    {
+                        return null;
+                    }
+
+                    return item;
+                }
 
             case SyncAction.AdoptBase:
-            {
-                var source = decision.A?.Exists == true ? decision.A : decision.B;
-
-                if (source?.Fingerprint is not { Kind: FingerprintKind.Full })
                 {
-                    return null;
+                    var source = decision.A?.Exists == true ? decision.A : decision.B;
+
+                    if (source is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        && decision.A is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory }
+                        && decision.B is { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory })
+                    {
+                        // 目录没有内容指纹；双方目录已复核存在即可接纳 Directory Base。
+                        return item;
+                    }
+
+                    if (source?.Fingerprint is not { Kind: FingerprintKind.Full })
+                    {
+                        return null;
+                    }
+
+                    return item with
+                    {
+                        ExpectedSourceFingerprint = source.Fingerprint,
+                        ExpectedLength = source.Length,
+                    };
                 }
-
-                return item with
-                {
-                    ExpectedSourceFingerprint = source.Fingerprint,
-                    ExpectedLength = source.Length,
-                };
-            }
 
             case SyncAction.RemoveBase:
                 return item;
@@ -245,6 +285,9 @@ public sealed class Planner
         SyncDecision.AdoptAsBase => (SyncAction.AdoptBase, PlanDirection.None),
         SyncDecision.DeleteBoth => (SyncAction.RemoveBase, PlanDirection.None),
         SyncDecision.KeepBothConflict => (SyncAction.KeepBoth, PlanDirection.ToB),
+        SyncDecision.CreateDirectoryOnB => (SyncAction.CreateDirectory, PlanDirection.ToB),
+        SyncDecision.CreateDirectoryOnA => (SyncAction.CreateDirectory, PlanDirection.ToA),
+        SyncDecision.AdoptDirectoryBase => (SyncAction.AdoptBase, PlanDirection.None),
         _ => null,
     };
 

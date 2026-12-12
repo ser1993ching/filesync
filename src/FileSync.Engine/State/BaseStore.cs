@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Storage.Index;
@@ -73,11 +74,26 @@ public sealed class BaseStore
 
             using var writer = new ScanIndexWriter(_basePath, Guid.NewGuid(), "base");
             await MergeAsync(existing, changes, writer, ct).ConfigureAwait(false);
+
+            // Windows 不允许在仍被读取句柄打开时替换 Base 文件。
+            existing?.Dispose();
+            existing = null;
+
             await writer.CompleteAsync(ct).ConfigureAwait(false);
         }
         finally
         {
             existing?.Dispose();
+        }
+    }
+
+    private static void ValidateBaseEntry(ScanEntry entry)
+    {
+        if (entry.Kind == EntryKind.Directory
+            && (entry.Length != 0 || entry.FullHash is not null))
+        {
+            throw new InvalidDataException(
+                $"Base 目录项必须使用零长度且不携带内容指纹：{entry.Path}。");
         }
     }
 
@@ -92,6 +108,7 @@ public sealed class BaseStore
 
         try
         {
+            RelativePath? lastWrittenPath = null;
             var hasExisting = existingEnumerator is not null
                 && await existingEnumerator.MoveNextAsync().ConfigureAwait(false);
             var hasChange = await changeEnumerator.MoveNextAsync().ConfigureAwait(false);
@@ -115,18 +132,46 @@ public sealed class BaseStore
 
                 while (hasExisting && PathOrder.Compare(existingEnumerator!.Current.Path, path, _comparison) == 0)
                 {
+                    ValidateBaseEntry(existingEnumerator.Current);
                     kept = existingEnumerator.Current;
                     hasExisting = await existingEnumerator.MoveNextAsync().ConfigureAwait(false);
                 }
 
                 while (hasChange && PathOrder.Compare(changeEnumerator.Current.Path, path, _comparison) == 0)
                 {
-                    kept = changeEnumerator.Current;
+                    var incoming = changeEnumerator.Current;
+                    ValidateBaseEntry(incoming);
+                    if (kept is { IsTombstone: false } && kept.Kind != incoming.Kind)
+                    {
+                        throw new InvalidDataException(
+                            $"Base 同一路径不能从 {kept.Kind} 变更为 {incoming.Kind}：{incoming.Path}。");
+                    }
+
+                    kept = incoming;
                     hasChange = await changeEnumerator.MoveNextAsync().ConfigureAwait(false);
                 }
 
                 if (kept is not null)
                 {
+                    ValidateBaseEntry(kept);
+
+                    if (lastWrittenPath is { } previous)
+                    {
+                        if (PathOrder.CompareKeys(previous, kept.Path, _comparison) == 0
+                            && !string.Equals(previous.Value, kept.Path.Value, StringComparison.Ordinal))
+                        {
+                            throw new InvalidDataException(
+                                $"Base 路径存在大小写/名称冲突：{previous} ↔ {kept.Path}。");
+                        }
+
+                        if (PathOrder.Compare(previous, kept.Path, _comparison) >= 0)
+                        {
+                            throw new InvalidDataException(
+                                $"Base 变更必须按路径严格递增：{previous} → {kept.Path}。");
+                        }
+                    }
+
+                    lastWrittenPath = kept.Path;
                     await writer.WriteAsync(kept, ct).ConfigureAwait(false);
                 }
             }

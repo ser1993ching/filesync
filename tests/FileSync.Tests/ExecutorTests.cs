@@ -1,0 +1,880 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
+using FileSync.Abstractions.Tasks;
+using FileSync.Core.Model;
+using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
+using FileSync.Engine.State;
+
+namespace FileSync.Tests;
+
+public sealed class ExecutorTests
+{
+    [Fact]
+    public async Task ExecuteCreateDirectory_JournalsCreationAndAdvancesDirectoryBase()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty/nested");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-create-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(
+                new[] {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(record => record.Type));
+
+            var preparedPayload = JsonSerializer.Deserialize<OperationJournalPayload>(
+                journal.Records[0].Payload.Span);
+            Assert.NotNull(preparedPayload);
+            Assert.Equal(item.OperationId, preparedPayload.OperationId);
+            Assert.Equal(item.RelativePath.Value, preparedPayload.Path);
+            Assert.Equal("b", preparedPayload.Side);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, baseline.Kind);
+            Assert.Null(baseline.FullHash);
+            Assert.Equal(0, baseline.Length);
+            Assert.Equal(item.OperationId, baseline.LastOperationId);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAdoptBase_RecordsDirectoryWithoutInventingFingerprint()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var endpointA = new FakeEndpoint().AddDirectory("empty");
+        var endpointB = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-adopt-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.AdoptBase,
+            Direction = PlanDirection.None,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(endpointA, endpointB), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.True(summary.BaseAdvanced);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, baseline.Kind);
+            Assert.Equal(0, baseline.Length);
+            Assert.Null(baseline.FullHash);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_IsIdempotentWhenTargetAlreadyExistsAsDirectory()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-idempotent-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(
+                new[] {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(record => record.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_DoesNotCreateWhenPreparedJournalAppendFails()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationPrepared,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-no-prepared-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.Empty(journal.Records);
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_WhenBaselineJournalAppendFails_DoesNotAdvanceBase()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationBaselineUpdated,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-no-baseline-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(
+                new[] { StateRecordType.OperationPrepared, StateRecordType.OperationCompleted },
+                journal.Records.Select(record => record.Type));
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_WhenCompletionJournalAppendFails_LeavesPreparedRecordForRecovery()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationCompleted,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-interrupted-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(record => record.Type));
+
+            var preparedPayload = System.Text.Json.JsonSerializer.Deserialize<OperationJournalPayload>(
+                Assert.Single(journal.Records).Payload.Span);
+            Assert.NotNull(preparedPayload);
+            Assert.Equal(item.OperationId, preparedPayload.OperationId);
+            Assert.Equal(item.RelativePath.Value, preparedPayload.Path);
+            Assert.False(File.Exists(basePath));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_RejectsFileAtTargetPath()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddDirectory("node");
+        var target = new FakeEndpoint().AddFile("node", "do not overwrite"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-conflict-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal("do not overwrite"u8.ToArray(), target.ReadFile("node"));
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(record => record.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_WritesJournalInTransactionOrderAndCommitsVerifiedContent()
+    {
+        var planPath = NewPlanPath();
+        var content = "FileSync transaction test"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var item = CopyItem(content, targetExpectedToExist: false);
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(content, target.ReadFile("docs/readme.txt"));
+            Assert.False(File.Exists(planPath + ".base-changes"));
+
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationTempCreated,
+                    StateRecordType.OperationCopying,
+                    StateRecordType.OperationTempFlushed,
+                    StateRecordType.OperationVerified,
+                    StateRecordType.OperationCommitIntent,
+                    StateRecordType.OperationTargetCommitted,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_AdvancesBaseOnlyAfterVerifiedTargetCommit()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "verified baseline content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var baseStore = new BaseStore(basePath);
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, baseStore, CancellationToken.None);
+
+            Assert.True(summary.BaseAdvanced);
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in baseStore.ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal("docs/readme.txt", baseline.Path.Value);
+            Assert.Equal(content.Length, baseline.Length);
+            Assert.Equal(Fingerprint(content).Value, baseline.FullHash);
+            Assert.Equal("op-executor-test-0001", baseline.LastOperationId);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RejectsTargetWhoseContentChangedAfterPlanning()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var baseStore = new BaseStore(basePath);
+        var sourceContent = "new content"u8.ToArray();
+        var plannedTargetContent = "old content"u8.ToArray();
+        var externallyChangedContent = "bad content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", sourceContent);
+        var target = new FakeEndpoint { IsFlushReliable = true }
+            .AddFile("docs/readme.txt", externallyChangedContent);
+        var journal = new RecordingStateStore();
+        var item = CopyItem(sourceContent, targetExpectedToExist: true) with
+        {
+            ExpectedTargetFingerprint = Fingerprint(plannedTargetContent),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, baseStore, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(summary.BaseAdvanced);
+            Assert.False(File.Exists(basePath));
+            Assert.Equal(externallyChangedContent, target.ReadFile("docs/readme.txt"));
+            Assert.Null(target.LastRecyclePath);
+            Assert.False(File.Exists(planPath + ".base-changes"));
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDelete_RejectsTargetWhoseContentChangedAfterPlanning()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned content"u8.ToArray();
+        var changedContent = "changed content"u8.ToArray();
+        var target = new FakeEndpoint().AddFile("docs/readme.txt", changedContent);
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-delete-stale-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteToRecycle,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("docs/readme.txt"),
+            ExpectedTargetFingerprint = Fingerprint(plannedContent),
+            ExpectedTargetFileId = null,
+            ExpectedLength = plannedContent.Length,
+            TargetExpectedToExist = true,
+            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(changedContent, target.ReadFile("docs/readme.txt"));
+            Assert.Null(target.LastRecyclePath);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_ClassifiesUnavailableTargetAndDoesNotCreatePartialTarget()
+    {
+        var planPath = NewPlanPath();
+        var content = "source content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint
+        {
+            WriteFailure = new EndpointException(EndpointErrorKind.EndpointUnavailable, "NAS offline"),
+        };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Single(journal.Records);
+            Assert.Equal(StateRecordType.OperationPrepared, journal.Records[0].Type);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RestoresOldTargetWhenCommitMoveFails()
+    {
+        var planPath = NewPlanPath();
+        var newContent = "new content"u8.ToArray();
+        var oldContent = "old content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", newContent);
+        var target = new FakeEndpoint
+        {
+            IsFlushReliable = true,
+            MoveFailure = (sourcePath, targetPath) =>
+                sourcePath.Name.Contains(".filesync-tmp.", StringComparison.Ordinal)
+                && targetPath.Value == "docs/readme.txt",
+        }.AddFile("docs/readme.txt", oldContent);
+        var journal = new RecordingStateStore();
+        var item = CopyItem(newContent, targetExpectedToExist: true) with
+        {
+            ExpectedTargetFingerprint = Fingerprint(oldContent),
+            RecyclePath = RelativePath.Parse(".trash/task-1/docs/readme.txt"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(oldContent, target.ReadFile("docs/readme.txt"));
+            Assert.False(target.FileExists(".trash/task-1/docs/readme.txt"));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationFailed);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RejectsShortReadAndDeletesTemporaryFile()
+    {
+        var planPath = NewPlanPath();
+        var content = "long source payload"u8.ToArray();
+        var source = new FakeEndpoint { ShortReadLimit = 4 }.AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var item = CopyItem(content, targetExpectedToExist: false);
+        var temporaryPath = TemporaryFileNaming.CreatePath(item.RelativePath, item.OperationId);
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.False(target.FileExists(temporaryPath.Value));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationTempFlushed);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RejectsSourceWhoseContentChangedAfterPlanning()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned version"u8.ToArray();
+        var changedContent = "changed version"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", changedContent);
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var item = CopyItem(plannedContent, targetExpectedToExist: false);
+        var temporaryPath = TemporaryFileNaming.CreatePath(item.RelativePath, item.OperationId);
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.False(target.FileExists(temporaryPath.Value));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationTempFlushed);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_RejectsTargetWithDifferentStableFileIdentity()
+    {
+        var planPath = NewPlanPath();
+        var sourceContent = "new version"u8.ToArray();
+        var targetContent = "old version"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", sourceContent);
+        var target = new FakeEndpoint { IsFlushReliable = true, IsFileIdStable = true }
+            .AddFile("docs/readme.txt", targetContent);
+        var journal = new RecordingStateStore();
+        var item = CopyItem(sourceContent, targetExpectedToExist: true) with
+        {
+            ExpectedTargetFingerprint = Fingerprint(targetContent),
+            ExpectedTargetFileId = "stale-file-id",
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(targetContent, target.ReadFile("docs/readme.txt"));
+            Assert.Null(target.LastRecyclePath);
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+
+    [Fact]
+    public async Task ExecuteCopy_ReportsMissingSourceAsRequiresRescan()
+    {
+        var planPath = NewPlanPath();
+        var plannedContent = "planned source"u8.ToArray();
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(plannedContent, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.Equal(StateRecordType.OperationPrepared, Assert.Single(journal.Records).Type);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCopy_ClassifiesAccessDeniedAsPermanentFailure()
+    {
+        var planPath = NewPlanPath();
+        var content = "source content"u8.ToArray();
+        var source = new FakeEndpoint().AddFile("docs/readme.txt", content);
+        var target = new FakeEndpoint
+        {
+            WriteFailure = new EndpointException(EndpointErrorKind.AccessDenied, "permission denied"),
+        };
+        var journal = new RecordingStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, CopyItem(content, targetExpectedToExist: false));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.TotalCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SkippedCount);
+            Assert.False(target.FileExists("docs/readme.txt"));
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    private static SyncPlanItem CopyItem(byte[] sourceContent, bool targetExpectedToExist) => new()
+    {
+        OperationId = "op-executor-test-0001",
+        TaskId = "task-1",
+        ScanEpochId = Guid.NewGuid(),
+        Action = SyncAction.Copy,
+        Direction = PlanDirection.ToB,
+        RelativePath = RelativePath.Parse("docs/readme.txt"),
+        ExpectedSourceFingerprint = Fingerprint(sourceContent),
+        ExpectedLength = sourceContent.Length,
+        TargetExpectedToExist = targetExpectedToExist,
+    };
+
+    private static ContentFingerprint Fingerprint(byte[] content) =>
+        ContentFingerprint.Full(Convert.ToHexString(SHA256.HashData(content)), content.Length);
+
+    private static SyncTask CreateTask(FakeEndpoint source, FakeEndpoint target) => new()
+    {
+        TaskId = "task-1",
+        Name = "executor-test",
+        EndpointA = source,
+        EndpointB = target,
+        Direction = SyncDirection.TwoWay,
+    };
+
+    private static async Task WritePlanAsync(string path, SyncPlanItem item)
+    {
+        using var writer = new PlanWriter(path, new PlanHeader
+        {
+            PlanId = "executor-plan",
+            TaskId = item.TaskId,
+            ScanEpochId = item.ScanEpochId,
+            CreatedAtUtc = DateTimeOffset.UtcNow,
+        });
+
+        await writer.WriteAsync(item, CancellationToken.None);
+        await writer.CompleteAsync(CancellationToken.None);
+    }
+
+    private static string NewPlanPath() =>
+        Path.Combine(Path.GetTempPath(), $"filesync-executor-{Guid.NewGuid():N}.plan");
+
+    private static void DeletePlanFiles(string path)
+    {
+        foreach (var candidate in new[] { path, path + ".tmp", path + ".base-changes", path + ".base-changes.tmp" })
+        {
+            if (File.Exists(candidate))
+            {
+                File.Delete(candidate);
+            }
+        }
+    }
+
+    private sealed class RecordingStateStore : IStateStore
+    {
+        private long _sequence;
+
+        public List<StateRecord> Records { get; } = [];
+
+        public StateRecordType? FailOnAppendType { get; init; }
+
+        public ValueTask InitializeAsync(CancellationToken ct) => ValueTask.CompletedTask;
+
+        public ValueTask<StateRecord> AppendAsync(
+            StateRecordType type,
+            string taskId,
+            ReadOnlyMemory<byte> payload,
+            CancellationToken ct)
+        {
+            if (FailOnAppendType == type)
+            {
+                throw new IOException($"Injected journal append failure for {type}.");
+            }
+
+            var record = new StateRecord
+            {
+                Sequence = ++_sequence,
+                Type = type,
+                TaskId = taskId,
+                Payload = payload.ToArray(),
+                Checksum = 0,
+                WrittenAtUtc = DateTimeOffset.UtcNow,
+            };
+            Records.Add(record);
+            return ValueTask.FromResult(record);
+        }
+
+        public async IAsyncEnumerable<StateRecord> ReplayAsync(
+            long fromSequenceExclusive,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            foreach (var record in Records.Where(x => x.Sequence > fromSequenceExclusive))
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return record;
+                await Task.CompletedTask;
+            }
+        }
+
+        public ValueTask<StateSnapshotInfo> WriteSnapshotAsync(IAsyncEnumerable<StateRecord> records, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public ValueTask<StateSnapshotInfo?> GetCurrentSnapshotAsync(CancellationToken ct) =>
+            ValueTask.FromResult<StateSnapshotInfo?>(null);
+
+        public ValueTask<StateRecoveryReport> RecoverAsync(CancellationToken ct) =>
+            ValueTask.FromResult(new StateRecoveryReport
+            {
+                Healthy = true,
+                LastCompleteSequence = _sequence,
+                TruncatedBytes = 0,
+            });
+    }
+}

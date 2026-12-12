@@ -308,6 +308,21 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         try
         {
             var directory = Path.GetDirectoryName(absolute) ?? _root;
+
+            // 目标可能位于多级尚不存在的父目录中。向上找到最近的现存祖先，
+            // 再枚举它来确认端点可达；不能把“父目录尚未创建”误判成端点故障。
+            while (!Directory.Exists(directory)
+                && !string.Equals(directory, _root, StringComparison.OrdinalIgnoreCase))
+            {
+                var parent = Path.GetDirectoryName(directory);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, directory, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                directory = parent;
+            }
+
             using var enumerator = Directory
                 .EnumerateFileSystemEntries(directory, "*", new EnumerationOptions { IgnoreInaccessible = false, RecurseSubdirectories = false })
                 .GetEnumerator();
@@ -317,6 +332,33 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw Translate(ex, null);
+        }
+    }
+
+    // ---------------------------------------------------------------- 目录
+
+    public async ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var absolute = Resolve(path);
+
+        try
+        {
+            if (File.Exists(absolute))
+            {
+                throw new EndpointException(EndpointErrorKind.PermanentIo, $"目标路径已是文件，不能创建目录：{path}", path);
+            }
+
+            Directory.CreateDirectory(absolute);
+            await Task.CompletedTask;
+        }
+        catch (EndpointException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, path);
         }
     }
 
@@ -359,6 +401,14 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
         try
         {
+            // 目标可能位于尚不存在的子目录中。端点负责确保目标父目录存在，
+            // 否则任意嵌套文件的首次同步都会在创建同目录临时文件时失败。
+            var parentDirectory = Path.GetDirectoryName(absolute);
+            if (!string.IsNullOrEmpty(parentDirectory))
+            {
+                Directory.CreateDirectory(parentDirectory);
+            }
+
             // 同一 operationId 的残留临时文件属于本次操作，直接替换，避免 CREATE_NEW 失败。
             if (File.Exists(absolute))
             {

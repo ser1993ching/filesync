@@ -307,6 +307,19 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         return ValueTask.FromResult<FileMetadata?>(null);
     }
 
+    public ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var key = Key(path);
+        if (_files.ContainsKey(key))
+        {
+            throw new EndpointException(EndpointErrorKind.PermanentIo, $"目标路径已是文件，不能创建目录：{path}", path);
+        }
+
+        EnsureDirectory(key);
+        return ValueTask.CompletedTask;
+    }
+
     public ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct)
     {
         if (!TryGet(path, out var file))

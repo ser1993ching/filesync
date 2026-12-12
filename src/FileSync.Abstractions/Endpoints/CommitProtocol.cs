@@ -108,7 +108,10 @@ public static class CommitProtocol
                 return Failed(
                     move.ErrorKind ?? EndpointErrorKind.PermanentIo,
                     (move.ErrorMessage ?? "提交失败。") + note,
-                    request) with { RestoredOldVersion = restored };
+                    request) with
+                {
+                    RestoredOldVersion = restored,
+                };
             }
 
             // 5. 提交后复核：正式路径必须是预期内容。

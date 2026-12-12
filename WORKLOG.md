@@ -6,24 +6,24 @@
 > 规矩：每个增量 `dotnet build` 0 错 0 警告 + `dotnet test` 全绿 → 更新本文件 → `git commit`，
 > 收工时 `git push origin main && git push gitee main`（GitHub 为主，Gitee 镜像）。
 
-## 1. 当前状态（2026-12-12 收工）
+## 1. 当前状态（2026-12-12 持续开发）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 半成品 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
-- HEAD `c5b99cb`，`main` 已同步 `origin`（GitHub）与 `gitee`（Gitee）。
-- 门禁：`dotnet build` 0 警告 0 错误；`dotnet test` **220 项 = 213 通过 / 0 失败 / 7 跳过**（跳过项需 SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 环境）。
+- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡（扩展为目录同步计划与创建事务）/ 1-5 ⬜（空目录回收）/ 1-6 ⬜（目录操作恢复）。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`（最新代码提交 `f65c604407c1406a6e40856f67eb8be7a19d4781`）；Draft PR #3，尚未合并。
+- 最新代码提交 `f65c604` 的 CI run `48953699616` 全绿：Build 0 warning / 0 error；Test 295 项（288 passed、7 skipped、0 failed）；Format Verify 与 Architecture Gate 均通过。7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：下一步做什么（详见 `docs/任务计划.md`）
+## 2. 断点：目录同步需求已确认，按设计实施
 
-**下一步任务：`T1.4 计划生成与事务执行收口`**（🟡）。
+用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
-1. **补完里程碑 1-4**（`wip` 提交里已有 `Plan/Planner.cs`、`Plan/PlanStore.cs`、`Plan/Executor.cs`、`State/BaseStore.cs`，
-   1893 行、**尚无测试**）：按 `CommitProtocol` 顺序实现「每步先落 journal 再动作」，补 `PlannerTests` / `ExecutorTests` / `PlanStoreTests`。
-   要求覆盖：计划可复核、执行前重验前置条件、异常经 `WindowsErrorClassifier` 分类、失败不留空目标。
-2. **里程碑 1-5**：回收区与恢复器（按 `docs/experiments/08-commit-and-recovery.md` 判定表）+ 扫描 checkpoint 续扫
-   （1-2 遗留：当前「取消即丢弃」，规范 §3 要求未完成目录可续扫）。
-3. 环境缺口并行跟进：管理员权限复测 USN（Update Sequence Number，更新序列号）、真实商用 NAS（Network Attached Storage，网络附加存储） 探测（工具已支持 UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径），拿到设备直接跑）。
-4. 阶段 2（NAS 双向）之前不要扩大编码面；**阶段 1 未收口就不要碰阶段 3/4**。
+1. T1.4：目录专用三方判定（目录不使用文件指纹）、计划格式/动作、方向限制、目录创建事务、Base 更新、类型冲突子树隔离。
+2. T1.5：仅空目录移入回收区；文件先于目录、子目录先于父目录；非空目录拒绝，不递归删除。
+3. T1.6：目录创建/回收的崩溃恢复与幂等验证。
+4. T1.9：本地端到端覆盖空目录、嵌套空目录、双向创建/删除、非空保护和类型冲突。
+5. 目录删除不得在 T1.5/T1.6 完成前宣称支持；不得提前进入 T1.5，T1.4 的目录模型与创建事务门禁先收口。
+
+最新代码门禁见 CI run `48953699616`：295 项测试，288 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Format Verify 与 Architecture Gate 通过。7 项 SMB skip 仍不代表真实商用 NAS 验收。
 
 ## 3. 里程碑进度
 
@@ -34,7 +34,7 @@
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
-| 1-4 | 计划生成 + 事务执行 | `f2396f7`(wip) | **缺测试** |
+| 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录判定/创建事务、Base 与计划格式边界加固已提交 | `f65c604` CI 全绿；目录删除/恢复未实现 |
 | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
@@ -113,7 +113,7 @@
 | 语义外推 | SMB 独占共享语义可能由本机重定向器强制，跨机器占用未验证 |
 | 平台 | .NET 8 已于 2026-11-10 停止支持，发布前需产品负责人确认风险接受 |
 | 功能面 | 提交实验只覆盖单文件覆盖；目录级操作、删除协议未纳入；随机模型只覆盖判定层；`FileSync.Ui` 仅窗口骨架（阶段 4） |
-| 已知技术债 | 1-4 新代码无测试；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
+| 已知技术债 | 首版空目录同步已确认但尚未实现；目录专用判定/创建事务在 T1.4，空目录回收在 T1.5，目录恢复在 T1.6；Reader/Executor 为流式逐项处理，整机内存曲线验收归 T1.12；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
 
 ## 7. 复跑工具（`tools/FileSync.Experiments`）
 
@@ -128,3 +128,108 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ```
 
 实验环境重建：`tools/smb-lab/`（WSL Samba）；SMB 相关单测靠环境变量 `FILESYNC_PROBE_SMB_ROOT` 启用，未设置时跳过。
+
+
+## 8. 2026-12-12 接续 T1.4：计划持久化与 Planner 测试
+
+- 分支：`feat/t1-4-plan-execution-tests`；Draft PR：#3。
+- 新增 4 项 `PlanStoreTests` 与 4 项 `PlannerTests`，覆盖记录往返、CRC / footer 条目数损坏、未完成临时文件清理、动作映射、单向方向限制、Unknown 跳过、删除安全复核及 OperationId 确定性。
+- 修复计划文件读取偏移：`PlanReader` 原先读取长度前缀后，又从流中重复读取一次，导致正文解码错位；现在复用已读前缀，只读取一次正文。
+- 修复计划完整性校验：回读实际 CRC 与文件尾 CRC 比较；完整读取时校验 footer 条目数；最大记录缓冲区包含长度前缀。
+- Planner 增加防御性删除门禁：只有 A/B 两侧观察完整且判定明确时才生成删除动作。
+- 新增 Windows .NET 8 GitHub Actions：Build 0 warning / 0 error；Test 228 项（221 通过、7 跳过、0 失败）；Format Verify 通过。
+- CI 格式门禁同时暴露并修正了既有文件的格式问题（Planner、CommitProtocol、LeaseRaceCommand）。
+- ExecutorTests（8 项）与 BaseStoreTests（6 项）已补入：覆盖 journal 顺序、目标前置条件、不可用端点不生成半成品、提交失败保留旧目标、短读清理、文件身份复核、Base 合并/幂等/墓碑/排序等；另新增源内容在计划后变化时拒绝提交的回归测试（待 CI 验证）。
+- **仍未完成**：Executor 错误分类语义的独立断言；Planner 目录/空目录规则与分批等价测试；PlanStore 记录体截断及执行窗口测试；T1.4 目标测试数 ≥250。T1.4 仍保持进行中，禁止推进 T1.5。
+
+
+## 9. 2026-12-12 T1.4：Executor / BaseStore 安全收口与回归
+
+- 计划执行前复核现有目标的完整指纹和可用 FileId；覆盖、KeepBoth、回收删除均拒绝使用过期目标状态。
+- 删除计划必须记录目标存在状态与完整指纹；覆盖现有目标但缺少完整目标指纹时不生成计划。
+- Executor 只在存在已验证的基线变更时推进 Base；无成功变更时 `BaseAdvanced=false`，并清理临时变更索引。
+- BaseStore 发布前检查严格路径顺序与比较键冲突；大小写折叠后相同但原文不同的路径拒绝合并，防止在不区分大小写的端点上产生歧义。
+- 修复 Base 原子发布的 Windows 文件句柄问题：合并完成后先释放旧 Base 的读取句柄，再替换正式文件。
+- 修复冲突文件名模板：原先把命名占位符传给 `string.Format`，会抛 `FormatException`；改为显式替换 `{side}`。
+- 当前新增测试覆盖 Planner、PlanStore、Executor、BaseStore；Windows CI 最新一次完整测试曾报告 254 项（246 通过、7 跳过、1 失败）。失败原因是大小写冲突测试预期错误，已改为验证拒绝冲突并保留原 Base；修复后的最新 CI 正在运行，尚不能标记通过。
+- **仍未完成**：最新 CI 需全绿；Executor 错误分类 / 重试语义独立断言；Planner 目录/空目录和分批等价测试；PlanStore 执行窗口测试。T1.4 继续保持进行中。
+
+
+## 10. 2026-12-12 接受建议后：T1.4 边界测试与可靠性修复
+
+- 用户确认按建议继续 T1.4，不跳过未完成的可靠性门禁。
+- 工作分支：`feat/t1-4-plan-execution-tests`；Draft PR：#3；未合并 `main`。
+- 本轮新增提交：
+  - `9672b1c`：Executor 新增执行结果分类测试，覆盖源端 NotFound → RequiresRescan，以及 AccessDenied → Permanent。
+  - `c85de73`：PlanStore 新增记录体截断拒绝、跨 writer batch 的逐条流式读取测试。
+  - `464f2b7`：PlannerOptions 新增 `MaxEntriesPerBatch`（默认 128），将配置传递给 PlanWriter；拒绝非正数。
+  - `131bc8b`：Planner 新增不同批次大小（1 / 4）生成计划等价测试，并验证非法批次大小被拒绝。
+  - `f0463b8`：CI 增加独立 `architecture-gate` job 和 TRX 报告。
+  - `a7ab250`：修复 Windows 端点创建嵌套目标文件时不自动创建父目录的问题。
+  - `bfa2187`：新增真实 Windows 端点测试，验证缺失的多级父目录会在创建临时文件前建立。
+  - `df4f999`：修复 Reconciler 三路 merge-walk 的 Head 枚举器未释放问题；Head 现在实现 `IAsyncDisposable`，ReconcileAsync 用 `await using` 释放三路异步枚举器。
+- CI #118 曾出现 `Reconcile_Memory_Does_Not_Grow_With_File_Count` 一次失败（10 倍文件数后存活堆增加约 2.04 MiB）。检查后发现 Reconciler 的三个 Head 没有释放底层异步枚举器；修复后 CI #120 复验通过，未放宽原有 2 MiB 阈值。
+- 最新 CI #120（run ID `48947569391`，代码提交 `df4f999`）全绿：Restore / Build / Test / Format Verify / 上传报告均成功；Build 0 warning / 0 error。
+- TRX 报告核实：261 项，254 passed、7 skipped、0 failed。7 项跳过仍需 SMB 环境，不能当作真实商用 NAS 通过证据。
+- 独立 Architecture Gate 报告：23 项，23 passed、0 failed；检查项目引用、程序集依赖、P/Invoke、Core 不依赖 FileSystemWatcher、UI 不依赖 Engine/Storage/Core。
+- 目录语义：Reconciler 已有测试验证两侧均为目录时不生成目录动作、目录/文件类型冲突时返回 Unknown；Windows 端点已能为嵌套文件创建缺失父目录。空目录仍没有独立计划动作，不会单独同步；PRD 当前未明确要求空目录同步。
+- **仍待确认**：首版是否必须同步空目录。若不要求，记录为明确产品限制即可收口 T1.4；若要求，先设计目录创建/删除的 journal、回收与恢复语义。不得把空目录功能默认为已支持。
+
+
+## 11. 2026-12-12：确认首版必须支持空目录同步
+
+- 用户明确要求首个正式版本支持空目录同步。
+- 新增 `docs/目录同步与事务语义.md`（提交 `c03af8a`），定义目录三方判定、无指纹目录 Base、创建/删除顺序、类型冲突子树隔离、仅空目录回收、Journal 与恢复协议、测试矩阵。
+- 更新 `docs/任务计划.md`（提交 `c2b7336`）：T1.4 扩展目录专用判定/计划格式/创建事务；T1.5 加入仅空目录回收与后序删除；T1.6 加入目录崩溃恢复；T1.9 加入本地端到端目录树测试。
+- 关键安全决策：目录不伪造内容哈希；非空目录绝不递归删除或整体移动；文件/目录类型冲突阻断冲突子树；文件先于目录、子目录先于父目录；目录删除需完整扫描且仅空目录。
+- 首批代码已提交：目录独立三方判定、空目录双向创建决策、目录/文件类型冲突子树隔离、计划动作、端点 CreateDirectory、Journal 创建事务与 Directory Base。当前 CI 待验证；目录删除仍未进入可执行计划，回收与崩溃恢复分别留在 T1.5/T1.6。
+
+
+## 12. 2026-12-12：T1.4 首批目录同步代码
+
+- CI #134（run `48948488238`）针对文档提交 `ffed046` 的第 2 次运行已成功：Build/Test 与 Architecture Gate 均通过。首次运行中的内存门禁失败没有被隐去；重跑成功后才确认该文档提交门禁通过。
+- 已提交目录判定与执行代码（当前最新提交：`8184131`，CI 待跑）：
+  - `SyncDecision` 追加目录创建/接纳/删除候选枚举值，既有枚举值不变。
+  - Reconciler 将目录作为独立节点处理：目录无指纹；两侧都有目录时接纳 Directory Base；单侧新增目录产生对端创建决策；Base 目录单侧缺失产生删除候选；缺失观察不完整时返回 Unknown。
+  - 文件/目录同路径冲突后，将该路径的整个后代子树标为 Unknown，避免子项独立写入。
+  - Plan action 追加 `CreateDirectory`；Planner 持久化目录创建动作并执行单向方向限制；PlanFormat 使用既有 byte 动作字段，新增枚举值追加在末尾。
+  - `IFileSystemEndpoint` 增加幂等 `CreateDirectoryAsync`；Windows 与 FakeEndpoint 实现；SyntheticEndpoint 按其测试用途显式不支持该操作。
+  - Executor 目录创建按 Prepared → Create → Verify → Completed → BaselineUpdated 顺序写 Journal；创建成功后仅写入 Kind=Directory、Length=0、无 FullHash 的 Base 条目。目录 Base 接纳时复核两端仍为目录。
+  - BaseStore 拒绝把同一路径的活动 Base 从文件类型改为目录或反向替换；目录类型冲突有回归测试。
+- 新增 Reconciler、Planner、Executor、Windows Endpoint 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、不完整扫描保护、计划往返/方向限制、创建 Journal/Base、幂等创建、同路径文件保护、多级目录元数据与创建。
+- CI 首轮在 Architecture Gate 编译阶段发现 BaseStore 新增类型检查误用 `ScanEntry.Exists`（该属性不存在）；已修复为检查 `IsTombstone`，并继续提交路径大小写兼容的冲突子树隔离修正；测试辅助方法也改名以避免遮蔽 `System.IO.Directory`。修复后的最新提交尚待 CI。
+- **尚未完成 / 尚未验证**：`74fa3a8` 的 CI 已全绿（run `48950303888`）：Build 0 warning / 0 error；Test 278 项，271 passed、7 skipped、0 failed；Format Verify 与 Architecture Gate 通过。目录创建代码已通过当前 CI，但目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
+
+
+## 13. 2026-12-12：目录同步首轮 CI 失败修复
+
+- 前一轮代码提交 `f2e9d8a` 的 Build 成功（0 warning / 0 error），Architecture Gate 成功；Test 276 项中 267 passed、7 skipped、2 failed。
+- 两项失败均已定位：
+  1. `Existing_Base_Directory_Missing_On_A_Produces_Delete_Candidate_On_B`：Reconciler 将删除候选方向写反。A 缺失而 B 仍有目录时，应该删除 B；反向情况应删除 A。已修正。
+  2. `ScannerMemoryTests.Reconcile_Memory_Does_Not_Grow_With_File_Count`：新增目录独立节点后，Reconcile 输出数应包含每个目录节点。原测试仍只统计文件数，修正为每目录加一个目录节点。2 MiB 内存增长阈值没有放宽。
+- 修复提交：`cf699d7`（目录删除候选方向）；`8184131`（内存测试计数口径）。
+- 当前分支 HEAD：`8184131`。修复后的 CI 尚待完成；未声称测试通过。
+- 当前目录实现仍仅覆盖判定、创建和 Directory Base；目录删除不进入 Planner 执行，T1.5 空目录回收与 T1.6 崩溃恢复仍未开始。
+
+
+## 14. 2026-12-12：T1.4 目录创建与计划格式校验 CI 收口
+
+- 最新代码提交：`74fa3a8f6cc58c37e76f82279eeb692f20429fed`，分支 `feat/t1-4-plan-execution-tests`。
+- CI run `48950303888`（#202）已完成且全绿：Build 成功，0 warning / 0 error；Test 共 278 项，271 passed、7 skipped、0 failed；Format Verify 成功；Architecture Gate 成功。
+- 7 项跳过均为 SMB 能力/协议测试，需要配置 SMB 实验环境；不能将其解释为真实商用 NAS 已验收。
+- 本轮计划文件防御性校验已纳入通过的 CI：拒绝不支持的旧/未来版本，并校验 action、direction、retryClass 枚举值；对应回归测试通过。
+- 目录同步当前已具备：目录独立三方判定、Directory Base、空目录创建计划、方向约束、类型冲突子树隔离、CreateDirectory Journal/复核/Base 更新。目录删除仍只是 Reconciler 候选，不进入 Planner/Executor。
+- **下一步仍在 T1.4**：补齐计划格式兼容性边界、目录创建事务崩溃窗口/幂等性测试，以及分批/有界内存等价性验证；逐项检查 BaseStore 对 Directory 条目的合并、墓碑和类型约束。完成 T1.4 DoD 前不进入 T1.5。
+- T1.5 才能实现仅空目录回收；禁止递归删除、移动非空目录或其内容。T1.6 才闭环目录创建/回收崩溃恢复。T1.9 再做本地目录树端到端覆盖。
+
+## 15. 2026-12-12：T1.4 目录 Base 与计划格式边界加固
+
+- 最新代码提交：`05ace4097a4160b6731741754e55ff4666d39a23`，分支 `feat/t1-4-plan-execution-tests`；Draft PR #3 保持未合并。
+- CI run `48953699616` 全绿：Build 0 warning / 0 error；Test 295 项（288 passed、7 skipped、0 failed）；Format Verify 通过；Architecture Gate 通过。
+- BaseStore 加强 Directory Base 不变量：目录必须为 `Kind=Directory`、`Length=0`、`FullHash=null`；对输入变更和既有 Base 记录逐条验证，非法条目不会被后续同路径记录覆盖掩盖。
+- BaseStore 回归测试覆盖目录无指纹写入、非零长度/非 null（包括空字符串）指纹拒绝、活动目录到文件类型替换拒绝、目录墓碑后同路径新建文件。
+- PlanFormat 解码严格限制在当前记录 payload 内；固定字段/字符串字段截断、尾随未知字节、非 0/1 布尔标记、未知 action/direction/retryClass、空 OperationId/TaskId 均拒绝。新增目录 CreateDirectory / AdoptBase 计划往返测试。
+- Planner 批次等价性测试扩展为混合文件创建、空目录创建与目录 Base 接纳动作，比较不同批次大小生成的计划结果。
+- Executor 目录创建 Journal 测试验证 Prepared 载荷包含 OperationId、路径和目标侧；分别注入 Prepared、OperationCompleted、OperationBaselineUpdated 追加失败，验证 Prepared 写失败时不创建目标，创建后记录失败时 Base 不推进且保留正确的 Journal 前缀供 T1.6 恢复器判定。
+- 曾观察到 `ScannerMemoryTests.Reconcile_Memory_Does_Not_Grow_With_File_Count` 在 push workflow 中偶发失败（3.1–3.7 MiB 增长），同一提交的 PR workflow 通过。分析其全进程托管堆采样会受并行测试分配干扰；增加测量预热，并将内存敏感测试集合设为禁止并行。**2 MiB 门槛未放宽**；最新 CI 已通过。
+- **T1.4 仍未收口**：Prepared / Completed / BaselineUpdated 三个关键 Journal 写入边界已有故障注入测试；仍需审查目录创建其他端点 I/O 故障窗口、PlanStore/BaseStore 剩余边界与批次有界内存。T1.6 才实现实际恢复重放；完成 T1.4 DoD 前不进入 T1.5。目录删除依旧不得进入 Planner/Executor；仅空目录回收留在 T1.5，启动恢复器留在 T1.6。

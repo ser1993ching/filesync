@@ -95,6 +95,9 @@ public sealed class SyntheticEndpoint : IFileSystemEndpoint
     public ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct) =>
         throw new NotSupportedException();
 
+    public ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct) =>
+        throw new NotSupportedException();
+
     public ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct) =>
         throw new NotSupportedException();
 

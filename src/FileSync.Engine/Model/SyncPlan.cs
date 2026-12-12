@@ -19,6 +19,9 @@ public enum SyncAction
 
     /// <summary>两端均已删除：确认墓碑后清理 Base 记录。</summary>
     RemoveBase,
+
+    /// <summary>在目标端创建目录；目录不携带文件内容指纹。</summary>
+    CreateDirectory,
 }
 
 /// <summary>计划项方向。</summary>

@@ -4,6 +4,7 @@ using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
+using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.State;
 using FileSync.Platform.Windows.Endpoints;
@@ -172,22 +173,30 @@ public sealed class Executor
 
         // 基线推进：先落 journal（已在各项里记录），再合并发布。
         var baseAdvanced = false;
-        if (baseStore is not null)
+        try
         {
-            using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
-            await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
-            baseAdvanced = true;
-        }
+            if (baseStore is not null && changesWriter.EntryCount > 0)
+            {
+                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
+                await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
+                baseAdvanced = true;
+            }
 
-        return new ExecutionSummary
+            return new ExecutionSummary
+            {
+                TotalCount = total,
+                SucceededCount = succeeded,
+                FailedCount = failed,
+                SkippedCount = skipped,
+                FailedPaths = failures,
+                BaseAdvanced = baseAdvanced,
+            };
+        }
+        finally
         {
-            TotalCount = total,
-            SucceededCount = succeeded,
-            FailedCount = failed,
-            SkippedCount = skipped,
-            FailedPaths = failures,
-            BaseAdvanced = baseAdvanced,
-        };
+            changesWriter.Dispose();
+            SafeDeleteLocalFile(changesPath);
+        }
     }
 
     // ---------------------------------------------------------------- 单项执行
@@ -207,6 +216,7 @@ public sealed class Executor
                 SyncAction.DeleteToRecycle => await ExecuteDeleteAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.AdoptBase => await ExecuteAdoptBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.RemoveBase => await ExecuteRemoveBaseAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.CreateDirectory => await ExecuteCreateDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
                 _ => Skipped(item, "不支持的动作"),
             };
         }
@@ -256,9 +266,11 @@ public sealed class Executor
 
         // 3. 复核目标端：目标状态与计划不符时停止（不得按旧计划覆盖）。
         var targetMeta = await target.GetMetadataAsync(targetPath, ct).ConfigureAwait(false);
-        if (item.TargetExpectedToExist != (targetMeta is not null))
+        var targetError = await ValidateTargetPreconditionAsync(item, target, targetPath, targetMeta, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "目标端状态与计划预期不符，停止自动执行。");
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
         }
 
         var commit = await CopyAndCommitAsync(item, task, journal, source, target, sourceMeta, targetPath, side, ct)
@@ -451,6 +463,12 @@ public sealed class Executor
 
         var conflictPath = item.AlternateTargetPath.Value;
         var existing = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        var targetError = await ValidateTargetPreconditionAsync(item, target, item.RelativePath, existing, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
+        }
 
         if (existing is not null)
         {
@@ -479,6 +497,62 @@ public sealed class Executor
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 复核计划生成时的目标前置条件。目标存在时必须由完整指纹证明内容仍未变化；
+    /// 文件 ID 可用时额外比较身份，不能用长度或时间戳替代内容校验。
+    /// </summary>
+    private static async Task<string?> ValidateTargetPreconditionAsync(
+        SyncPlanItem item,
+        IFileSystemEndpoint target,
+        RelativePath targetPath,
+        FileMetadata? targetMeta,
+        CancellationToken ct)
+    {
+        if (item.TargetExpectedToExist != (targetMeta is not null))
+        {
+            return "目标端状态与计划预期不符，停止自动执行。";
+        }
+
+        if (targetMeta is null)
+        {
+            return null;
+        }
+
+        if (targetMeta.Kind != EntryKind.File)
+        {
+            return "目标路径已不再是文件，停止自动执行。";
+        }
+
+        if (item.ExpectedTargetFileId is { Length: > 0 } expectedFileId
+            && targetMeta.FileId is { Length: > 0 } actualFileId
+            && !string.Equals(expectedFileId, actualFileId, StringComparison.Ordinal))
+        {
+            return "目标文件身份已变化，拒绝按旧计划操作。";
+        }
+
+        var expectedFingerprint = item.ExpectedTargetFingerprint;
+        if (expectedFingerprint is null
+            || expectedFingerprint.Kind != FingerprintKind.Full
+            || string.IsNullOrEmpty(expectedFingerprint.Value))
+        {
+            return "计划缺少目标完整指纹，拒绝覆盖或删除现有文件。";
+        }
+
+        if (targetMeta.Length != expectedFingerprint.Length)
+        {
+            return "目标文件长度已变化，拒绝按旧计划操作。";
+        }
+
+        await using var stream = await target.OpenReadAsync(targetPath, ct).ConfigureAwait(false);
+        var digest = ContentDigest.OfStream(stream, ct);
+        if (!ContentDigest.Matches(expectedFingerprint.Value, digest))
+        {
+            return "目标文件内容已变化，拒绝按旧计划操作。";
+        }
+
+        return null;
+    }
+
     /// <summary>删除：移入回收区 → 验证回收对象 → 记录墓碑（规范 §4.2）。</summary>
     private async Task<ExecutionItemResult> ExecuteDeleteAsync(
         SyncPlanItem item,
@@ -496,7 +570,7 @@ public sealed class Executor
         var targetMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (targetMeta is null)
         {
-            // 目标已经不在：删除结论已成立，但仍要落墓碑。
+            // 目标已经不在：删除结论已成立，但仍要落墓碑.
             var tombstone = Tombstone(item, side);
             await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
                 .ConfigureAwait(false);
@@ -512,21 +586,12 @@ public sealed class Executor
             };
         }
 
-        // 执行前复核目标身份：文件已变化时不得按旧计划删除。
-        if (item.ExpectedLength > 0 && targetMeta.Length != item.ExpectedLength)
+        // 执行前复核目标身份与内容：文件已变化时不得按旧计划删除。
+        var targetError = await ValidateTargetPreconditionAsync(item, target, item.RelativePath, targetMeta, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "目标文件已变化，拒绝按旧计划删除。");
-        }
-
-        if (item.ExpectedTargetFingerprint?.Value is { Length: > 0 } expectedHash)
-        {
-            await using var stream = await target.OpenReadAsync(item.RelativePath, ct).ConfigureAwait(false);
-            var digest = ContentDigest.OfStream(stream, ct);
-
-            if (!ContentDigest.Matches(expectedHash, digest))
-            {
-                return Failed(item, EndpointErrorKind.PermanentIo, "目标文件内容已变化，拒绝按旧计划删除。");
-            }
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
         }
 
         // 移入回收区（移动，不是删除）。
@@ -557,6 +622,67 @@ public sealed class Executor
         };
     }
 
+    /// <summary>创建目录：Prepared → Create → Verify → Completed → Base。</summary>
+    private async Task<ExecutionItemResult> ExecuteCreateDirectoryAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var source = item.Direction == PlanDirection.ToB ? task.EndpointA : task.EndpointB;
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (sourceMeta is not { Kind: EntryKind.Directory })
+        {
+            return Failed(item, EndpointErrorKind.NotFound, $"源目录已不存在或类型变化：{item.RelativePath}");
+        }
+
+        var before = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (before is { Kind: EntryKind.File })
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标路径已是文件，拒绝创建目录：{item.RelativePath}");
+        }
+
+        if (before is null)
+        {
+            await target.CreateDirectoryAsync(item.RelativePath, ct).ConfigureAwait(false);
+        }
+
+        var after = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (after is not { Kind: EntryKind.Directory })
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目录创建后复核失败：{item.RelativePath}");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = new ScanEntry
+            {
+                Path = item.RelativePath,
+                Kind = EntryKind.Directory,
+                Length = 0,
+                LastWriteTimeUtc = after.LastWriteTimeUtc,
+                Attributes = after.Attributes,
+                LastOperationId = item.OperationId,
+            },
+        };
+    }
+
     /// <summary>内容相同：只更新基线，不复制。</summary>
     private async Task<ExecutionItemResult> ExecuteAdoptBaseAsync(
         SyncPlanItem item,
@@ -574,15 +700,24 @@ public sealed class Executor
             return Failed(item, EndpointErrorKind.NotFound, $"源端已不存在：{item.RelativePath}");
         }
 
+        if (item.ExpectedSourceFingerprint is null)
+        {
+            var otherSide = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+            if (meta.Kind != EntryKind.Directory || otherSide?.Kind != EntryKind.Directory)
+            {
+                return Failed(item, EndpointErrorKind.PermanentIo, $"计划接纳的目录已发生类型变化：{item.RelativePath}");
+            }
+        }
+
         var entry = new ScanEntry
         {
             Path = item.RelativePath,
-            Kind = EntryKind.File,
-            Length = meta.Length,
+            Kind = meta.Kind,
+            Length = meta.Kind == EntryKind.Directory ? 0 : meta.Length,
             LastWriteTimeUtc = meta.LastWriteTimeUtc,
             Attributes = meta.Attributes,
             FileId = meta.FileId,
-            FullHash = item.ExpectedSourceFingerprint?.Value,
+            FullHash = meta.Kind == EntryKind.Directory ? null : item.ExpectedSourceFingerprint?.Value,
             LastOperationId = item.OperationId,
         };
 
@@ -668,6 +803,24 @@ public sealed class Executor
         catch (EndpointException)
         {
             // 临时文件删除失败不影响正确性：它不会被当成正式文件。
+        }
+    }
+
+    private static void SafeDeleteLocalFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+            // 临时基线变更索引不会被当作正式 Base；清理失败只留下可诊断的临时文件。
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 

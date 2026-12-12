@@ -28,6 +28,6 @@ public static class ReservedPaths
         ArgumentException.ThrowIfNullOrEmpty(fileName);
         ArgumentException.ThrowIfNullOrEmpty(side);
 
-        return fileName + string.Format(System.Globalization.CultureInfo.InvariantCulture, ConflictSuffixFormat, side);
+        return fileName + ConflictSuffixFormat.Replace("{side}", side, StringComparison.Ordinal);
     }
 }

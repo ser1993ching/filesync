@@ -151,9 +151,10 @@ public sealed class Reconciler
             ? null
             : ScanIndexReader.Open(baseIndexPath!, nameComparison: _options.NameComparison);
 
-        var a = new Head<ScanEntry>(aReader.ReadEntriesAsync(ct));
-        var b = new Head<ScanEntry>(bReader.ReadEntriesAsync(ct));
-        var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
+        await using var a = new Head<ScanEntry>(aReader.ReadEntriesAsync(ct));
+        await using var b = new Head<ScanEntry>(bReader.ReadEntriesAsync(ct));
+        await using var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
+        RelativePath? blockedSubtreeRoot = null;
 
         while (true)
         {
@@ -174,34 +175,16 @@ public sealed class Reconciler
             ScanEntry? aEntry = null;
             ScanEntry? bEntry = null;
             ScanEntry? baseEntry = null;
-            var aIsDirectory = false;
-            var bIsDirectory = false;
 
             if (hasA && PathOrder.Compare(a.Current!.Path, path, comparison) == 0)
             {
-                if (a.Current.IsDirectory)
-                {
-                    aIsDirectory = true;
-                }
-                else
-                {
-                    aEntry = a.Current;
-                }
-
+                aEntry = a.Current;
                 a.Consume();
             }
 
             if (hasB && PathOrder.Compare(b.Current!.Path, path, comparison) == 0)
             {
-                if (b.Current.IsDirectory)
-                {
-                    bIsDirectory = true;
-                }
-                else
-                {
-                    bEntry = b.Current;
-                }
-
+                bEntry = b.Current;
                 b.Consume();
             }
 
@@ -211,50 +194,134 @@ public sealed class Reconciler
                 baseline.Consume();
             }
 
-            // 两侧都是目录：目录本身不产生复制/删除动作（子项各自判定）。
-            if (aIsDirectory && bIsDirectory)
-            {
-                continue;
-            }
-
-            // 一侧是目录、另一侧是文件或缺失：类型冲突，停止自动处理。
             var aConfidence = ConfidenceFor(scanA, path);
             var bConfidence = ConfidenceFor(scanB, path);
+            var baseModel = BuildBaseEntry(baseEntry);
+            var aObservation = BuildObservation(aEntry, aConfidence);
+            var bObservation = BuildObservation(bEntry, bConfidence);
 
-            if (aIsDirectory || bIsDirectory)
+            // 类型冲突必须隔离整个子树；后代即使单侧可见，也不能独立触发写入。
+            if (blockedSubtreeRoot is { } blockedRoot && IsSameOrUnder(path, blockedRoot, _options.NameComparison))
             {
                 yield return new PathDecision
                 {
                     Path = path,
-                    Result = Unknown($"路径类型冲突：{(aIsDirectory ? "A" : "B")} 侧是目录"),
+                    Result = Unknown($"路径位于类型冲突子树内：{blockedRoot}"),
                     AConfidence = aConfidence,
                     BConfidence = bConfidence,
+                    A = aObservation,
+                    B = bObservation,
+                    Base = baseModel,
                 };
-
                 continue;
             }
 
-            var state = new PathState
+            var aDirectory = aEntry?.IsDirectory == true;
+            var bDirectory = bEntry?.IsDirectory == true;
+            var aFile = aEntry is not null && !aDirectory;
+            var bFile = bEntry is not null && !bDirectory;
+            var baseDirectory = baseModel is { Exists: true, Kind: EntryKind.Directory };
+            var baseFile = baseModel is { Exists: true, Kind: EntryKind.File };
+
+            if ((aDirectory && bFile)
+                || (bDirectory && aFile)
+                || (baseDirectory && (aFile || bFile))
+                || (baseFile && (aDirectory || bDirectory)))
             {
-                Path = path,
-                A = BuildObservation(aEntry, aConfidence),
-                B = BuildObservation(bEntry, bConfidence),
-                Base = BuildBaseEntry(baseEntry),
-                HasNameConflict = IsUnderAny(path, scanA.ConflictedPaths) || IsUnderAny(path, scanB.ConflictedPaths),
-            };
+                blockedSubtreeRoot = path;
+                yield return new PathDecision
+                {
+                    Path = path,
+                    Result = Unknown("同一路径的文件/目录类型冲突，已隔离整个子树"),
+                    AConfidence = aConfidence,
+                    BConfidence = bConfidence,
+                    A = aObservation,
+                    B = bObservation,
+                    Base = baseModel,
+                };
+                continue;
+            }
+
+            var result = aDirectory || bDirectory || baseDirectory
+                ? DecideDirectory(aObservation, bObservation, baseModel)
+                : ThreeWayMerge.Decide(new PathState
+                {
+                    Path = path,
+                    A = aObservation,
+                    B = bObservation,
+                    Base = baseModel,
+                    HasNameConflict = IsUnderAny(path, scanA.ConflictedPaths) || IsUnderAny(path, scanB.ConflictedPaths),
+                });
 
             yield return new PathDecision
             {
                 Path = path,
-                Result = ThreeWayMerge.Decide(state),
+                Result = result,
                 AConfidence = aConfidence,
                 BConfidence = bConfidence,
-                A = state.A,
-                B = state.B,
-                Base = state.Base,
+                A = aObservation,
+                B = bObservation,
+                Base = baseModel,
             };
         }
     }
+
+    private static MergeResult DecideDirectory(
+        SideObservation a,
+        SideObservation b,
+        BaseEntry? baseline)
+    {
+        if (!a.Exists && !a.CanProveAbsence)
+        {
+            return Unknown($"A 侧目录缺失但观察不完整：{a.Confidence}");
+        }
+
+        if (!b.Exists && !b.CanProveAbsence)
+        {
+            return Unknown($"B 侧目录缺失但观察不完整：{b.Confidence}");
+        }
+
+        var baseExists = baseline is { Exists: true, Kind: EntryKind.Directory };
+
+        if (!a.Exists && !b.Exists)
+        {
+            return DirectoryResult(
+                baseExists ? SyncDecision.RemoveDirectoryBase : SyncDecision.NoAction,
+                "两侧均不存在目录；若 Base 有目录记录则清理该记录",
+                destructive: baseExists);
+        }
+
+        if (a.Exists && b.Exists)
+        {
+            return DirectoryResult(
+                baseExists ? SyncDecision.NoAction : SyncDecision.AdoptDirectoryBase,
+                "两侧均存在目录，只建立或保留目录 Base，不比较目录指纹");
+        }
+
+        if (a.Exists)
+        {
+            return DirectoryResult(
+                baseExists ? SyncDecision.DeleteDirectoryOnA : SyncDecision.CreateDirectoryOnB,
+                baseExists ? "Base 目录在 B 缺失，A 仍存在：产生 A 侧目录删除候选" : "A 侧新建目录，需要在 B 创建",
+                destructive: baseExists);
+        }
+
+        return DirectoryResult(
+            baseExists ? SyncDecision.DeleteDirectoryOnB : SyncDecision.CreateDirectoryOnA,
+            baseExists ? "Base 目录在 A 缺失，B 仍存在：产生 B 侧目录删除候选" : "B 侧新建目录，需要在 A 创建",
+            destructive: baseExists);
+    }
+
+    private static MergeResult DirectoryResult(
+        SyncDecision decision,
+        string reason,
+        bool destructive = false) => new()
+        {
+            Decision = decision,
+            Reason = reason,
+            IsDestructive = destructive,
+            RequiresConflictCopy = false,
+        };
 
     // ---------------------------------------------------------------- 辅助
 
@@ -382,6 +449,16 @@ public sealed class Reconciler
         };
     }
 
+    private static bool IsSameOrUnder(RelativePath path, RelativePath root, StringComparison comparison)
+    {
+        if (string.Equals(path.Value, root.Value, comparison))
+        {
+            return true;
+        }
+
+        return path.Value.StartsWith(root.Value + RelativePath.Separator, comparison);
+    }
+
     private static bool IsUnderAny(RelativePath path, IReadOnlyList<string> roots)
     {
         for (var i = 0; i < roots.Count; i++)
@@ -409,7 +486,7 @@ public sealed class Reconciler
     /// <summary>
     /// 三路流的头部游标：只缓存一路的当前条目，内存占用与文件数无关。
     /// </summary>
-    private sealed class Head<T>(IAsyncEnumerable<T>? source)
+    private sealed class Head<T>(IAsyncEnumerable<T>? source) : IAsyncDisposable
     {
         private readonly IAsyncEnumerator<T>? _enumerator = source?.GetAsyncEnumerator();
 
@@ -443,6 +520,14 @@ public sealed class Reconciler
         {
             HasValue = false;
             Current = default;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_enumerator is not null)
+            {
+                await _enumerator.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 }

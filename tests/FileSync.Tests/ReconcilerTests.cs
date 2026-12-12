@@ -58,6 +58,15 @@ public sealed class ReconcilerTests : IDisposable
         FullHash = hash,
     };
 
+    private static ScanEntry DirectoryEntryFor(string path) => new()
+    {
+        Path = RelativePath.Parse(path),
+        Kind = EntryKind.Directory,
+        Length = 0,
+        LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
+        Attributes = FileAttributes.Directory,
+    };
+
     private static ScanEntry Tombstone(string path) => new()
     {
         Path = RelativePath.Parse(path),
@@ -393,28 +402,88 @@ public sealed class ReconcilerTests : IDisposable
     }
 
     [Fact]
-    public async Task Directories_On_Both_Sides_Produce_No_Decision()
+    public async Task Directories_On_Both_Sides_Adopt_Directory_Base()
     {
-        var directory = new ScanEntry
-        {
-            Path = RelativePath.Parse("d"),
-            Kind = EntryKind.Directory,
-            Length = 0,
-            LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
-            Attributes = FileAttributes.Directory,
-        };
+        var a = await ScanAsync("A", [DirectoryEntryFor("d")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
 
-        var a = await ScanAsync("A", [directory]);
-        var b = await ScanAsync("B", [directory]);
+        var decision = await DecideAsync(a, b, null, "d");
+
+        Assert.Equal(SyncDecision.AdoptDirectoryBase, decision.Result.Decision);
+        Assert.Null(decision.A?.Fingerprint);
+        Assert.Null(decision.B?.Fingerprint);
+        Assert.Equal(EntryKind.Directory, decision.A?.Kind);
+    }
+
+    [Fact]
+    public async Task Empty_Directory_On_A_Produces_Create_On_B()
+    {
+        var a = await ScanAsync("A", [DirectoryEntryFor("empty")]);
+        var b = await ScanAsync("B", []);
+
+        var decision = await DecideAsync(a, b, null, "empty");
+
+        Assert.Equal(SyncDecision.CreateDirectoryOnB, decision.Result.Decision);
+        Assert.Equal(EntryKind.Directory, decision.A?.Kind);
+        Assert.False(decision.B?.Exists ?? true);
+        Assert.Null(decision.A?.Fingerprint);
+    }
+
+    [Fact]
+    public async Task Empty_Directory_On_B_Produces_Create_On_A()
+    {
+        var a = await ScanAsync("A", []);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
+
+        var decision = await DecideAsync(a, b, null, "empty");
+
+        Assert.Equal(SyncDecision.CreateDirectoryOnA, decision.Result.Decision);
+    }
+
+    [Fact]
+    public async Task Existing_Base_Directory_Missing_On_A_Produces_Delete_Candidate_On_B()
+    {
+        var a = await ScanAsync("A", []);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
+        var baseline = await WriteIndexAsync("base-dir", [DirectoryEntryFor("empty")]);
+
+        var decision = await DecideAsync(a, b, baseline, "empty");
+
+        Assert.Equal(SyncDecision.DeleteDirectoryOnB, decision.Result.Decision);
+        Assert.True(decision.Result.IsDestructive);
+        Assert.True(decision.CanDelete);
+    }
+
+    [Fact]
+    public async Task Incomplete_Observation_Does_Not_Produce_Directory_Create_Or_Delete()
+    {
+        var a = await ScanAsync("A", [], complete: false, failedDirectories: ["empty"]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("empty")]);
+        var baseline = await WriteIndexAsync("base-incomplete-dir", [DirectoryEntryFor("empty")]);
+
+        var decision = await DecideAsync(a, b, baseline, "empty");
+
+        Assert.Equal(SyncDecision.Unknown, decision.Result.Decision);
+        Assert.False(decision.CanDelete);
+    }
+
+    [Fact]
+    public async Task Type_Conflict_Blocks_The_Entire_Descendant_Subtree()
+    {
+        var a = await ScanAsync("A", [DirectoryEntryFor("node"), File("node/child.txt", HashA)]);
+        var b = await ScanAsync("B", [File("node", HashB)]);
 
         var reconciler = new Reconciler(new ReconcileOptions());
-        var count = 0;
-        await foreach (var _ in reconciler.ReconcileAsync(a, b, null, CancellationToken.None))
+        var decisions = new List<PathDecision>();
+        await foreach (var decision in reconciler.ReconcileAsync(a, b, null, CancellationToken.None))
         {
-            count++;
+            decisions.Add(decision);
         }
 
-        Assert.Equal(0, count);
+        Assert.Equal(2, decisions.Count);
+        Assert.All(decisions, decision => Assert.Equal(SyncDecision.Unknown, decision.Result.Decision));
+        Assert.Contains("整个子树", decisions[0].Result.Reason);
+        Assert.Contains("类型冲突子树", decisions[1].Result.Reason);
     }
 
     [Fact]

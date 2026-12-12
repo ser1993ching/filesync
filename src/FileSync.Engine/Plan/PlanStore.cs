@@ -112,29 +112,66 @@ public static class PlanFormat
 
         var operationId = ReadString(buffer, ref position, end);
         var taskId = ReadString(buffer, ref position, end);
+        if (string.IsNullOrWhiteSpace(operationId) || string.IsNullOrWhiteSpace(taskId))
+        {
+            throw new InvalidDataException("计划项必须包含非空 OperationId 和 TaskId。");
+        }
 
+        EnsureAvailable(position, end, 16);
         var epochBytes = buffer.Slice(position, 16);
         position += 16;
         var epochId = new Guid(epochBytes);
 
+        EnsureAvailable(position, end, sizeof(byte) * 2);
         var action = (SyncAction)buffer[position++];
         var direction = (PlanDirection)buffer[position++];
 
         var path = ReadString(buffer, ref position, end);
         var sourceHash = ReadString(buffer, ref position, end);
-        var sourceHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var sourceHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var sourceFileId = ReadString(buffer, ref position, end);
-        var expectedLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var expectedLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var targetHash = ReadString(buffer, ref position, end);
-        var targetHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var targetHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var targetFileId = ReadString(buffer, ref position, end);
-        var targetExists = buffer[position++] != 0;
+        EnsureAvailable(position, end, sizeof(byte));
+        var targetExistsByte = buffer[position++];
+        if (targetExistsByte is not (0 or 1))
+        {
+            throw new InvalidDataException($"计划项目标存在标记无效：{targetExistsByte}。");
+        }
+
+        var targetExists = targetExistsByte == 1;
         var recyclePath = ReadString(buffer, ref position, end);
         var alternatePath = ReadString(buffer, ref position, end);
+        EnsureAvailable(position, end, sizeof(byte));
         var retryClass = (RetryClass)buffer[position++];
+
+        if (position != end)
+        {
+            throw new InvalidDataException($"计划项包含未识别的尾随数据：{end - position} 字节。");
+        }
+
+        if (!Enum.IsDefined(typeof(SyncAction), action))
+        {
+            throw new InvalidDataException($"计划项动作值无效：{(byte)action}。");
+        }
+
+        if (!Enum.IsDefined(typeof(PlanDirection), direction))
+        {
+            throw new InvalidDataException($"计划项方向值无效：{(byte)direction}。");
+        }
+
+        if (!Enum.IsDefined(typeof(RetryClass), retryClass))
+        {
+            throw new InvalidDataException($"计划项重试分类值无效：{(byte)retryClass}。");
+        }
 
         if (!RelativePath.TryCreate(path, out var relativePath))
         {
@@ -184,10 +221,11 @@ public static class PlanFormat
 
     private static string ReadString(ReadOnlySpan<byte> buffer, ref int position, int end)
     {
-        var length = BinaryPrimitives.ReadInt32LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(int));
+        var length = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(position, sizeof(int)));
         position += sizeof(int);
 
-        if (length < 0 || position + length > end)
+        if (length < 0 || length > end - position)
         {
             throw new InvalidDataException("计划项字符串段非法。");
         }
@@ -195,6 +233,14 @@ public static class PlanFormat
         var value = Encoding.UTF8.GetString(buffer.Slice(position, length));
         position += length;
         return value;
+    }
+
+    private static void EnsureAvailable(int position, int end, int requiredLength)
+    {
+        if (requiredLength < 0 || position < 0 || position > end - requiredLength)
+        {
+            throw new InvalidDataException("计划项记录字段被截断。");
+        }
     }
 
     /// <summary>编码一条计划项所需的最大字节数（含长度前缀）。</summary>
@@ -258,7 +304,7 @@ public sealed class PlanWriter : IDisposable
     private readonly string _tempPath;
     private readonly FileStream _stream;
     private readonly Crc32 _crc = new();
-    private readonly byte[] _scratch = new byte[PlanFormat.MaxRecordLength];
+    private readonly byte[] _scratch = new byte[PlanFormat.MaxRecordLength + sizeof(int)];
     private readonly List<SyncPlanItem> _batch = [];
 
     private int _itemCount;
@@ -336,6 +382,25 @@ public sealed class PlanWriter : IDisposable
         {
             SafeDelete(_tempPath);
             throw new IOException($"同步计划校验失败：写入 {_itemCount} 条，读回 {stored.ItemCount} 条。");
+        }
+
+        // 同时通过正式读取器完整重放一次，验证记录边界、字段结构与文件尾条目数。
+        try
+        {
+            using var reader = PlanReader.Open(_tempPath);
+            await foreach (var _ in reader.ReadItemsAsync(ct).ConfigureAwait(false))
+            {
+            }
+
+            if (!reader.IsVerified || reader.ItemCount != _itemCount)
+            {
+                throw new IOException($"同步计划回读条目数不匹配：写入 {_itemCount} 条，读回 {reader.ItemCount} 条。");
+            }
+        }
+        catch
+        {
+            SafeDelete(_tempPath);
+            throw;
         }
 
         File.Move(_tempPath, _finalPath, overwrite: true);
@@ -421,8 +486,15 @@ public sealed class PlanWriter : IDisposable
 
         itemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
         var stored = BinaryPrimitives.ReadUInt32LittleEndian(footer.AsSpan(sizeof(int)));
+        var computed = crc.GetCurrentHashAsUInt32();
 
-        return (itemCount, stored);
+        if (stored != computed)
+        {
+            throw new IOException(
+                $"同步计划回读校验失败：文件尾 CRC 为 0x{stored:X8}，实际内容 CRC 为 0x{computed:X8}。");
+        }
+
+        return (itemCount, computed);
     }
 
     private static void SafeDelete(string path)
@@ -465,8 +537,9 @@ public sealed class PlanReader : IDisposable
     private const int FooterLength = sizeof(int) + sizeof(uint) + 8;
 
     private readonly FileStream _stream;
-    private readonly byte[] _buffer = new byte[PlanFormat.MaxRecordLength];
+    private readonly byte[] _buffer = new byte[PlanFormat.MaxRecordLength + sizeof(int)];
     private readonly Crc32 _crc = new();
+    private int _readItemCount;
     private bool _disposed;
 
     private PlanReader(FileStream stream)
@@ -522,7 +595,14 @@ public sealed class PlanReader : IDisposable
                     throw new InvalidDataException($"同步计划校验和不匹配：写入 0x{stored:X8}，读回 0x{computed:X8}。");
                 }
 
-                ItemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
+                var storedItemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
+                if (storedItemCount != _readItemCount)
+                {
+                    throw new InvalidDataException(
+                        $"同步计划条目数不匹配：文件尾声明 {storedItemCount} 条，实际读取 {_readItemCount} 条。");
+                }
+
+                ItemCount = storedItemCount;
                 IsVerified = true;
                 yield break;
             }
@@ -542,10 +622,12 @@ public sealed class PlanReader : IDisposable
             }
 
             var total = sizeof(int) + length;
-            await _stream.ReadExactlyAsync(_buffer.AsMemory(0, total), ct).ConfigureAwait(false);
+            lengthBuffer.CopyTo(_buffer, 0);
+            await _stream.ReadExactlyAsync(_buffer.AsMemory(sizeof(int), length), ct).ConfigureAwait(false);
             _crc.Append(_buffer.AsSpan(0, total));
 
             PlanFormat.Decode(_buffer.AsSpan(0, total), out var item);
+            _readItemCount++;
             yield return item;
         }
     }
@@ -580,6 +662,11 @@ public sealed class PlanReader : IDisposable
         if (version > PlanFormat.CurrentVersion)
         {
             throw new NotSupportedException($"同步计划版本 {version} 高于当前支持的 {PlanFormat.CurrentVersion}。");
+        }
+
+        if (version < PlanFormat.CurrentVersion)
+        {
+            throw new InvalidDataException($"同步计划版本 {version} 已不受支持；当前版本为 {PlanFormat.CurrentVersion}。");
         }
 
         var planId = ReadString(bytes);

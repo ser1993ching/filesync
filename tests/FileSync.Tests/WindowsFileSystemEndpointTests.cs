@@ -62,6 +62,26 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task CreateNewTemporary_CreatesMissingNestedParentDirectories()
+    {
+        var targetPath = RelativePath.Parse("generated/deep/report.txt");
+
+        using var temporary = await _endpoint.CreateNewTemporaryAsync(
+            targetPath,
+            "op-create-nested-parent",
+            CancellationToken.None);
+
+        var expectedParent = Path.Combine(_root, "generated", "deep");
+        var temporaryAbsolute = Path.Combine(
+            _root,
+            temporary.Path.Value.Replace('/', Path.DirectorySeparatorChar));
+
+        Assert.True(Directory.Exists(expectedParent));
+        Assert.True(File.Exists(temporaryAbsolute));
+        Assert.Equal("generated/deep", temporary.Path.Parent.Value);
+    }
+
+    [Fact]
     public async Task Enumerate_Includes_Temporary_Files_And_They_Are_Identifiable()
     {
         // 端点是文件系统的忠实视图：临时文件会出现在枚举结果里，
@@ -97,6 +117,29 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         var metadata = await _endpoint.GetMetadataAsync(RelativePath.Parse("missing.txt"), CancellationToken.None);
 
         Assert.Null(metadata);
+    }
+
+    [Fact]
+    public async Task GetMetadata_ReturnsNullForMissingNestedPathWhenParentDoesNotExist()
+    {
+        var metadata = await _endpoint.GetMetadataAsync(
+            RelativePath.Parse("new-parent/deeper/empty"),
+            CancellationToken.None);
+
+        Assert.Null(metadata);
+    }
+
+    [Fact]
+    public async Task CreateDirectory_CreatesNestedDirectoryAndIsIdempotent()
+    {
+        var path = RelativePath.Parse("new-parent/deeper/empty");
+
+        await _endpoint.CreateDirectoryAsync(path, CancellationToken.None);
+        await _endpoint.CreateDirectoryAsync(path, CancellationToken.None);
+
+        Assert.True(Directory.Exists(Path.Combine(_root, "new-parent", "deeper", "empty")));
+        var metadata = await _endpoint.GetMetadataAsync(path, CancellationToken.None);
+        Assert.Equal(EntryKind.Directory, metadata?.Kind);
     }
 
     [Fact]

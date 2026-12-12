@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore FileSync.sln
+
+      - name: Build (warnings are errors)
+        run: dotnet build FileSync.sln --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test FileSync.sln --configuration Release --no-build --logger "trx;LogFileName=tests.trx"
+
+      - name: Verify formatting
+        run: dotnet format FileSync.sln --verify-no-changes --no-restore
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: "**/TestResults/*.trx"
+          if-no-files-found: ignore
+
+
+  architecture-gate:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore test project
+        run: dotnet restore tests/FileSync.Tests/FileSync.Tests.csproj
+
+      - name: Verify architecture boundaries
+        run: dotnet test tests/FileSync.Tests/FileSync.Tests.csproj --configuration Release --no-restore --filter "FullyQualifiedName~FileSync.Tests.ArchitectureTests" --logger "trx;LogFileName=architecture-tests.trx"
+
+      - name: Upload architecture report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-test-results
+          path: "tests/FileSync.Tests/TestResults/architecture-tests.trx"
+          if-no-files-found: ignore
