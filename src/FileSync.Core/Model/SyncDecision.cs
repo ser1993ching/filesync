@@ -40,4 +40,12 @@ public enum SyncDecision
 
     /// <summary>不可判定（扫描不完整、指纹缺失、名称冲突等）。</summary>
     Unknown,
+
+    // 目录动作追加在末尾，保持既有持久化枚举值不变。
+    CreateDirectoryOnA,
+    CreateDirectoryOnB,
+    AdoptDirectoryBase,
+    DeleteDirectoryOnA,
+    DeleteDirectoryOnB,
+    RemoveDirectoryBase,
 }
