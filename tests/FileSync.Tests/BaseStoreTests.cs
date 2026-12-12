@@ -1,0 +1,157 @@
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.Scans;
+using FileSync.Engine.State;
+
+namespace FileSync.Tests;
+
+public sealed class BaseStoreTests
+{
+    [Fact]
+    public async Task WriteAsync_MergesChangesAndLetsNewValuesWin()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+
+        try
+        {
+            await store.WriteAsync(Many(
+                Entry("a.txt", 1, "old-a"),
+                Entry("b.txt", 2, "old-b")), CancellationToken.None);
+
+            await store.WriteAsync(Many(
+                Entry("b.txt", 20, "new-b"),
+                Entry("c.txt", 3, "new-c")), CancellationToken.None);
+
+            var entries = await ReadAllAsync(store);
+            Assert.Equal(new[] { "a.txt", "b.txt", "c.txt" }, entries.Select(x => x.Path.Value));
+            Assert.Equal(20, Assert.Single(entries, x => x.Path.Value == "b.txt").Length);
+            Assert.Equal("new-b", Assert.Single(entries, x => x.Path.Value == "b.txt").LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_IsIdempotentWhenSameChangesAreAppliedTwice()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+        var changes = new[]
+        {
+            Entry("a.txt", 10, "op-a"),
+            Entry("b.txt", 20, "op-b"),
+        };
+
+        try
+        {
+            await store.WriteAsync(Many(changes), CancellationToken.None);
+            await store.WriteAsync(Many(changes), CancellationToken.None);
+
+            var entries = await ReadAllAsync(store);
+            Assert.Equal(2, entries.Count);
+            Assert.Equal(new[] { "a.txt", "b.txt" }, entries.Select(x => x.Path.Value));
+            Assert.Equal(new[] { "op-a", "op-b" }, entries.Select(x => x.LastOperationId));
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_PreservesTombstones()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+        var tombstone = Entry("deleted.txt", 0, "op-delete") with { IsTombstone = true };
+
+        try
+        {
+            await store.WriteAsync(Many(tombstone), CancellationToken.None);
+
+            var actual = Assert.Single(await ReadAllAsync(store));
+            Assert.True(actual.IsTombstone);
+            Assert.Equal("op-delete", actual.LastOperationId);
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_RejectsUnsortedChangesAndKeepsPreviousBase()
+    {
+        var path = NewBasePath();
+        var store = new BaseStore(path);
+
+        try
+        {
+            await store.WriteAsync(Many(Entry("existing.txt", 1, "old")), CancellationToken.None);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.WriteAsync(Many(
+                    Entry("z.txt", 1, "z"),
+                    Entry("a.txt", 1, "a")), CancellationToken.None));
+
+            var entries = await ReadAllAsync(store);
+            var existing = Assert.Single(entries);
+            Assert.Equal("existing.txt", existing.Path.Value);
+            Assert.Equal("old", existing.LastOperationId);
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            DeleteBaseFiles(path);
+        }
+    }
+
+    private static ScanEntry Entry(string path, long length, string operationId) => new()
+    {
+        Path = RelativePath.Parse(path),
+        Kind = EntryKind.File,
+        Length = length,
+        LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
+        Attributes = FileAttributes.Normal,
+        FullHash = new string('a', 64),
+        LastOperationId = operationId,
+    };
+
+    private static async IAsyncEnumerable<ScanEntry> Many(params ScanEntry[] entries)
+    {
+        foreach (var entry in entries)
+        {
+            yield return entry;
+            await Task.CompletedTask;
+        }
+    }
+
+    private static async Task<List<ScanEntry>> ReadAllAsync(BaseStore store)
+    {
+        var entries = new List<ScanEntry>();
+        await foreach (var entry in store.ReadAsync(CancellationToken.None))
+        {
+            entries.Add(entry);
+        }
+
+        return entries;
+    }
+
+    private static string NewBasePath() =>
+        Path.Combine(Path.GetTempPath(), $"filesync-base-{Guid.NewGuid():N}.idx");
+
+    private static void DeleteBaseFiles(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        if (File.Exists(path + ".tmp"))
+        {
+            File.Delete(path + ".tmp");
+        }
+    }
+}
