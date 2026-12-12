@@ -477,6 +477,21 @@ public sealed class PlannerTests
                 Existing(index.ToString()),
                 SideObservation.Missing(ObservationConfidence.Complete),
                 destructive: false))
+            .Concat(new[]
+            {
+                CreateDecision(
+                    "empty",
+                    SyncDecision.CreateDirectoryOnB,
+                    ExistingDirectory(),
+                    SideObservation.Missing(ObservationConfidence.Complete),
+                    destructive: false),
+                CreateDecision(
+                    "shared",
+                    SyncDecision.AdoptDirectoryBase,
+                    ExistingDirectory(),
+                    ExistingDirectory(),
+                    destructive: false),
+            })
             .ToArray();
 
         try
@@ -536,6 +551,15 @@ public sealed class PlannerTests
         EndpointA = new FakeEndpoint(),
         EndpointB = new FakeEndpoint(),
         Direction = direction,
+    };
+
+    private static SideObservation ExistingDirectory() => new()
+    {
+        Confidence = ObservationConfidence.Complete,
+        Exists = true,
+        Length = 0,
+        Kind = FileSync.Abstractions.Endpoints.EntryKind.Directory,
+        Fingerprint = null,
     };
 
     private static SideObservation Existing(string hash) => new()
