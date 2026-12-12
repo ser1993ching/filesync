@@ -114,6 +114,31 @@ public sealed class PlannerTests
     }
 
     [Fact]
+    public async Task Planner_SkipsCreateOnAForOneWayToBTask()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "reverse.txt",
+            SyncDecision.CreateOnA,
+            SideObservation.Missing(ObservationConfidence.Complete),
+            Existing("b"),
+            destructive: false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.OneWayToB), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
     public async Task Planner_SkipsOverwriteWhenTargetHasNoFullFingerprint()
     {
         var path = NewPlanPath();
