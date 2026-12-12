@@ -116,8 +116,6 @@ public sealed class Planner
             {
                 ct.ThrowIfCancellationRequested();
 
-                // 判定流必须按路径前序序到达：否则「父目录先于子项」无法保证。
-                // 乱序项一律不进计划，并报告人工处理。
                 var item = BuildItem(decision, task, scanEpochId, index++);
 
                 if (item is null)
@@ -131,6 +129,8 @@ public sealed class Planner
                     continue;
                 }
 
+                // 判定流必须按路径前序序到达：否则「父目录先于子项」无法保证。
+                // 乱序项一律不进计划，并报告人工处理。
                 // 只有真正进计划的项才参与顺序校验：计划项必须按路径前序序排列。
                 if (lastPlannedPath is { } previous
                     && PathOrder.Compare(previous, item.RelativePath, comparison) >= 0)
