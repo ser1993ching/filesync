@@ -502,7 +502,7 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ### 18.5 收口状态与能力声明
 
 - 本地提交（分支 `main`，**未推送**）：`68ddfb0`（七行判定表 + 证据采集 + 幂等 Base 推进）
-  → 崩溃注入验收与收口提交。
+  → `c86f7d3`（崩溃注入验收 + 恢复幂等）→ `be12cee`（载荷损坏判定 + KeepBoth 冲突副本恢复）。
 - 本地门禁：Build 0 warning / 0 error；Test **394 项**（387 通过 / 7 SMB 跳过 / 0 失败）；
   Architecture Gate 23 项全通过。新增测试 26 项（368 → 394）。
 - **能力声明（可对外说）**：
@@ -513,3 +513,5 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - ✅ 端点不可达不会被当成「文件不存在」：不动任何东西，等下次启动。
   - ❌ 孤儿临时文件清理与隔离区未做（T1.7）：恢复器只判定归属，不清理无主文件；
   - ❌ 恢复阶段尚未接入 Host 启动流程（Host CLI 完整化属 T1.13；本轮交付的是引擎级恢复器 + 判定表）。
+    接线约定：任务启动顺序必须是「`StartupRecovery.RecoverAsync` → 监控 → 新计划」，
+    且 `RecoveryReport.CanStartMonitoring` 为 false（journal 损坏或存在人工恢复项）时不得启动监控与新计划。
