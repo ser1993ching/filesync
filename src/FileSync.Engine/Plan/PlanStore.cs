@@ -338,6 +338,25 @@ public sealed class PlanWriter : IDisposable
             throw new IOException($"同步计划校验失败：写入 {_itemCount} 条，读回 {stored.ItemCount} 条。");
         }
 
+        // 同时通过正式读取器完整重放一次，验证记录边界、字段结构与文件尾条目数。
+        try
+        {
+            using var reader = PlanReader.Open(_tempPath);
+            await foreach (var _ in reader.ReadItemsAsync(ct).ConfigureAwait(false))
+            {
+            }
+
+            if (!reader.IsVerified || reader.ItemCount != _itemCount)
+            {
+                throw new IOException($"同步计划回读条目数不匹配：写入 {_itemCount} 条，读回 {reader.ItemCount} 条。");
+            }
+        }
+        catch
+        {
+            SafeDelete(_tempPath);
+            throw;
+        }
+
         File.Move(_tempPath, _finalPath, overwrite: true);
         _completed = true;
 
@@ -474,6 +493,7 @@ public sealed class PlanReader : IDisposable
     private readonly FileStream _stream;
     private readonly byte[] _buffer = new byte[PlanFormat.MaxRecordLength + sizeof(int)];
     private readonly Crc32 _crc = new();
+    private int _readItemCount;
     private bool _disposed;
 
     private PlanReader(FileStream stream)
@@ -529,7 +549,14 @@ public sealed class PlanReader : IDisposable
                     throw new InvalidDataException($"同步计划校验和不匹配：写入 0x{stored:X8}，读回 0x{computed:X8}。");
                 }
 
-                ItemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
+                var storedItemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
+                if (storedItemCount != _readItemCount)
+                {
+                    throw new InvalidDataException(
+                        $"同步计划条目数不匹配：文件尾声明 {storedItemCount} 条，实际读取 {_readItemCount} 条。");
+                }
+
+                ItemCount = storedItemCount;
                 IsVerified = true;
                 yield break;
             }
@@ -554,6 +581,7 @@ public sealed class PlanReader : IDisposable
             _crc.Append(_buffer.AsSpan(0, total));
 
             PlanFormat.Decode(_buffer.AsSpan(0, total), out var item);
+            _readItemCount++;
             yield return item;
         }
     }
