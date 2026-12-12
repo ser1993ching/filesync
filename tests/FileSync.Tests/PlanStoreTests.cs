@@ -235,6 +235,26 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public void Decode_RejectsUnknownDirectionValue()
+    {
+        var item = CreateCopyItem(Guid.NewGuid()) with { Direction = (PlanDirection)byte.MaxValue };
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
+    public void Decode_RejectsUnknownRetryClassValue()
+    {
+        var item = CreateCopyItem(Guid.NewGuid()) with { RetryClass = (RetryClass)byte.MaxValue };
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
     public void Decode_RejectsNonBooleanTargetExistsFlag()
     {
         var item = CreateCopyItem(Guid.NewGuid());
