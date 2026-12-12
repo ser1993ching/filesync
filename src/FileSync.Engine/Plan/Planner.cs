@@ -14,6 +14,9 @@ public sealed record PlannerOptions
 
     /// <summary>回收区里是否按任务隔离。</summary>
     public bool IsolateRecycleByTask { get; init; } = true;
+
+    /// <summary>计划写入器每批暂存的最大条目数；不影响计划顺序或内容。</summary>
+    public int MaxEntriesPerBatch { get; init; } = 128;
 }
 
 /// <summary>计划生成结果。</summary>
@@ -50,6 +53,7 @@ public sealed class Planner
     public Planner(PlannerOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxEntriesPerBatch, 1);
         _options = options;
     }
 
@@ -84,7 +88,7 @@ public sealed class Planner
             TaskId = task.TaskId,
             ScanEpochId = scanEpochId,
             CreatedAtUtc = DateTimeOffset.UtcNow,
-        });
+        }, batchSize: _options.MaxEntriesPerBatch);
 
         await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
         {
