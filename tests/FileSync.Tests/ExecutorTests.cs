@@ -1055,6 +1055,106 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDeleteDirectory_WhenJournalFailsAfterSourceRemoval_LeavesRecoverableState()
+    {
+        // 崩溃窗口：源目录已删，但 SourceRemoved 记录没写成。
+        // 恢复器（T1.6）可凭“源目录已不存在 + 占位目录存在”判定操作已完成。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationSourceRemoved,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-crash-src-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-crash-src-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+
+            // 源目录已不存在，占位目录还在（回收证据）。
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            // journal 前缀：Prepared + 占位记录；没有 SourceRemoved / Completed。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                },
+                journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_WhenJournalFailsAfterCompletion_LeavesRecoverableState()
+    {
+        // 崩溃窗口：源目录已删、SourceRemoved 已记，但 Completed 没写成。
+        // 恢复器只需补记 Completed 与目录墓碑。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddDirectory("empty");
+        var journal = new RecordingStateStore
+        {
+            FailOnAppendType = StateRecordType.OperationCompleted,
+        };
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-crash-done-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-crash-done-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                    StateRecordType.OperationSourceRemoved,
+                },
+                journal.Records.Select(x => x.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task CleanupRecycleArea_DeletesUnreferencedEntriesAndKeepsInFlightOnes()
     {
         // 保留策略：已超期且无 Operation 引用的条目可删；仍在途的条目一律保留，并写审计记录。

@@ -1477,18 +1477,6 @@ public sealed class Executor
     private static RecyclePath RecyclePathOf(RelativePath path, string operationId) =>
         RecyclePath.ForOperation(DateTimeOffset.UtcNow, operationId, path.Name);
 
-    private static string SanitizeSegment(string value)
-    {
-        var builder = new System.Text.StringBuilder(value.Length);
-
-        foreach (var c in value)
-        {
-            builder.Append(char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_');
-        }
-
-        return builder.Length == 0 ? "task" : builder.ToString();
-    }
-
     private static ExecutionItemResult Failed(SyncPlanItem item, EndpointErrorKind kind, string message) => new()
     {
         Item = item,

@@ -10,12 +10,6 @@ namespace FileSync.Engine.Plan;
 /// <summary>计划生成配置。</summary>
 public sealed record PlannerOptions
 {
-    /// <summary>回收区目录名（位于端点根下，见 <see cref="ReservedPaths.TrashDirectoryName"/>）。</summary>
-    public string TrashDirectoryName { get; init; } = ReservedPaths.TrashDirectoryName;
-
-    /// <summary>回收区里是否按任务隔离。</summary>
-    public bool IsolateRecycleByTask { get; init; } = true;
-
     /// <summary>计划写入器每批暂存的最大条目数；不影响计划顺序或内容。</summary>
     public int MaxEntriesPerBatch { get; init; } = 128;
 }
@@ -440,18 +434,6 @@ public sealed class Planner
     /// </summary>
     private static RecyclePath RecyclePathOf(RelativePath path, string operationId, DateTimeOffset createdAtUtc) =>
         RecyclePath.ForOperation(createdAtUtc, operationId, path.Name);
-
-    private static string SanitizeSegment(string value)
-    {
-        var builder = new System.Text.StringBuilder(value.Length);
-
-        foreach (var c in value)
-        {
-            builder.Append(char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_');
-        }
-
-        return builder.Length == 0 ? "task" : builder.ToString();
-    }
 
     private static void SafeDeleteLocalFile(string path)
     {

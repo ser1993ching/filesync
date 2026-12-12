@@ -214,7 +214,8 @@ public class CommitProtocolTests
         "op-commit-0001",
         originalName);
 
-    private static CommitRequest Request(        RelativePath temporaryPath,
+    private static CommitRequest Request(
+        RelativePath temporaryPath,
         string target,
         string? recycleOriginalName,
         byte[] content) => new()

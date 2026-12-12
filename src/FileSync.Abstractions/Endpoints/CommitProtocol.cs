@@ -85,7 +85,8 @@ public static class CommitProtocol
                     return Failed(ex.Kind, $"旧版本移入回收区失败: {ex.Message}", request);
                 }
 
-                oldVersionMoved = true;            }
+                oldVersionMoved = true;
+            }
 
             // 4. 提交：端点按自身能力档案决定走原子替换还是不覆盖改名。
             var move = await endpoint
