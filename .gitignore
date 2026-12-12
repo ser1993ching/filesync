@@ -10,6 +10,7 @@ out/
 
 # ---- 运行时数据（不含源码，绝不入库）----
 data/
+work-*/
 logs/
 reports/
 trash/

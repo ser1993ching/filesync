@@ -80,6 +80,12 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// <summary>枚举时抛出的异常（模拟访问被拒 / 远端断线）。</summary>
     public Exception? EnumerationFailure { get; set; }
 
+    /// <summary>
+    /// 按目录注入枚举失败：返回非 null 的异常即在枚举该目录时抛出。
+    /// 用于模拟「根目录正常、子目录枚举失败」（远端部分不可读）。
+    /// </summary>
+    public Func<RelativePath, Exception?>? EnumerationFailureFor { get; set; }
+
     /// <summary>写入时抛出的异常（模拟磁盘满）。</summary>
     public Exception? WriteFailure { get; set; }
 
@@ -199,14 +205,21 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         var prefix = Key(directory);
-        if (prefix.Length > 0)
+        if (EnumerationFailureFor is { } failureSelector)
         {
-            prefix += "/";
+            var failure = failureSelector(directory);
+            if (failure is not null)
+            {
+                throw failure;
+            }
         }
 
+        // 直接子项：去掉目录前缀后不得再含分隔符。
+        var withSlash = prefix.Length > 0 ? prefix + "/" : string.Empty;
+
         var matches = _files.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
-            .Where(k => !prefix.EndsWith('/') || k.AsSpan(prefix.Length).IndexOf('/') < 0)
+            .Where(k => k.StartsWith(withSlash, StringComparison.Ordinal))
+            .Where(k => k.AsSpan(withSlash.Length).IndexOf('/') < 0)
             .ToList();
 
         if (!UnsortedEnumeration)
@@ -215,8 +228,8 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         }
 
         var childDirectories = _directories
-            .Where(d => d.Length > prefix.Length && d.StartsWith(prefix, StringComparison.Ordinal))
-            .Where(d => d.AsSpan(prefix.Length).IndexOf('/') < 0)
+            .Where(d => d.Length > prefix.Length && d.StartsWith(withSlash, StringComparison.Ordinal))
+            .Where(d => d.AsSpan(withSlash.Length).IndexOf('/') < 0)
             .ToList();
 
         var index = 0;

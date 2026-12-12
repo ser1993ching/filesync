@@ -3,6 +3,16 @@ using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Engine.Model;
 
+/// <summary>扫描遍历方式。</summary>
+public enum ScanTraversalMode
+{
+    /// <summary>完整遍历子树（本机 USN 读取在阶段 0 全部失败，第一版一律完整遍历）。</summary>
+    FullTraversal = 0,
+
+    /// <summary>基于可信变化序列的增量扫描（尚未实现）。</summary>
+    IncrementalUsn,
+}
+
 /// <summary>
 /// 一次扫描的唯一编号及完成状态。只有 Complete 的扫描才允许生成基于缺失的删除候选。
 /// </summary>
@@ -52,6 +62,33 @@ public sealed record ScanResult
 
     /// <summary>失败条目总数，可能大于 <see cref="FailedDirectories"/> 长度。</summary>
     public int FailedDirectoryCount { get; init; }
+
+    /// <summary>观察到的条目总数（文件 + 目录）。</summary>
+    public long ObservedEntryCount { get; init; }
+
+    /// <summary>观察到的文件数。</summary>
+    public long ObservedFileCount { get; init; }
+
+    /// <summary>观察到的目录数。</summary>
+    public long ObservedDirectoryCount { get; init; }
+
+    /// <summary>观察到的文件总字节数。</summary>
+    public long ObservedTotalBytes { get; init; }
+
+    /// <summary>被识别并过滤掉的临时文件数量。</summary>
+    public long TemporaryFileCount { get; init; }
+
+    /// <summary>已落盘的有序扫描索引路径。</summary>
+    public string? IndexPath { get; init; }
+
+    /// <summary>发生名称冲突的目录（有界）。该子树停止自动写入。</summary>
+    public IReadOnlyList<string> ConflictedPaths { get; init; } = [];
+
+    /// <summary>遍历方式。</summary>
+    public ScanTraversalMode TraversalMode { get; init; } = ScanTraversalMode.FullTraversal;
+
+    /// <summary>扫描耗时。</summary>
+    public TimeSpan Duration { get; init; }
 
     public ObservationConfidence Confidence => IsComplete
         ? ObservationConfidence.Complete

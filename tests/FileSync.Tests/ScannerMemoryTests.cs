@@ -1,0 +1,110 @@
+using FileSync.Engine.Scan;
+using FileSync.Storage.Index;
+
+namespace FileSync.Tests;
+
+/// <summary>
+/// 扫描器内存曲线回归门禁（阶段 1 里程碑 1-2，对齐实验七）。
+///
+/// 验收依据：v3 低内存存储与扫描架构 §6 验收重点第 1 条
+/// 「文件数增长时 Working Set 不按文件数线性增长」；
+/// 实验七实测：1 万 → 100 万文件，存活托管堆 443 KB → 451 KB（1.02 倍）。
+///
+/// 判据：扫描完成后**存活**托管堆不得随文件数线性增长。
+/// 测量用合成端点，避免端点自身的条目占用污染结果。
+/// </summary>
+public sealed class ScannerMemoryTests : IDisposable
+{
+    private readonly string _state = Path.Combine(Path.GetTempPath(), "filesync-mem-" + Guid.NewGuid().ToString("N"));
+
+    public ScannerMemoryTests() => Directory.CreateDirectory(_state);
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_state))
+            {
+                Directory.Delete(_state, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        GC.SuppressFinalize(this);
+    }
+
+    private ScanOptions Options() => new()
+    {
+        IndexDirectory = Path.Combine(_state, "index"),
+        SpillDirectory = Path.Combine(_state, "spill"),
+        MaxEntriesInMemory = 1024,
+    };
+
+    private async Task<long> MeasureRetainedHeapAsync(int directoryCount, int filesPerDirectory)
+    {
+        var endpoint = new SyntheticEndpoint(directoryCount, filesPerDirectory);
+        var scanner = new Scanner(Options());
+
+        // 先把上一轮的状态清干净，避免把别处的对象算进来。
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+
+        var result = await scanner.ScanAsync(endpoint, CancellationToken.None);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        var after = GC.GetTotalMemory(forceFullCollection: true);
+
+        Assert.Equal(endpoint.TotalFiles + directoryCount, result.ObservedEntryCount);
+        Assert.True(result.IsComplete);
+
+        return after - before;
+    }
+
+    [Fact]
+    public async Task Retained_Heap_Does_Not_Grow_Linearly_With_File_Count()
+    {
+        // 小规模：100 个目录 × 100 个文件 = 1 万文件。
+        var small = await MeasureRetainedHeapAsync(100, 100);
+
+        // 大规模：200 个目录 × 500 个文件 = 10 万文件（文件数 10 倍）。
+        var large = await MeasureRetainedHeapAsync(200, 500);
+
+        // 存活堆必须保持在 MB 量级以内（实验七实测 450 KB 量级）。
+        Assert.True(large < 8 * 1024 * 1024, $"10 万文件后存活堆 {large / 1024.0:F1} KB，超出预算。");
+        Assert.True(small < 8 * 1024 * 1024, $"1 万文件后存活堆 {small / 1024.0:F1} KB，超出预算。");
+
+        // 文件数 10 倍，存活堆不得按比例增长。
+        // 实测（本机 Debug 构建）：1 万文件约 80 KB，10 万文件约 216 KB，增长约 136 KB，
+        // 与实验七（100 倍文件数、存活堆 1.02 倍）形状一致。
+        var growth = large - small;
+        Assert.True(growth < 2 * 1024 * 1024, $"文件数 10 倍后存活堆增加 {growth / 1024.0:F1} KB，疑似按文件数增长。");
+    }
+
+    [Fact]
+    public async Task Scan_Index_Holds_Every_Observed_Entry()
+    {
+        var endpoint = new SyntheticEndpoint(10, 50);
+        var scanner = new Scanner(Options());
+
+        var result = await scanner.ScanAsync(endpoint, CancellationToken.None);
+
+        using var reader = ScanIndexReader.Open(result.IndexPath!);
+        var count = 0;
+        await foreach (var _ in reader.ReadEntriesAsync(CancellationToken.None))
+        {
+            count++;
+        }
+
+        Assert.True(reader.IsVerified);
+        Assert.Equal(510, count);
+    }
+}

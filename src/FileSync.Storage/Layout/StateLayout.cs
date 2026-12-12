@@ -24,6 +24,16 @@ public sealed record StateLayout
 
     public string LogsDirectory => Path.Combine(DataRoot, "logs");
 
+    /// <summary>扫描索引目录（扫描结果落盘处）。</summary>
+    public string ScanDirectory => Path.Combine(DataRoot, "scans");
+
+    /// <summary>扫描外部排序的临时段目录（用完即清）。</summary>
+    public string ScanSpillDirectory => Path.Combine(DataRoot, "scans", "spill");
+
+    /// <summary>某个 ScanEpoch 的索引文件路径。</summary>
+    public string ScanIndexPath(Guid epochId) =>
+        Path.Combine(ScanDirectory, $"scan-{epochId:N}.idx");
+
     public string JournalSegmentPath(int segment) =>
         Path.Combine(JournalDirectory, $"segment-{segment:D6}.log");
 
