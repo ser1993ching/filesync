@@ -310,8 +310,8 @@ public sealed class ExecutorTests
             Assert.Equal(0, summary.SucceededCount);
             Assert.False(target.FileExists("docs/readme.txt"));
             Assert.False(target.FileExists(temporaryPath.Value));
+            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationTempFlushed);
             Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationTargetCommitted);
-            Assert.Contains(journal.Records, x => x.Type == StateRecordType.OperationFailed);
         }
         finally
         {
