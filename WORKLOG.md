@@ -381,4 +381,13 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 清理可审计：每删一条写一条 `RecycleEntryPurged` 记录（载荷含 OperationId、回收路径、字节数）。
 - 清理是流式的（两遍：先统计总量，再按序删除），内存与回收区条目数无关。
 
+### 17.6 删除熔断（T1.5-6，FR-05）
+
+- 执行前先流式统计计划的删除规模（总数 + 删除数），超阈值就**拒绝整个计划**：
+  什么都不执行、journal 一条不写，返回 `RequiresConfirmation = true` + 拒绝原因。
+- 双阈值：绝对数 `MaxDeleteItems`（默认 1000）+ 比例 `MaxDeleteRatio`（默认 0.3）。
+- 比例熔断有下限 `MinDeleteItemsForRatio`（默认 10）：删 1 个文件也是 100%，
+  小规模删除不应被拦住；真正的批量误删一定同时超绝对数阈值。
+- 用户确认后 `DeleteFuseConfirmed = true` 解除熔断。
+
 
