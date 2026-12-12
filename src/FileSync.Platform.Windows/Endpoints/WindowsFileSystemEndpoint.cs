@@ -308,6 +308,21 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         try
         {
             var directory = Path.GetDirectoryName(absolute) ?? _root;
+
+            // 目标可能位于多级尚不存在的父目录中。向上找到最近的现存祖先，
+            // 再枚举它来确认端点可达；不能把“父目录尚未创建”误判成端点故障。
+            while (!Directory.Exists(directory)
+                && !string.Equals(directory, _root, StringComparison.OrdinalIgnoreCase))
+            {
+                var parent = Path.GetDirectoryName(directory);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, directory, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                directory = parent;
+            }
+
             using var enumerator = Directory
                 .EnumerateFileSystemEntries(directory, "*", new EnumerationOptions { IgnoreInaccessible = false, RecurseSubdirectories = false })
                 .GetEnumerator();
