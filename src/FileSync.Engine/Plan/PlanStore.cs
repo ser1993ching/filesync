@@ -113,24 +113,30 @@ public static class PlanFormat
         var operationId = ReadString(buffer, ref position, end);
         var taskId = ReadString(buffer, ref position, end);
 
+        EnsureAvailable(position, end, 16);
         var epochBytes = buffer.Slice(position, 16);
         position += 16;
         var epochId = new Guid(epochBytes);
 
+        EnsureAvailable(position, end, sizeof(byte) * 2);
         var action = (SyncAction)buffer[position++];
         var direction = (PlanDirection)buffer[position++];
 
         var path = ReadString(buffer, ref position, end);
         var sourceHash = ReadString(buffer, ref position, end);
-        var sourceHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var sourceHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var sourceFileId = ReadString(buffer, ref position, end);
-        var expectedLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var expectedLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var targetHash = ReadString(buffer, ref position, end);
-        var targetHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(long));
+        var targetHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var targetFileId = ReadString(buffer, ref position, end);
+        EnsureAvailable(position, end, sizeof(byte));
         var targetExistsByte = buffer[position++];
         if (targetExistsByte is not (0 or 1))
         {
@@ -140,7 +146,13 @@ public static class PlanFormat
         var targetExists = targetExistsByte == 1;
         var recyclePath = ReadString(buffer, ref position, end);
         var alternatePath = ReadString(buffer, ref position, end);
+        EnsureAvailable(position, end, sizeof(byte));
         var retryClass = (RetryClass)buffer[position++];
+
+        if (position != end)
+        {
+            throw new InvalidDataException($"计划项包含未识别的尾随数据：{end - position} 字节。");
+        }
 
         if (!Enum.IsDefined(typeof(SyncAction), action))
         {
@@ -205,10 +217,11 @@ public static class PlanFormat
 
     private static string ReadString(ReadOnlySpan<byte> buffer, ref int position, int end)
     {
-        var length = BinaryPrimitives.ReadInt32LittleEndian(buffer[position..]);
+        EnsureAvailable(position, end, sizeof(int));
+        var length = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(position, sizeof(int)));
         position += sizeof(int);
 
-        if (length < 0 || position + length > end)
+        if (length < 0 || length > end - position)
         {
             throw new InvalidDataException("计划项字符串段非法。");
         }
@@ -216,6 +229,14 @@ public static class PlanFormat
         var value = Encoding.UTF8.GetString(buffer.Slice(position, length));
         position += length;
         return value;
+    }
+
+    private static void EnsureAvailable(int position, int end, int requiredLength)
+    {
+        if (requiredLength < 0 || position < 0 || position > end - requiredLength)
+        {
+            throw new InvalidDataException("计划项记录字段被截断。");
+        }
     }
 
     /// <summary>编码一条计划项所需的最大字节数（含长度前缀）。</summary>
