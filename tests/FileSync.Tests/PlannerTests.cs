@@ -205,6 +205,146 @@ public sealed class PlannerTests
         }
     }
 
+    [Fact]
+    public async Task Planner_MapsCreateOnAToCopyInToA()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "from-b.txt",
+            SyncDecision.CreateOnA,
+            SideObservation.Missing(ObservationConfidence.Complete),
+            Existing("b"),
+            destructive: false);
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.Copy, item.Action);
+            Assert.Equal(PlanDirection.ToA, item.Direction);
+            Assert.Equal(new string('b', 64), item.ExpectedSourceFingerprint?.Value);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_MapsUpdateOnAToCopyWithExistingTargetFingerprint()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "update-a.txt",
+            SyncDecision.UpdateOnA,
+            Existing("a"),
+            Existing("b"),
+            destructive: false);
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.Copy, item.Action);
+            Assert.Equal(PlanDirection.ToA, item.Direction);
+            Assert.True(item.TargetExpectedToExist);
+            Assert.Equal(new string('a', 64), item.ExpectedTargetFingerprint?.Value);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_MapsKeepBothConflictToAlternateTargetPath()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "conflict.txt",
+            SyncDecision.KeepBothConflict,
+            Existing("a"),
+            Existing("b"),
+            destructive: false);
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.KeepBoth, item.Action);
+            Assert.Equal(PlanDirection.ToB, item.Direction);
+            Assert.NotNull(item.AlternateTargetPath);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_MapsAdoptAsBaseWithoutEndpointWriteDirection()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "same.txt",
+            SyncDecision.AdoptAsBase,
+            Existing("a"),
+            Existing("a"),
+            destructive: false);
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.AdoptBase, item.Action);
+            Assert.Equal(PlanDirection.None, item.Direction);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_MapsDeleteBothToBaseRemoval()
+    {
+        var path = NewPlanPath();
+        var missing = SideObservation.Missing(ObservationConfidence.Complete);
+        var decision = CreateDecision(
+            "removed-on-both.txt",
+            SyncDecision.DeleteBoth,
+            missing,
+            missing,
+            destructive: false);
+
+        try
+        {
+            await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.RemoveBase, item.Action);
+            Assert.Equal(PlanDirection.None, item.Direction);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
     private static SyncTask CreateTask(SyncDirection direction) => new()
     {
         TaskId = "task-1",
