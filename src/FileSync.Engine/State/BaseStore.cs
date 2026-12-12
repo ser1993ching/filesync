@@ -128,7 +128,7 @@ public sealed class BaseStore
                 while (hasChange && PathOrder.Compare(changeEnumerator.Current.Path, path, _comparison) == 0)
                 {
                     var incoming = changeEnumerator.Current;
-                    if (kept is { Exists: true } && kept.Kind != incoming.Kind)
+                    if (kept is { IsTombstone: false } && kept.Kind != incoming.Kind)
                     {
                         throw new InvalidDataException(
                             $"Base 同一路径不能从 {kept.Kind} 变更为 {incoming.Kind}：{incoming.Path}。");
