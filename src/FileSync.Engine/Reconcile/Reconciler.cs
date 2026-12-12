@@ -301,14 +301,14 @@ public sealed class Reconciler
         if (a.Exists)
         {
             return DirectoryResult(
-                baseExists ? SyncDecision.DeleteDirectoryOnB : SyncDecision.CreateDirectoryOnB,
-                baseExists ? "Base 目录在 A 缺失，B 仍存在：产生 B 侧目录删除候选" : "A 侧新建目录，需要在 B 创建",
+                baseExists ? SyncDecision.DeleteDirectoryOnA : SyncDecision.CreateDirectoryOnB,
+                baseExists ? "Base 目录在 B 缺失，A 仍存在：产生 A 侧目录删除候选" : "A 侧新建目录，需要在 B 创建",
                 destructive: baseExists);
         }
 
         return DirectoryResult(
-            baseExists ? SyncDecision.DeleteDirectoryOnA : SyncDecision.CreateDirectoryOnA,
-            baseExists ? "Base 目录在 B 缺失，A 仍存在：产生 A 侧目录删除候选" : "B 侧新建目录，需要在 A 创建",
+            baseExists ? SyncDecision.DeleteDirectoryOnB : SyncDecision.CreateDirectoryOnA,
+            baseExists ? "Base 目录在 A 缺失，B 仍存在：产生 B 侧目录删除候选" : "B 侧新建目录，需要在 A 创建",
             destructive: baseExists);
     }
 
