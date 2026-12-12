@@ -73,6 +73,11 @@ public sealed class BaseStore
 
             using var writer = new ScanIndexWriter(_basePath, Guid.NewGuid(), "base");
             await MergeAsync(existing, changes, writer, ct).ConfigureAwait(false);
+
+            // Windows 不允许在仍被读取句柄打开时替换 Base 文件。
+            existing?.Dispose();
+            existing = null;
+
             await writer.CompleteAsync(ct).ConfigureAwait(false);
         }
         finally
