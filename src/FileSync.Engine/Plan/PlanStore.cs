@@ -421,8 +421,15 @@ public sealed class PlanWriter : IDisposable
 
         itemCount = BinaryPrimitives.ReadInt32LittleEndian(footer);
         var stored = BinaryPrimitives.ReadUInt32LittleEndian(footer.AsSpan(sizeof(int)));
+        var computed = crc.GetCurrentHashAsUInt32();
 
-        return (itemCount, stored);
+        if (stored != computed)
+        {
+            throw new IOException(
+                $"同步计划回读校验失败：文件尾 CRC 为 0x{stored:X8}，实际内容 CRC 为 0x{computed:X8}。");
+        }
+
+        return (itemCount, computed);
     }
 
     private static void SafeDelete(string path)
