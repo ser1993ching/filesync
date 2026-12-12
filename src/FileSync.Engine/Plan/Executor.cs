@@ -216,6 +216,7 @@ public sealed class Executor
                 SyncAction.DeleteToRecycle => await ExecuteDeleteAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.AdoptBase => await ExecuteAdoptBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.RemoveBase => await ExecuteRemoveBaseAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.CreateDirectory => await ExecuteCreateDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
                 _ => Skipped(item, "不支持的动作"),
             };
         }
@@ -621,6 +622,60 @@ public sealed class Executor
         };
     }
 
+    /// <summary>创建目录：Prepared → Create → Verify → Completed → Base。</summary>
+    private async Task<ExecutionItemResult> ExecuteCreateDirectoryAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var before = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (before is { Kind: EntryKind.File })
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标路径已是文件，拒绝创建目录：{item.RelativePath}");
+        }
+
+        if (before is null)
+        {
+            await target.CreateDirectoryAsync(item.RelativePath, ct).ConfigureAwait(false);
+        }
+
+        var after = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (after is not { Kind: EntryKind.Directory })
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目录创建后复核失败：{item.RelativePath}");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = new ScanEntry
+            {
+                Path = item.RelativePath,
+                Kind = EntryKind.Directory,
+                Length = 0,
+                LastWriteTimeUtc = after.LastWriteTimeUtc,
+                Attributes = after.Attributes,
+                LastOperationId = item.OperationId,
+            },
+        };
+    }
+
     /// <summary>内容相同：只更新基线，不复制。</summary>
     private async Task<ExecutionItemResult> ExecuteAdoptBaseAsync(
         SyncPlanItem item,
@@ -641,12 +696,12 @@ public sealed class Executor
         var entry = new ScanEntry
         {
             Path = item.RelativePath,
-            Kind = EntryKind.File,
-            Length = meta.Length,
+            Kind = meta.Kind,
+            Length = meta.Kind == EntryKind.Directory ? 0 : meta.Length,
             LastWriteTimeUtc = meta.LastWriteTimeUtc,
             Attributes = meta.Attributes,
             FileId = meta.FileId,
-            FullHash = item.ExpectedSourceFingerprint?.Value,
+            FullHash = meta.Kind == EntryKind.Directory ? null : item.ExpectedSourceFingerprint?.Value,
             LastOperationId = item.OperationId,
         };
 
