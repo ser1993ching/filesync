@@ -35,6 +35,9 @@ public sealed record PlanSummary
     public required int DeleteCount { get; init; }
 
     public required int CopyCount { get; init; }
+
+    /// <summary>目录删除动作数量（执行阶段尚不启用，等待 T1.5 仅空目录回收能力）。</summary>
+    public required int DirectoryDeleteCount { get; init; }
 }
 
 /// <summary>
@@ -59,6 +62,15 @@ public sealed class Planner
 
     /// <summary>
     /// 把判定流转换为持久化的同步计划。
+    ///
+    /// 计划里的动作顺序即执行顺序，必须满足（`docs/目录同步与事务语义.md` §4）：
+    /// 1. 父目录先于子目录（前序），目录创建先于该目录下的文件复制；
+    /// 2. 文件删除先于目录删除；
+    /// 3. 目录删除按后序：子目录先于父目录。
+    ///
+    /// 实现方式：判定流本身是路径前序序，第一阶段直接按序写入；
+    /// 目录删除单独收集，用「只保留当前目录层级」的栈做后序化后溢写到磁盘段，
+    /// 最后追加到计划尾部。内存占用与目录数、文件数无关。
     /// </summary>
     /// <param name="decisions">判定流（按路径顺序）。</param>
     /// <param name="task">同步任务（提供端点与方向、冲突策略）。</param>
@@ -80,60 +92,135 @@ public sealed class Planner
         var skipped = 0;
         var deleteCount = 0;
         var copyCount = 0;
+        var directoryDeleteCount = 0;
         var index = 0;
+        var comparison = ComparisonOf(task);
+        RelativePath? lastPlannedPath = null;
 
-        using var writer = new PlanWriter(planPath, new PlanHeader
+        var header = new PlanHeader
         {
             PlanId = $"plan-{scanEpochId:N}",
             TaskId = task.TaskId,
             ScanEpochId = scanEpochId,
             CreatedAtUtc = DateTimeOffset.UtcNow,
-        }, batchSize: _options.MaxEntriesPerBatch);
+        };
 
-        await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
+        var segmentPath = planPath + ".dir-delete";
+        DirectoryDeleteSegment? segment = null;
+
+        try
         {
-            ct.ThrowIfCancellationRequested();
+            using var writer = new PlanWriter(planPath, header, batchSize: _options.MaxEntriesPerBatch);
 
-            var item = BuildItem(decision, task, scanEpochId, index++);
-
-            if (item is null)
+            await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
             {
-                skipped++;
-                if (decision.NeedsAttention && attention.Count < MaxAttentionPaths)
+                ct.ThrowIfCancellationRequested();
+
+                // 判定流必须按路径前序序到达：否则「父目录先于子项」无法保证。
+                // 乱序项一律不进计划，并报告人工处理。
+                var item = BuildItem(decision, task, scanEpochId, index++);
+
+                if (item is null)
                 {
-                    attention.Add(decision.Path.Value);
+                    skipped++;
+                    if (decision.NeedsAttention)
+                    {
+                        AddAttention(attention, decision.Path);
+                    }
+
+                    continue;
                 }
 
-                continue;
+                // 只有真正进计划的项才参与顺序校验：计划项必须按路径前序序排列。
+                if (lastPlannedPath is { } previous
+                    && PathOrder.Compare(previous, item.RelativePath, comparison) >= 0)
+                {
+                    skipped++;
+                    AddAttention(attention, item.RelativePath);
+                    continue;
+                }
+
+                lastPlannedPath = item.RelativePath;
+
+                switch (item.Action)
+                {
+                    case SyncAction.DeleteToRecycle:
+                    case SyncAction.DeletePermanent:
+                        deleteCount++;
+                        break;
+                    case SyncAction.Copy:
+                    case SyncAction.KeepBoth:
+                        copyCount++;
+                        break;
+                    case SyncAction.DeleteDirectory:
+                        directoryDeleteCount++;
+                        break;
+                }
+
+                if (item.Action == SyncAction.DeleteDirectory)
+                {
+                    // 目录删除走单独的后序段（子目录先于父目录）。
+                    segment ??= new DirectoryDeleteSegment(segmentPath, header, _options.MaxEntriesPerBatch);
+                    await segment.AddAsync(item, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                await writer.WriteAsync(item, ct).ConfigureAwait(false);
+                itemCount++;
             }
 
-            switch (item.Action)
+            // 目录删除段收尾：栈里剩余的目录按后序写入磁盘段，再追加到计划尾部。
+            if (segment is not null)
             {
-                case SyncAction.DeleteToRecycle:
-                case SyncAction.DeletePermanent:
-                    deleteCount++;
-                    break;
-                case SyncAction.Copy:
-                case SyncAction.KeepBoth:
-                    copyCount++;
-                    break;
+                await segment.FlushAsync(ct).ConfigureAwait(false);
+                await segment.CompleteAsync(ct).ConfigureAwait(false);
+
+                using var segmentReader = PlanReader.Open(segmentPath);
+                await foreach (var item in segmentReader.ReadItemsAsync(ct).ConfigureAwait(false))
+                {
+                    await writer.WriteAsync(item, ct).ConfigureAwait(false);
+                    itemCount++;
+                }
             }
 
-            await writer.WriteAsync(item, ct).ConfigureAwait(false);
-            itemCount++;
+            var summary = await writer.CompleteAsync(ct).ConfigureAwait(false);
+
+            return new PlanSummary
+            {
+                PlanPath = summary.Path,
+                ItemCount = summary.ItemCount,
+                SkippedCount = skipped,
+                AttentionPaths = attention,
+                DeleteCount = deleteCount,
+                CopyCount = copyCount,
+                DirectoryDeleteCount = directoryDeleteCount,
+            };
         }
-
-        var summary = await writer.CompleteAsync(ct).ConfigureAwait(false);
-
-        return new PlanSummary
+        finally
         {
-            PlanPath = summary.Path,
-            ItemCount = summary.ItemCount,
-            SkippedCount = skipped,
-            AttentionPaths = attention,
-            DeleteCount = deleteCount,
-            CopyCount = copyCount,
-        };
+            segment?.Dispose();
+            SafeDeleteLocalFile(segmentPath);
+            SafeDeleteLocalFile(segmentPath + ".tmp");
+        }
+    }
+
+    private static void AddAttention(List<string> attention, RelativePath path)
+    {
+        if (attention.Count < MaxAttentionPaths)
+        {
+            attention.Add(path.Value);
+        }
+    }
+
+    /// <summary>
+    /// 路径比较规则：任一端区分大小写就按区分大小写比较（与扫描/判定保持一致）。
+    /// </summary>
+    private static StringComparison ComparisonOf(SyncTask task)
+    {
+        var sensitive = task.EndpointA.Descriptor.Comparison.IsCaseSensitive
+            || task.EndpointB.Descriptor.Comparison.IsCaseSensitive;
+
+        return sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
     }
 
     /// <summary>把一条判定转成计划项；不可执行时返回 null。</summary>
@@ -149,7 +236,8 @@ public sealed class Planner
 
         // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
         // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
-        if (action == SyncAction.DeleteToRecycle && !decision.CanDelete)
+        if ((action == SyncAction.DeleteToRecycle || action == SyncAction.DeleteDirectory)
+            && !decision.CanDelete)
         {
             return null;
         }
@@ -242,6 +330,26 @@ public sealed class Planner
                     return item;
                 }
 
+            case SyncAction.DeleteDirectory:
+                {
+                    // 目录没有内容指纹：只记录「目标仍是目录」这一存在性前提。
+                    var target = direction == PlanDirection.ToB ? decision.B : decision.A;
+
+                    if (target is not { Exists: true, Kind: FileSync.Abstractions.Endpoints.EntryKind.Directory })
+                    {
+                        return null;
+                    }
+
+                    return item with
+                    {
+                        TargetExpectedToExist = true,
+                        ExpectedLength = 0,
+                    };
+                }
+
+            case SyncAction.RemoveDirectoryBase:
+                return item;
+
             case SyncAction.AdoptBase:
                 {
                     var source = decision.A?.Exists == true ? decision.A : decision.B;
@@ -288,6 +396,9 @@ public sealed class Planner
         SyncDecision.CreateDirectoryOnB => (SyncAction.CreateDirectory, PlanDirection.ToB),
         SyncDecision.CreateDirectoryOnA => (SyncAction.CreateDirectory, PlanDirection.ToA),
         SyncDecision.AdoptDirectoryBase => (SyncAction.AdoptBase, PlanDirection.None),
+        SyncDecision.DeleteDirectoryOnB => (SyncAction.DeleteDirectory, PlanDirection.ToB),
+        SyncDecision.DeleteDirectoryOnA => (SyncAction.DeleteDirectory, PlanDirection.ToA),
+        SyncDecision.RemoveDirectoryBase => (SyncAction.RemoveDirectoryBase, PlanDirection.None),
         _ => null,
     };
 
@@ -338,5 +449,70 @@ public sealed class Planner
         }
 
         return builder.Length == 0 ? "task" : builder.ToString();
+    }
+
+    private static void SafeDeleteLocalFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 目录删除段：把目录删除动作改写成后序（子目录先于父目录）。
+    ///
+    /// 输入按路径前序序到达；栈里只保留「还可能有后代」的目录项，
+    /// 因此内存占用只与目录层级深度相关，与目录总数无关；
+    /// 弹出的项立即写入磁盘段文件，不在内存里累积。
+    /// </summary>
+    private sealed class DirectoryDeleteSegment : IDisposable
+    {
+        private readonly Stack<SyncPlanItem> _pending = new();
+        private readonly PlanWriter _writer;
+
+        public DirectoryDeleteSegment(string path, PlanHeader header, int batchSize)
+        {
+            _writer = new PlanWriter(
+                path,
+                header with { PlanId = header.PlanId + "-dir-delete" },
+                batchSize);
+        }
+
+        /// <summary>按前序序收进一个新目录删除项，并弹出已经结束的后代。</summary>
+        public async Task AddAsync(SyncPlanItem item, CancellationToken ct)
+        {
+            while (_pending.Count > 0 && !IsAncestorOrEqual(_pending.Peek().RelativePath, item.RelativePath))
+            {
+                await _writer.WriteAsync(_pending.Pop(), ct).ConfigureAwait(false);
+            }
+
+            _pending.Push(item);
+        }
+
+        /// <summary>清空栈：剩余目录按后序写入磁盘段。</summary>
+        public async Task FlushAsync(CancellationToken ct)
+        {
+            while (_pending.Count > 0)
+            {
+                await _writer.WriteAsync(_pending.Pop(), ct).ConfigureAwait(false);
+            }
+        }
+
+        public Task CompleteAsync(CancellationToken ct) => _writer.CompleteAsync(ct);
+
+        public void Dispose() => _writer.Dispose();
+
+        private static bool IsAncestorOrEqual(RelativePath ancestor, RelativePath path) =>
+            path == ancestor || path.IsUnder(ancestor);
     }
 }

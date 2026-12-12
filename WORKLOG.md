@@ -233,3 +233,18 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - Executor 目录创建 Journal 测试验证 Prepared 载荷包含 OperationId、路径和目标侧；分别注入 Prepared、OperationCompleted、OperationBaselineUpdated 追加失败，验证 Prepared 写失败时不创建目标，创建后记录失败时 Base 不推进且保留正确的 Journal 前缀供 T1.6 恢复器判定。
 - 曾观察到 `ScannerMemoryTests.Reconcile_Memory_Does_Not_Grow_With_File_Count` 在 push workflow 中偶发失败（3.1–3.7 MiB 增长），同一提交的 PR workflow 通过。分析其全进程托管堆采样会受并行测试分配干扰；增加测量预热，并将内存敏感测试集合设为禁止并行。**2 MiB 门槛未放宽**；最新 CI 已通过。
 - **T1.4 仍未收口**：Prepared / Completed / BaselineUpdated 三个关键 Journal 写入边界已有故障注入测试；仍需审查目录创建其他端点 I/O 故障窗口、PlanStore/BaseStore 剩余边界与批次有界内存。T1.6 才实现实际恢复重放；完成 T1.4 DoD 前不进入 T1.5。目录删除依旧不得进入 Planner/Executor；仅空目录回收留在 T1.5，启动恢复器留在 T1.6。
+
+
+## 16. 2026-12-12：T1.4 收口（目录模型 + 创建事务）
+
+> 目标：按 `docs/目录同步与事务语义.md` 把 T1.4 收口。目录删除**只进计划不进执行**，
+> 回收与恢复分别留在 T1.5 / T1.6；不做 UI、不做恢复器、不做扫描 checkpoint。
+
+### 16.1 目录专用三方判定（T1.4-1）
+
+- `DecideDirectory` 明确只看「存在性 + 类型 + 观察可信度」，**不使用文件内容指纹**：
+  新增回归测试证明两侧目录即使带不同指纹也不产生任何动作。
+- 防御性补齐：目录判定遇到「一侧是文件」「基线是文件」一律返回 Unknown（类型冲突）。
+- 缺失侧观察不完整（Incomplete）时，目录删除候选不成立；无基线目录记录时，单侧目录只是新增，
+  绝不产生删除结论。两侧都缺失且基线有目录 → `RemoveDirectoryBase`。
+

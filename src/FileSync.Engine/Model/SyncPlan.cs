@@ -22,6 +22,18 @@ public enum SyncAction
 
     /// <summary>在目标端创建目录；目录不携带文件内容指纹。</summary>
     CreateDirectory,
+
+    /// <summary>
+    /// 删除目标端目录。语义是「仅空目录移入回收区」，绝不递归删除。
+    /// 执行阶段在 T1.5 的仅空目录回收能力就绪前一律拒绝执行（见 Executors）。
+    /// </summary>
+    DeleteDirectory,
+
+    /// <summary>
+    /// 清理目录基线记录（写目录墓碑），不触碰文件系统。
+    /// 用于两侧都已确认目录不存在的情况。
+    /// </summary>
+    RemoveDirectoryBase,
 }
 
 /// <summary>计划项方向。</summary>

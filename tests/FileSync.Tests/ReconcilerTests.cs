@@ -67,6 +67,17 @@ public sealed class ReconcilerTests : IDisposable
         Attributes = FileAttributes.Directory,
     };
 
+    /// <summary>带内容指纹的目录条目（现实中不应出现，用于验证目录判定不看指纹）。</summary>
+    private static ScanEntry DirectoryEntryWithHash(string path, string hash) => new()
+    {
+        Path = RelativePath.Parse(path),
+        Kind = EntryKind.Directory,
+        Length = 0,
+        LastWriteTimeUtc = DateTimeOffset.UnixEpoch,
+        Attributes = FileAttributes.Directory,
+        FullHash = hash,
+    };
+
     private static ScanEntry Tombstone(string path) => new()
     {
         Path = RelativePath.Parse(path),
@@ -501,5 +512,91 @@ public sealed class ReconcilerTests : IDisposable
         }
 
         Assert.Equal(["a.txt", "b.txt", "c.txt", "d.txt"], paths);
+    }
+
+    // ---------------------------------------------------------------- 目录专用判定
+
+    [Fact]
+    public async Task Directory_Decision_Does_Not_Compare_Content_Fingerprints()
+    {
+        // 目录没有可比较的内容摘要：两侧目录即便带不同指纹也不得产生任何动作。
+        var a = await ScanAsync("A", [DirectoryEntryWithHash("d", HashA)]);
+        var b = await ScanAsync("B", [DirectoryEntryWithHash("d", HashB)]);
+        var baseline = await WriteIndexAsync("base-dir-hash", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, baseline, "d");
+
+        Assert.Equal(SyncDecision.NoAction, decision.Result.Decision);
+        Assert.False(decision.Result.IsDestructive);
+        Assert.False(decision.RequiresAction);
+    }
+
+    [Fact]
+    public async Task Base_Directory_On_Both_Sides_Produces_No_Action()
+    {
+        var a = await ScanAsync("A", [DirectoryEntryFor("d")]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
+        var baseline = await WriteIndexAsync("base-dir-both", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, baseline, "d");
+
+        Assert.Equal(SyncDecision.NoAction, decision.Result.Decision);
+        Assert.False(decision.Result.IsDestructive);
+    }
+
+    [Fact]
+    public async Task Base_Directory_Missing_On_Both_Sides_Produces_Remove_Directory_Base()
+    {
+        var a = await ScanAsync("A", []);
+        var b = await ScanAsync("B", []);
+        var baseline = await WriteIndexAsync("base-dir-gone", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, baseline, "d");
+
+        Assert.Equal(SyncDecision.RemoveDirectoryBase, decision.Result.Decision);
+        Assert.Null(decision.A?.Fingerprint);
+        Assert.Null(decision.B?.Fingerprint);
+    }
+
+    [Fact]
+    public async Task Base_Directory_With_File_On_One_Side_Produces_Type_Conflict()
+    {
+        var a = await ScanAsync("A", [File("d", HashA)]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
+        var baseline = await WriteIndexAsync("base-dir-file", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, baseline, "d");
+
+        Assert.Equal(SyncDecision.Unknown, decision.Result.Decision);
+        Assert.True(decision.NeedsAttention);
+    }
+
+    [Fact]
+    public async Task Directory_Delete_Candidate_Is_Never_Produced_Without_A_Base_Directory()
+    {
+        // 没有基线目录记录时，单侧目录只是「新增」，绝不产生删除结论。
+        var a = await ScanAsync("A", []);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, null, "d");
+
+        Assert.Equal(SyncDecision.CreateDirectoryOnA, decision.Result.Decision);
+        Assert.False(decision.Result.IsDestructive);
+        Assert.False(decision.CanDelete);
+    }
+
+    [Fact]
+    public async Task Incomplete_Scan_On_The_Missing_Side_Blocks_Directory_Deletion()
+    {
+        // 缺失侧观察不完整 → 不得产生删除结论（未观察到 ≠ 不存在）。
+        var a = await ScanAsync("A", [], complete: false, failedDirectories: ["d"]);
+        var b = await ScanAsync("B", [DirectoryEntryFor("d")]);
+        var baseline = await WriteIndexAsync("base-dir-incomplete", [DirectoryEntryFor("d")]);
+
+        var decision = await DecideAsync(a, b, baseline, "d");
+
+        Assert.Equal(SyncDecision.Unknown, decision.Result.Decision);
+        Assert.False(decision.CanDelete);
+        Assert.False(decision.Result.IsDestructive);
     }
 }

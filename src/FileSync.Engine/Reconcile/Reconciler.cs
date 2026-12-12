@@ -266,11 +266,35 @@ public sealed class Reconciler
         }
     }
 
+    /// <summary>
+    /// 目录专用三方判定（`docs/目录同步与事务语义.md` §3）。
+    ///
+    /// 目录**不使用文件内容指纹**：目录没有可比较的内容摘要，
+    /// 判定只看「存在性 + 类型 + 观察可信度」。
+    /// 缺完整观察（Unknown / Incomplete）时不得产生删除结论。
+    /// </summary>
     private static MergeResult DecideDirectory(
         SideObservation a,
         SideObservation b,
         BaseEntry? baseline)
     {
+        // 类型冲突：同一路径一侧是文件、另一侧是目录（或基线是文件）。
+        // 调用方已处理主分支，这里再做一次防御，避免目录语义被用在文件上。
+        if (a.Exists && a.Kind != EntryKind.Directory)
+        {
+            return Unknown($"A 侧该路径是文件，不能按目录判定：{a.Kind}");
+        }
+
+        if (b.Exists && b.Kind != EntryKind.Directory)
+        {
+            return Unknown($"B 侧该路径是文件，不能按目录判定：{b.Kind}");
+        }
+
+        if (baseline is { Exists: true, Kind: EntryKind.File })
+        {
+            return Unknown("基线里该路径是文件，与当前目录类型冲突");
+        }
+
         if (!a.Exists && !a.CanProveAbsence)
         {
             return Unknown($"A 侧目录缺失但观察不完整：{a.Confidence}");

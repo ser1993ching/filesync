@@ -63,6 +63,9 @@ public sealed record ExecutionSummary
 /// <summary>写入 journal 的操作载荷。</summary>
 public sealed record OperationJournalPayload
 {
+    /// <summary>动作类型（Copy / CreateDirectory / DeleteDirectory …），恢复器据此区分目录操作。</summary>
+    public string Action { get; init; } = string.Empty;
+
     public required string OperationId { get; init; }
 
     public required string Path { get; init; }
@@ -217,6 +220,8 @@ public sealed class Executor
                 SyncAction.AdoptBase => await ExecuteAdoptBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.RemoveBase => await ExecuteRemoveBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.CreateDirectory => await ExecuteCreateDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.DeleteDirectory => await ExecuteDeleteDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.RemoveDirectoryBase => await ExecuteRemoveDirectoryBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 _ => Skipped(item, "不支持的动作"),
             };
         }
@@ -637,9 +642,14 @@ public sealed class Executor
             .ConfigureAwait(false);
 
         var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
-        if (sourceMeta is not { Kind: EntryKind.Directory })
+        if (sourceMeta is null)
         {
-            return Failed(item, EndpointErrorKind.NotFound, $"源目录已不存在或类型变化：{item.RelativePath}");
+            return Failed(item, EndpointErrorKind.NotFound, $"源目录已不存在：{item.RelativePath}");
+        }
+
+        if (sourceMeta.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"源路径已变成文件，拒绝创建目录：{item.RelativePath}");
         }
 
         var before = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
@@ -680,6 +690,65 @@ public sealed class Executor
                 Attributes = after.Attributes,
                 LastOperationId = item.OperationId,
             },
+        };
+    }
+
+    /// <summary>
+    /// 目录删除：T1.5 的「仅空目录移入回收区」能力就绪前，执行阶段一律拒绝。
+    ///
+    /// 拒绝时**不写 journal、不碰端点、不推进基线**：
+    /// 目录删除是破坏性动作，宁可不动，也不能递归删除或把非空目录搬走。
+    /// 计划里保留该动作，便于人工复核（什么时候删、删哪一侧）。
+    /// </summary>
+    private Task<ExecutionItemResult> ExecuteDeleteDirectoryAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        _ = task;
+        _ = journal;
+        _ = ct;
+
+        return Task.FromResult(Failed(
+            item,
+            EndpointErrorKind.UnsupportedCapability,
+            $"目录删除尚未实现（T1.5 仅空目录回收能力未就绪），执行阶段拒绝操作：{item.RelativePath}。"));
+    }
+
+    /// <summary>
+    /// 清理目录基线记录：两侧都已确认目录不存在，写目录墓碑，不触碰文件系统。
+    /// </summary>
+    private async Task<ExecutionItemResult> ExecuteRemoveDirectoryBaseAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        var tombstone = new ScanEntry
+        {
+            Path = item.RelativePath,
+            Kind = EntryKind.Directory,
+            Length = 0,
+            LastWriteTimeUtc = DateTimeOffset.UtcNow,
+            Attributes = FileAttributes.Directory,
+            IsTombstone = true,
+            LastOperationId = item.OperationId,
+        };
+
+        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = tombstone,
         };
     }
 
@@ -836,6 +905,7 @@ public sealed class Executor
     {
         var payload = new OperationJournalPayload
         {
+            Action = item.Action.ToString(),
             OperationId = item.OperationId,
             Path = item.RelativePath.Value,
             TempPath = tempPath?.Value,
