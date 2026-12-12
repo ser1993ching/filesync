@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using FileSync.Abstractions.Paths;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
@@ -234,6 +235,32 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public void Decode_RejectsNonBooleanTargetExistsFlag()
+    {
+        var item = CreateCopyItem(Guid.NewGuid());
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        var position = sizeof(int);
+        position = SkipEncodedString(buffer, position); // OperationId
+        position = SkipEncodedString(buffer, position); // TaskId
+        position += 16 + sizeof(byte) + sizeof(byte); // ScanEpochId, Action, Direction
+        position = SkipEncodedString(buffer, position); // RelativePath
+        position = SkipEncodedString(buffer, position); // Source fingerprint
+        position += sizeof(long);
+        position = SkipEncodedString(buffer, position); // Source file id
+        position += sizeof(long);
+        position = SkipEncodedString(buffer, position); // Target fingerprint
+        position += sizeof(long);
+        position = SkipEncodedString(buffer, position); // Target file id
+
+        Assert.True(position < length);
+        buffer[position] = 2;
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
     public void Decode_RejectsRecordLengthAboveConfiguredMaximum()
     {
         var invalidLength = BitConverter.GetBytes(PlanFormat.MaxRecordLength + 1);
@@ -391,6 +418,12 @@ public sealed class PlanStoreTests
         ExpectedLength = 5,
         TargetExpectedToExist = false,
     };
+
+    private static int SkipEncodedString(byte[] buffer, int position)
+    {
+        var length = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(position, sizeof(int)));
+        return position + sizeof(int) + length;
+    }
 
     private static string NewPlanPath() =>
         Path.Combine(Path.GetTempPath(), $"filesync-plan-{Guid.NewGuid():N}.bin");
