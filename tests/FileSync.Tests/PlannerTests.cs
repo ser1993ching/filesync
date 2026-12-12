@@ -1,0 +1,245 @@
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.Tasks;
+using FileSync.Core.Merge;
+using FileSync.Core.Model;
+using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
+using FileSync.Engine.Reconcile;
+
+namespace FileSync.Tests;
+
+public sealed class PlannerTests
+{
+    [Fact]
+    public async Task Planner_MapsCreateOnBToCopyInToB()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var decision = CreateDecision(
+            "report.txt",
+            SyncDecision.CreateOnB,
+            a: Existing("a"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), epoch, path, CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            Assert.Equal(1, summary.CopyCount);
+            Assert.Equal(0, summary.DeleteCount);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.Copy, item.Action);
+            Assert.Equal(PlanDirection.ToB, item.Direction);
+            Assert.Equal("report.txt", item.RelativePath.Value);
+            Assert.Equal(ContentFingerprint.Full(new string('a', 64), 5).Value, item.ExpectedSourceFingerprint?.Value);
+            Assert.False(item.TargetExpectedToExist);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsUnknownAndDirectionDisallowedActions()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var unknown = CreateDecision(
+            "uncertain.txt",
+            SyncDecision.Unknown,
+            a: null,
+            b: null,
+            destructive: false);
+        var reverseOnly = CreateDecision(
+            "reverse.txt",
+            SyncDecision.CreateOnB,
+            a: Existing("b"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: false);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                Many(unknown, reverseOnly),
+                CreateTask(SyncDirection.OneWayToA),
+                epoch,
+                path,
+                CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(2, summary.SkippedCount);
+            Assert.Equal(new[] { "uncertain.txt" }, summary.AttentionPaths);
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+            Assert.Empty(items);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_DoesNotPlanDeleteWhenEitherObservationIsIncomplete()
+    {
+        var path = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var decision = CreateDecision(
+            "stale.txt",
+            SyncDecision.DeleteOnB,
+            a: SideObservation.Missing(ObservationConfidence.Incomplete),
+            b: Existing("b"),
+            destructive: true,
+            aConfidence: ObservationConfidence.Incomplete);
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), CreateTask(SyncDirection.TwoWay), epoch, path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.Equal(0, summary.DeleteCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_ProducesStableOperationIdsForSameEpochAndInputOrder()
+    {
+        var firstPath = NewPlanPath();
+        var secondPath = NewPlanPath();
+        var epoch = Guid.NewGuid();
+        var decisions = new[]
+        {
+            CreateDecision("a.txt", SyncDecision.CreateOnB, Existing("a"), SideObservation.Missing(ObservationConfidence.Complete), false),
+            CreateDecision("b.txt", SyncDecision.CreateOnB, Existing("b"), SideObservation.Missing(ObservationConfidence.Complete), false),
+        };
+
+        try
+        {
+            var planner = new Planner(new PlannerOptions());
+            await planner.PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, firstPath, CancellationToken.None);
+            await planner.PlanAsync(Many(decisions), CreateTask(SyncDirection.TwoWay), epoch, secondPath, CancellationToken.None);
+
+            using var firstReader = PlanReader.Open(firstPath);
+            using var secondReader = PlanReader.Open(secondPath);
+            var first = await ReadAllAsync(firstReader);
+            var second = await ReadAllAsync(secondReader);
+
+            Assert.Equal(first.Select(x => x.OperationId), second.Select(x => x.OperationId));
+            Assert.Equal(new[] { "a.txt", "b.txt" }, first.Select(x => x.RelativePath.Value));
+        }
+        finally
+        {
+            DeletePlan(firstPath);
+            DeletePlan(secondPath);
+        }
+    }
+
+    private static SyncTask CreateTask(SyncDirection direction) => new()
+    {
+        TaskId = "task-1",
+        Name = "test",
+        EndpointA = new FakeEndpoint(),
+        EndpointB = new FakeEndpoint(),
+        Direction = direction,
+    };
+
+    private static SideObservation Existing(string hash) => new()
+    {
+        Confidence = ObservationConfidence.Complete,
+        Exists = true,
+        Length = 5,
+        Fingerprint = ContentFingerprint.Full(new string(hash[0], 64), 5),
+    };
+
+    private static PathDecision CreateDecision(
+        string path,
+        SyncDecision decision,
+        SideObservation? a,
+        SideObservation? b,
+        bool destructive,
+        ObservationConfidence aConfidence = ObservationConfidence.Complete,
+        ObservationConfidence bConfidence = ObservationConfidence.Complete) => new()
+    {
+        Path = RelativePath.Parse(path),
+        Result = new MergeResult
+        {
+            Decision = decision,
+            Reason = "test",
+            IsDestructive = destructive,
+            RequiresConflictCopy = false,
+        },
+        AConfidence = aConfidence,
+        BConfidence = bConfidence,
+        A = a,
+        B = b,
+    };
+
+    private static async IAsyncEnumerable<PathDecision> One(PathDecision item)
+    {
+        yield return item;
+        await Task.CompletedTask;
+    }
+
+    private static async IAsyncEnumerable<PathDecision> Many(params PathDecision[] items)
+    {
+        foreach (var item in items)
+        {
+            yield return item;
+            await Task.CompletedTask;
+        }
+    }
+
+    private static async IAsyncEnumerable<PathDecision> Many(PathDecision[] items)
+    {
+        foreach (var item in items)
+        {
+            yield return item;
+            await Task.CompletedTask;
+        }
+    }
+
+    private static async Task<SyncPlanItem> SingleItemAsync(PlanReader reader)
+    {
+        var items = await ReadAllAsync(reader);
+        return Assert.Single(items);
+    }
+
+    private static async Task<List<SyncPlanItem>> ReadAllAsync(PlanReader reader)
+    {
+        var items = new List<SyncPlanItem>();
+        await foreach (var item in reader.ReadItemsAsync(CancellationToken.None))
+        {
+            items.Add(item);
+        }
+
+        return items;
+    }
+
+    private static string NewPlanPath() =>
+        Path.Combine(Path.GetTempPath(), $"filesync-planner-{Guid.NewGuid():N}.bin");
+
+    private static void DeletePlan(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        if (File.Exists(path + ".tmp"))
+        {
+            File.Delete(path + ".tmp");
+        }
+    }
+}
