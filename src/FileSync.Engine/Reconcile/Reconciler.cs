@@ -201,7 +201,7 @@ public sealed class Reconciler
             var bObservation = BuildObservation(bEntry, bConfidence);
 
             // 类型冲突必须隔离整个子树；后代即使单侧可见，也不能独立触发写入。
-            if (blockedSubtreeRoot is { } blockedRoot && (path == blockedRoot || path.IsUnder(blockedRoot)))
+            if (blockedSubtreeRoot is { } blockedRoot && IsSameOrUnder(path, blockedRoot, _options.NameComparison))
             {
                 yield return new PathDecision
                 {
@@ -447,6 +447,16 @@ public sealed class Reconciler
             LastWriteTimeUtc = entry.LastWriteTimeUtc,
             LastOperationId = entry.LastOperationId,
         };
+    }
+
+    private static bool IsSameOrUnder(RelativePath path, RelativePath root, StringComparison comparison)
+    {
+        if (string.Equals(path.Value, root.Value, comparison))
+        {
+            return true;
+        }
+
+        return path.Value.StartsWith(root.Value + RelativePath.Separator, comparison);
     }
 
     private static bool IsUnderAny(RelativePath path, IReadOnlyList<string> roots)
