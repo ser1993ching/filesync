@@ -90,7 +90,7 @@ public sealed class BaseStore
     private static void ValidateBaseEntry(ScanEntry entry)
     {
         if (entry.Kind == EntryKind.Directory
-            && (entry.Length != 0 || !string.IsNullOrEmpty(entry.FullHash)))
+            && (entry.Length != 0 || entry.FullHash is not null))
         {
             throw new InvalidDataException(
                 $"Base 目录项必须使用零长度且不携带内容指纹：{entry.Path}。");
