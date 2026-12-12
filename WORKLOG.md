@@ -224,7 +224,7 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 
 ## 15. 2026-12-12：T1.4 目录 Base 与计划格式边界加固
 
-- 最新代码提交：`f6c123f7bd0adc71ce73e1f34252e312fa8c5787`，分支 `feat/t1-4-plan-execution-tests`；Draft PR #3 保持未合并。
+- 最新代码提交：`05ace4097a4160b6731741754e55ff4666d39a23`，分支 `feat/t1-4-plan-execution-tests`；Draft PR #3 保持未合并。
 - CI run `48953393008` 全绿：Build 0 warning / 0 error；Test 293 项（286 passed、7 skipped、0 failed）；Format Verify 通过；Architecture Gate 通过。
 - BaseStore 加强 Directory Base 不变量：目录必须为 `Kind=Directory`、`Length=0`、`FullHash=null`；对输入变更和既有 Base 记录逐条验证，非法条目不会被后续同路径记录覆盖掩盖。
 - BaseStore 回归测试覆盖目录无指纹写入、非零长度/非 null（包括空字符串）指纹拒绝、活动目录到文件类型替换拒绝、目录墓碑后同路径新建文件。
