@@ -188,7 +188,7 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 ## 12. 2026-12-12：T1.4 首批目录同步代码
 
 - CI #134（run `48948488238`）针对文档提交 `ffed046` 的第 2 次运行已成功：Build/Test 与 Architecture Gate 均通过。首次运行中的内存门禁失败没有被隐去；重跑成功后才确认该文档提交门禁通过。
-- 已提交目录判定与执行代码（当前最新提交：`db98d0a`，CI 待跑）：
+- 已提交目录判定与执行代码（当前最新提交：`8184131`，CI 待跑）：
   - `SyncDecision` 追加目录创建/接纳/删除候选枚举值，既有枚举值不变。
   - Reconciler 将目录作为独立节点处理：目录无指纹；两侧都有目录时接纳 Directory Base；单侧新增目录产生对端创建决策；Base 目录单侧缺失产生删除候选；缺失观察不完整时返回 Unknown。
   - 文件/目录同路径冲突后，将该路径的整个后代子树标为 Unknown，避免子项独立写入。
@@ -198,4 +198,15 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - BaseStore 拒绝把同一路径的活动 Base 从文件类型改为目录或反向替换；目录类型冲突有回归测试。
 - 新增 Reconciler、Planner、Executor、Windows Endpoint 目录测试：空目录两向创建判定、双方目录接纳、目录删除候选、类型冲突子树隔离、不完整扫描保护、计划往返/方向限制、创建 Journal/Base、幂等创建、同路径文件保护、多级目录元数据与创建。
 - CI 首轮在 Architecture Gate 编译阶段发现 BaseStore 新增类型检查误用 `ScanEntry.Exists`（该属性不存在）；已修复为检查 `IsTombstone`，并继续提交路径大小写兼容的冲突子树隔离修正；测试辅助方法也改名以避免遮蔽 `System.IO.Directory`。修复后的最新提交尚待 CI。
-- **尚未完成 / 尚未验证**：当前代码提交 CI 尚未完成；本环境没有运行本地 Windows .NET 8 构建，不能声称 Build/Test/Format 已通过。PlanFormat 旧版本兼容性仍需专门测试；BaseStore 同路径类型冲突门禁仍需补充；目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
+- **尚未完成 / 尚未验证**：当前代码提交 CI 尚未完成；本环境没有运行本地 Windows .NET 8 构建，不能声称 Build/Test/Format 已通过。PlanFormat 旧版本兼容性仍需专门测试；目录创建崩溃恢复依赖 T1.6；目录删除计划与仅空目录回收依赖 T1.5/T1.6。不得宣称空目录同步已可发布。
+
+
+## 13. 2026-12-12：目录同步首轮 CI 失败修复
+
+- 前一轮代码提交 `f2e9d8a` 的 Build 成功（0 warning / 0 error），Architecture Gate 成功；Test 276 项中 267 passed、7 skipped、2 failed。
+- 两项失败均已定位：
+  1. `Existing_Base_Directory_Missing_On_A_Produces_Delete_Candidate_On_B`：Reconciler 将删除候选方向写反。A 缺失而 B 仍有目录时，应该删除 B；反向情况应删除 A。已修正。
+  2. `ScannerMemoryTests.Reconcile_Memory_Does_Not_Grow_With_File_Count`：新增目录独立节点后，Reconcile 输出数应包含每个目录节点。原测试仍只统计文件数，修正为每目录加一个目录节点。2 MiB 内存增长阈值没有放宽。
+- 修复提交：`cf699d7`（目录删除候选方向）；`8184131`（内存测试计数口径）。
+- 当前分支 HEAD：`8184131`。修复后的 CI 尚待完成；未声称测试通过。
+- 当前目录实现仍仅覆盖判定、创建和 Directory Base；目录删除不进入 Planner 执行，T1.5 空目录回收与 T1.6 崩溃恢复仍未开始。
