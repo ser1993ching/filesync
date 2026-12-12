@@ -6,24 +6,21 @@
 > 规矩：每个增量 `dotnet build` 0 错 0 警告 + `dotnet test` 全绿 → 更新本文件 → `git commit`，
 > 收工时 `git push origin main && git push gitee main`（GitHub 为主，Gitee 镜像）。
 
-## 1. 当前状态（2026-12-12 收工）
+## 1. 当前状态（2026-12-12 持续开发）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 半成品 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
-- HEAD `c5b99cb`，`main` 已同步 `origin`（GitHub）与 `gitee`（Gitee）。
-- 门禁：`dotnet build` 0 警告 0 错误；`dotnet test` **220 项 = 213 通过 / 0 失败 / 7 跳过**（跳过项需 SMB（Server Message Block，服务器消息块，Windows 的文件共享协议） 环境）。
+- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 🟡 收口中 / 1-5 ⬜（后续任务见 `docs/任务计划.md` §2）。
+- 主线基线 `main`：`200fbe7`；工作分支 `feat/t1-4-plan-execution-tests`：`131bc8b`；Draft PR #3，尚未合并。
+- 最新 CI #109：Build 0 警告 / 0 错误；Test **260 项 = 253 通过 / 0 失败 / 7 跳过**；Format Verify 通过。7 项跳过依赖 SMB 环境，不代表真实商用 NAS 验收。
 
 ## 2. 断点：下一步做什么（详见 `docs/任务计划.md`）
 
-**下一步任务：`T1.4 计划生成与事务执行收口`**（🟡）。
+**下一步任务：继续 `T1.4 计划生成与事务执行收口`**（🟡；当前测试已补入并通过 CI，剩余边界见 §10）。
 
-1. **补完里程碑 1-4**（`wip` 提交里已有 `Plan/Planner.cs`、`Plan/PlanStore.cs`、`Plan/Executor.cs`、`State/BaseStore.cs`，
-   1893 行、**尚无测试**）：按 `CommitProtocol` 顺序实现「每步先落 journal 再动作」，补 `PlannerTests` / `ExecutorTests` / `PlanStoreTests`。
-   要求覆盖：计划可复核、执行前重验前置条件、异常经 `WindowsErrorClassifier` 分类、失败不留空目标。
-2. **里程碑 1-5**：回收区与恢复器（按 `docs/experiments/08-commit-and-recovery.md` 判定表）+ 扫描 checkpoint 续扫
-   （1-2 遗留：当前「取消即丢弃」，规范 §3 要求未完成目录可续扫）。
-3. 环境缺口并行跟进：管理员权限复测 USN（Update Sequence Number，更新序列号）、真实商用 NAS（Network Attached Storage，网络附加存储） 探测（工具已支持 UNC（Universal Naming Convention，通用命名约定，即「服务器/共享」形式的网络路径），拿到设备直接跑）。
-4. 阶段 2（NAS 双向）之前不要扩大编码面；**阶段 1 未收口就不要碰阶段 3/4**。
+1. Executor：补齐执行窗口内存边界的自动化/基准证据，确认计划规模增长不会导致全量计划项驻留内存。
+2. Planner：当前 `PathDecision` 不包含 `EntryKind`，因此目录/空目录规则尚无法在 Planner 层表达。先明确目录创建、空目录同步及删除语义，再决定扩展模型和测试；禁止用文件测试冒充目录覆盖。
+3. D3：现有 `ArchitectureTests` 已检查项目引用、程序集依赖、P/Invoke、Core/FSW/UI 依赖边界；CI 目前把它们包含在统一 Test 步骤中，独立 job/报告尚未完成。
+4. 阶段 2（NAS 双向）之前不要扩大编码面；**T1.4 未收口不得进入 T1.5，也不合并 PR 到 main**。
 
 ## 3. 里程碑进度
 
@@ -34,7 +31,7 @@
 | 1-1 | 端点抽象 + 能力档案 + 唯一 `CommitProtocol` | `3b344af` | 167 项 |
 | 1-2 | 流式有界内存扫描器（磁盘索引 + 有界排序段归并） | `a58180d` | 198 项 |
 | 1-3 | 三方判定接入扫描结果（merge-walk Reconciler） | `9eaea05` | 220 项 |
-| 1-4 | 计划生成 + 事务执行 | `f2396f7`(wip) | **缺测试** |
+| 1-4 | 计划生成 + 事务执行收口 | Draft PR #3；最新 `131bc8b` | CI #109：260 项，253 通过 / 7 跳过 / 0 失败 |
 | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
@@ -113,7 +110,7 @@
 | 语义外推 | SMB 独占共享语义可能由本机重定向器强制，跨机器占用未验证 |
 | 平台 | .NET 8 已于 2026-11-10 停止支持，发布前需产品负责人确认风险接受 |
 | 功能面 | 提交实验只覆盖单文件覆盖；目录级操作、删除协议未纳入；随机模型只覆盖判定层；`FileSync.Ui` 仅窗口骨架（阶段 4） |
-| 已知技术债 | 1-4 新代码无测试；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
+| 已知技术债 | T1.4 已补 Planner / PlanStore / Executor / BaseStore 测试并通过 CI；目录/空目录语义与 Executor 执行窗口内存边界仍待验收；1-2 缺扫描 checkpoint 续扫；`manifest` 原子替换用 `File.Move(overwrite)`，独占打开时会失败需映射为可重试 |
 
 ## 7. 复跑工具（`tools/FileSync.Experiments`）
 
@@ -153,3 +150,19 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 修复冲突文件名模板：原先把命名占位符传给 `string.Format`，会抛 `FormatException`；改为显式替换 `{side}`。
 - 当前新增测试覆盖 Planner、PlanStore、Executor、BaseStore；Windows CI 最新一次完整测试曾报告 254 项（246 通过、7 跳过、1 失败）。失败原因是大小写冲突测试预期错误，已改为验证拒绝冲突并保留原 Base；修复后的最新 CI 正在运行，尚不能标记通过。
 - **仍未完成**：最新 CI 需全绿；Executor 错误分类 / 重试语义独立断言；Planner 目录/空目录和分批等价测试；PlanStore 执行窗口测试。T1.4 继续保持进行中。
+
+
+## 10. 2026-12-12 接受建议后：T1.4 边界测试与验收更新
+
+- 用户确认按建议继续 T1.4，不跳过未完成的可靠性门禁。
+- 工作分支：`feat/t1-4-plan-execution-tests`；Draft PR：#3；未合并 `main`。
+- 本轮新增提交：
+  - `9672b1c`：Executor 新增执行结果分类测试，覆盖源端 NotFound → RequiresRescan，以及 AccessDenied → Permanent。
+  - `c85de73`：PlanStore 新增记录体截断拒绝、跨 writer batch 的逐条流式读取测试。
+  - `464f2b7`：PlannerOptions 新增 `MaxEntriesPerBatch`（默认 128），将配置传递给 PlanWriter；拒绝非正数。
+  - `131bc8b`：Planner 新增不同批次大小（1 / 4）生成计划等价测试，并验证非法批次大小被拒绝。
+- 最新 CI #109（run ID `48946755325`，提交 `131bc8b`）已完成并全绿：Restore / Build / Test / Format Verify / 上传测试报告均成功；Build 0 warning / 0 error。
+- TRX 报告核实：260 项，253 passed、7 skipped、0 failed。7 项跳过仍需 SMB 环境，不能当作真实商用 NAS 通过证据。
+- D3 现状：`ArchitectureTests` 已存在并由统一 `dotnet test` 执行，检查项目引用、程序集依赖、P/Invoke、Core 不依赖 FileSystemWatcher、UI 不依赖 Engine/Storage/Core；CI 尚未拆出独立 architecture job 和单独报告。
+- 重要模型边界：`PathDecision` 当前只有路径、判定、两侧观察和 Base，不含 `EntryKind`；因此 Planner 无法区分普通文件、目录和空目录。目录/空目录同步不能靠在当前 Planner 测试中伪造，需要先明确模型和产品语义。
+- **仍未完成**：Executor 执行窗口内存边界的专门验收；目录/空目录操作语义的设计决策及相应模型/测试；D3 独立 CI job/报告。T1.4 保持 🟡，不得进入 T1.5。
