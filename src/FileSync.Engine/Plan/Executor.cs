@@ -462,6 +462,12 @@ public sealed class Executor
 
         var conflictPath = item.AlternateTargetPath.Value;
         var existing = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        var targetError = await ValidateTargetPreconditionAsync(item, target, item.RelativePath, existing, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
+        }
 
         if (existing is not null)
         {
