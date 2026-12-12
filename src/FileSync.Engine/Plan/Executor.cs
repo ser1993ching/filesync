@@ -175,7 +175,7 @@ public sealed class Executor
         var baseAdvanced = false;
         try
         {
-            if (baseStore is not null)
+            if (baseStore is not null && changesWriter.EntryCount > 0)
             {
                 using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
                 await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
