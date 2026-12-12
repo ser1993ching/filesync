@@ -222,12 +222,16 @@ public sealed class PlanStoreTests
         }
     }
 
-    private static async Task ReadAllAsync(string path)
+    private static async Task<List<SyncPlanItem>> ReadAllAsync(string path)
     {
         using var reader = PlanReader.Open(path);
-        await foreach (var _ in reader.ReadItemsAsync(CancellationToken.None))
+        var items = new List<SyncPlanItem>();
+        await foreach (var item in reader.ReadItemsAsync(CancellationToken.None))
         {
+            items.Add(item);
         }
+
+        return items;
     }
 
     private static SyncPlanItem CreateCopyItem(Guid epoch) => new()
