@@ -188,6 +188,52 @@ public sealed class PlanStoreTests
     }
 
     [Fact]
+    public async Task Reader_RejectsUnsupportedOlderAndFuturePlanVersions()
+    {
+        var path = NewPlanPath();
+
+        try
+        {
+            using (var writer = new PlanWriter(path, new PlanHeader
+            {
+                PlanId = "plan-version",
+                TaskId = "task-1",
+                ScanEpochId = Guid.NewGuid(),
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }))
+            {
+                await writer.CompleteAsync(CancellationToken.None);
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            var versionOffset = PlanFormat.FileMagic.Length;
+
+            BitConverter.GetBytes(PlanFormat.CurrentVersion - 1).CopyTo(bytes, versionOffset);
+            await File.WriteAllBytesAsync(path, bytes);
+            Assert.Throws<InvalidDataException>(() => PlanReader.Open(path));
+
+            BitConverter.GetBytes(PlanFormat.CurrentVersion + 1).CopyTo(bytes, versionOffset);
+            await File.WriteAllBytesAsync(path, bytes);
+            Assert.Throws<NotSupportedException>(() => PlanReader.Open(path));
+        }
+        finally
+        {
+            DeleteIfExists(path);
+            DeleteIfExists(path + ".tmp");
+        }
+    }
+
+    [Fact]
+    public void Decode_RejectsUnknownActionValue()
+    {
+        var item = CreateCopyItem(Guid.NewGuid()) with { Action = (SyncAction)byte.MaxValue };
+        var buffer = new byte[PlanFormat.MaxEncodedSize(item)];
+        var length = PlanFormat.Encode(item, buffer);
+
+        Assert.Throws<InvalidDataException>(() => PlanFormat.Decode(buffer.AsSpan(0, length), out _));
+    }
+
+    [Fact]
     public void Decode_RejectsRecordLengthAboveConfiguredMaximum()
     {
         var invalidLength = BitConverter.GetBytes(PlanFormat.MaxRecordLength + 1);
