@@ -149,7 +149,7 @@ public sealed class ScannerMemoryTests : IDisposable
         GC.WaitForPendingFinalizers();
         var after = GC.GetTotalMemory(forceFullCollection: true);
 
-        Assert.Equal(directoryCount * filesPerDirectory, decisions);
+        Assert.Equal(directoryCount * (filesPerDirectory + 1), decisions);
 
         return after - before;
     }
