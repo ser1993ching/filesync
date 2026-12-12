@@ -551,6 +551,208 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDeleteDirectory_RecyclesEmptyDirectoryWithDedicatedJournalStates()
+    {
+        // 仅空目录：建占位 → 非递归删源 → 记状态 → 墓碑。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var target = new FakeEndpoint().AddDirectory("empty/nested");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-recycle-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-recycle-0001", "nested"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            // 源目录已消失，回收区里有本次操作的占位目录。
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+            Assert.True(target.RecycleIsDirectory(item.RecyclePath!.Value));
+
+            // 目录删除使用独立 journal 状态。
+            Assert.Equal(
+                new[]
+                {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationRecyclePlaceholderCreated,
+                    StateRecordType.OperationSourceRemoved,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.TombstoneRecorded,
+                },
+                journal.Records.Select(x => x.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var tombstone = Assert.Single(entries);
+            Assert.True(tombstone.IsTombstone);
+            Assert.Equal(EntryKind.Directory, tombstone.Kind);
+            Assert.Null(tombstone.FullHash);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_RefusesNonEmptyDirectoryWithoutTouchingContents()
+    {
+        // 非空目录（含未知/冲突子项）一律拒绝：不得移动、不得删除其内容。
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var target = new FakeEndpoint()
+            .AddDirectory("node")
+            .AddFile("node/keep.txt", "keep content"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-nonempty-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-nonempty-0001", "node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.False(summary.BaseAdvanced);
+
+            // 内容原封不动，回收区里什么都没有。
+            Assert.Equal("keep content"u8.ToArray(), target.ReadFile("node/keep.txt"));
+            Assert.Equal(0, target.RecycleCount);
+
+            // 不得出现“已删除源目录”的记录。
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationSourceRemoved);
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.TombstoneRecorded);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_CleansUpPlaceholderWhenSourceRemovalFails()
+    {
+        // 源目录移除失败：只清理本操作创建的空占位，不得留下垃圾，也不得动源目录。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint { DeleteEmptyDirectoryFailure = new EndpointException(EndpointErrorKind.PermanentIo, "端点拒绝删除") }
+            .AddDirectory("empty");
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-cleanup-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-cleanup-0001", "empty"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal(0, summary.SucceededCount);
+
+            // 源目录还在，占位已被清理。
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.False(target.RecycleExists(item.RecyclePath!.Value));
+            Assert.DoesNotContain(journal.Records, x => x.Type == StateRecordType.OperationSourceRemoved);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectory_RejectsFileAtTargetPath()
+    {
+        // 同路径是文件时不得当成目录删除。
+        var planPath = NewPlanPath();
+        var target = new FakeEndpoint().AddFile("node", "not a directory"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-type-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+            TargetExpectedToExist = true,
+            RecyclePath = RecyclePath.ForOperation(PlanTimestamp, "op-dir-type-0001", "node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(new FakeEndpoint(), target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal("not a directory"u8.ToArray(), target.ReadFile("node"));
+            Assert.Equal(0, target.RecycleCount);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteDeleteDirectory_RefusesWhenEndpointCannotGuaranteeEmptyDirectorySemantics()
     {
         // 端点不具备“仅空目录”语义时必须拒绝自动删除目录，不得用递归删除降级。

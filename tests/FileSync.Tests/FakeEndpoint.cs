@@ -154,6 +154,9 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// <summary>写入回收区时抛出的异常（模拟回收区满、权限拒绝等）。</summary>
     public Exception? RecycleFailure { get; set; }
 
+    /// <summary>非递归删除空目录时抛出的异常（模拟端点不支持、权限拒绝等）。</summary>
+    public Exception? DeleteEmptyDirectoryFailure { get; set; }
+
     /// <summary>回收区占用的字节数（模拟回收区满）。</summary>
     public long RecycleUsedBytes { get; set; }
 
@@ -592,6 +595,11 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     public ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (DeleteEmptyDirectoryFailure is not null)
+        {
+            throw DeleteEmptyDirectoryFailure;
+        }
 
         var key = Key(path);
         if (!_directories.Contains(key))

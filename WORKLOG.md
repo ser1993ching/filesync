@@ -340,4 +340,23 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   | `Prepared` + `Recycled`（无 `Completed`） | 内容已在回收区 → 确认正式路径已空 → 补记 `Completed` + 墓碑（幂等） |
   | `Completed` 但基线未更新 | 只补基线墓碑 |
 
+### 17.3 目录删除协议（仅空目录回收）（T1.5-3）
+
+- **只允许“仅空目录移入回收区”，绝不递归删除**：
+  端点必须声明 `EmptyDirectoryRecycle` 能力，否则直接拒绝（不得用递归删除降级）。
+- 执行顺序：能力门禁 → `OperationPrepared` → 复核目标仍是目录且**确实为空**
+  → 建本次操作唯一的回收占位目录 → `OperationRecyclePlaceholderCreated`
+  → 非递归删除源空目录 → `OperationSourceRemoved` → `OperationCompleted`
+  → `TombstoneRecorded` → 推进**目录墓碑**（Kind=Directory、无指纹）。
+- 失败语义：
+  - 目录非空（含未知/冲突子项）→ 拒绝，**不动任何内容**，不产生占位；
+  - 同路径是文件 → 拒绝；
+  - 源目录移除失败 → 只清理**本操作创建的空占位**（可证明归属），源目录保持原状。
+- **留给 T1.6 的恢复语义（目录删除）**：
+  | 观察 | 恢复动作 |
+  |---|---|
+  | 只有 `Prepared` | 源目录仍在且为空 → 重放；源目录已不在且无占位 → `RecoveryRequired` |
+  | `Prepared` + `RecyclePlaceholderCreated`（无 `SourceRemoved`） | 源目录仍在且为空 → 重放移除；源目录不在 → 补记 `SourceRemoved` + `Completed` + 墓碑；源目录非空 → `NeedsAttention`（不得删） |
+  | `SourceRemoved` 但无 `Completed` | 补记 `Completed` + 目录墓碑（占位目录就是回收对象） |
+
 
