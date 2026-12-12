@@ -172,22 +172,30 @@ public sealed class Executor
 
         // 基线推进：先落 journal（已在各项里记录），再合并发布。
         var baseAdvanced = false;
-        if (baseStore is not null)
+        try
         {
-            using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
-            await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
-            baseAdvanced = true;
-        }
+            if (baseStore is not null)
+            {
+                using var changeReader = ScanIndexReader.Open(changesPath, nameComparison: StringComparison.OrdinalIgnoreCase);
+                await baseStore.WriteAsync(changeReader.ReadEntriesAsync(ct), ct).ConfigureAwait(false);
+                baseAdvanced = true;
+            }
 
-        return new ExecutionSummary
+            return new ExecutionSummary
+            {
+                TotalCount = total,
+                SucceededCount = succeeded,
+                FailedCount = failed,
+                SkippedCount = skipped,
+                FailedPaths = failures,
+                BaseAdvanced = baseAdvanced,
+            };
+        }
+        finally
         {
-            TotalCount = total,
-            SucceededCount = succeeded,
-            FailedCount = failed,
-            SkippedCount = skipped,
-            FailedPaths = failures,
-            BaseAdvanced = baseAdvanced,
-        };
+            changesWriter.Dispose();
+            SafeDeleteLocalFile(changesPath);
+        }
     }
 
     // ---------------------------------------------------------------- 单项执行
@@ -717,6 +725,24 @@ public sealed class Executor
         catch (EndpointException)
         {
             // 临时文件删除失败不影响正确性：它不会被当成正式文件。
+        }
+    }
+
+    private static void SafeDeleteLocalFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+            // 临时基线变更索引不会被当作正式 Base；清理失败只留下可诊断的临时文件。
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 
