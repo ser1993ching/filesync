@@ -359,6 +359,14 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
         try
         {
+            // 目标可能位于尚不存在的子目录中。端点负责确保目标父目录存在，
+            // 否则任意嵌套文件的首次同步都会在创建同目录临时文件时失败。
+            var parentDirectory = Path.GetDirectoryName(absolute);
+            if (!string.IsNullOrEmpty(parentDirectory))
+            {
+                Directory.CreateDirectory(parentDirectory);
+            }
+
             // 同一 operationId 的残留临时文件属于本次操作，直接替换，避免 CREATE_NEW 失败。
             if (File.Exists(absolute))
             {
