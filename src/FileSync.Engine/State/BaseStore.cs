@@ -86,6 +86,16 @@ public sealed class BaseStore
         }
     }
 
+    private static void ValidateBaseEntry(ScanEntry entry)
+    {
+        if (entry.Kind == EntryKind.Directory
+            && (entry.Length != 0 || !string.IsNullOrEmpty(entry.FullHash)))
+        {
+            throw new InvalidDataException(
+                $"Base 目录项必须使用零长度且不携带内容指纹：{entry.Path}。");
+        }
+    }
+
     private async Task MergeAsync(
         ScanIndexReader? existing,
         IAsyncEnumerable<ScanEntry> changes,
@@ -140,6 +150,8 @@ public sealed class BaseStore
 
                 if (kept is not null)
                 {
+                    ValidateBaseEntry(kept);
+
                     if (lastWrittenPath is { } previous)
                     {
                         if (PathOrder.CompareKeys(previous, kept.Path, _comparison) == 0
