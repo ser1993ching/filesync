@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Text;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
@@ -16,7 +17,14 @@ namespace FileSync.Engine.Plan;
 /// </summary>
 public static class PlanFormat
 {
-    public const int CurrentVersion = 1;
+    /// <summary>
+    /// 计划格式版本。
+    ///
+    /// v2：回收位置字段从「端点根下的相对路径」改为「回收区命名空间路径」
+    /// （<c>&lt;yyyyMMdd&gt;/&lt;OperationId&gt;/&lt;原名&gt;</c>）。语义变了就不能静默复用旧计划，
+    /// 因此 v1 计划直接拒绝。
+    /// </summary>
+    public const int CurrentVersion = 2;
 
     public static ReadOnlySpan<byte> FileMagic => "FSPLN\0\0\0"u8;
 
@@ -36,7 +44,7 @@ public static class PlanFormat
         var sourceFileId = item.ExpectedSourceFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedSourceFileId);
         var targetHash = item.ExpectedTargetFingerprint?.Value is { Length: > 0 } th ? Encoding.UTF8.GetByteCount(th) : 0;
         var targetFileId = item.ExpectedTargetFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedTargetFileId);
-        var recyclePath = Encoding.UTF8.GetByteCount(PathText(item.RecyclePath));
+        var recyclePath = item.RecyclePath is { } recycle ? Encoding.UTF8.GetByteCount(recycle.Value) : 0;
         var alternatePath = Encoding.UTF8.GetByteCount(PathText(item.AlternateTargetPath));
 
         var payloadLength = sizeof(int) + operationId
@@ -84,7 +92,7 @@ public static class PlanFormat
         position += sizeof(long);
         position = WriteString(buffer, position, item.ExpectedTargetFileId);
         buffer[position++] = item.TargetExpectedToExist ? (byte)1 : (byte)0;
-        position = WriteString(buffer, position, PathText(item.RecyclePath));
+        position = WriteString(buffer, position, item.RecyclePath?.Value);
         position = WriteString(buffer, position, PathText(item.AlternateTargetPath));
         buffer[position++] = (byte)item.RetryClass;
 
@@ -148,7 +156,7 @@ public static class PlanFormat
         }
 
         var targetExists = targetExistsByte == 1;
-        var recyclePath = ReadString(buffer, ref position, end);
+        var recycleText = ReadString(buffer, ref position, end);
         var alternatePath = ReadString(buffer, ref position, end);
         EnsureAvailable(position, end, sizeof(byte));
         var retryClass = (RetryClass)buffer[position++];
@@ -178,6 +186,17 @@ public static class PlanFormat
             throw new InvalidDataException($"计划项包含非法相对路径：{path}");
         }
 
+        RecyclePath? recyclePath = null;
+        if (recycleText.Length > 0)
+        {
+            if (!RecyclePath.TryParse(recycleText, out var parsedRecycle))
+            {
+                throw new InvalidDataException($"计划项包含非法回收区路径：{recycleText}");
+            }
+
+            recyclePath = parsedRecycle;
+        }
+
         item = new SyncPlanItem
         {
             OperationId = operationId,
@@ -196,7 +215,7 @@ public static class PlanFormat
                 : null,
             ExpectedTargetFileId = targetFileId,
             TargetExpectedToExist = targetExists,
-            RecyclePath = recyclePath.Length > 0 ? RelativePath.Parse(recyclePath) : null,
+            RecyclePath = recyclePath,
             AlternateTargetPath = alternatePath.Length > 0 ? RelativePath.Parse(alternatePath) : null,
             RetryClass = retryClass,
         };
@@ -260,7 +279,7 @@ public static class PlanFormat
         total += sizeof(int) + (item.ExpectedTargetFingerprint?.Value is { Length: > 0 } th ? Encoding.UTF8.GetByteCount(th) : 0);
         total += sizeof(long);
         total += sizeof(int) + (item.ExpectedTargetFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedTargetFileId));
-        total += sizeof(int) + Encoding.UTF8.GetByteCount(PathText(item.RecyclePath));
+        total += sizeof(int) + (item.RecyclePath is { } recycle ? Encoding.UTF8.GetByteCount(recycle.Value) : 0);
         total += sizeof(int) + Encoding.UTF8.GetByteCount(PathText(item.AlternateTargetPath));
 
         return total;

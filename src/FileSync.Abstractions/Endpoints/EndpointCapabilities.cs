@@ -31,4 +31,9 @@ public enum EndpointCapabilities
     RecycleBin = 1 << 10,
     /// <summary>可信的租约文件语义（原子创建 + 可校验持有者）。</summary>
     ReliableLease = 1 << 11,
+    /// <summary>
+    /// 支持“仅空目录移入回收区”语义（非递归删除）。
+    /// 缺失该标志时端点不得自动删除目录，也不得用递归删除降级。
+    /// </summary>
+    EmptyDirectoryRecycle = 1 << 12,
 }

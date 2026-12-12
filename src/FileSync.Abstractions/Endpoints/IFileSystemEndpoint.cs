@@ -25,6 +25,52 @@ public interface IFileSystemEndpoint
     /// <summary>幂等创建目录；已存在目录视为成功，文件同路径必须报类型冲突。</summary>
     ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct);
 
+    /// <summary>
+    /// 回收区根目录（绝对路径）。
+    ///
+    /// 回收区位于**任务数据目录**内（与端点同卷、同端点），不在同步 root 里：
+    /// 放在同步 root 里会被同步到对端，也会污染用户的目录视图。
+    /// 未配置回收区时为空字符串 —— 此时端点不具备回收语义，破坏性动作必须被拒绝。
+    /// </summary>
+    string RecycleRootPath { get; }
+
+    /// <summary>
+    /// 把源文件移入回收区（同一卷改名，不是复制，也不是立即永久删除）。
+    ///
+    /// 回收路径在**回收区命名空间**内，与端点根下的相对路径不是一回事。
+    /// 端点必须保证回收根与端点根同卷：跨卷会退化成复制 + 删除，慢且可能丢数据。
+    /// </summary>
+    ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>
+    /// 把回收区里的文件搬回端点内的正式路径（提交失败回滚用）。
+    /// 目标已被占用时必须失败，绝不覆盖别人的文件。
+    /// </summary>
+    ValueTask<MoveResult> MoveFromRecycleAsync(RecyclePath recyclePath, RelativePath target, CancellationToken ct);
+
+    /// <summary>查询回收区条目；不存在返回 null。</summary>
+    ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>
+    /// 创建回收占位目录（目录回收用）：回收区里为一次目录删除留下一个唯一空目录。
+    /// 幂等：已存在且为空目录视为成功；已存在但非空必须报冲突。
+    /// </summary>
+    ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>
+    /// 非递归删除空目录。源目录非空时必须失败，且**不得移动或删除其任何内容**。
+    /// 端点无法保证该语义时不得实现本契约（能力标志 <see cref="EndpointCapabilities.EmptyDirectoryRecycle"/>）。
+    /// </summary>
+    ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct);
+
+    /// <summary>
+    /// 删除回收区条目。只允许删除文件或**空**占位目录，绝不递归删除。
+    /// </summary>
+    ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>流式枚举回收区条目（保留策略用；不得一次性物化全部条目）。</summary>
+    IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct);
+
     ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct);
 
     /// <summary>
@@ -52,7 +98,5 @@ public interface IFileSystemEndpoint
     ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct);
 
     /// <summary>移动到受控回收区，而不是直接删除。</summary>
-    ValueTask MoveToRecycleAsync(RelativePath source, RelativePath recyclePath, CancellationToken ct);
-
     ValueTask DeleteAsync(RelativePath path, CancellationToken ct);
 }

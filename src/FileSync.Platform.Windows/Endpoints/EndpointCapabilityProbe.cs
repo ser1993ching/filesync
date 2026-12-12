@@ -68,6 +68,7 @@ public sealed class EndpointCapabilityProbe
                 ProbeAtomicReplaceViaRenameInfoEx,
                 ProbeDegradedCommitProtocol,
                 ProbeSameDirectoryRename,
+                ProbeEmptyDirectoryRecycle,
                 ProbeFileLocking,
                 ProbeFlushSemantics,
                 ProbeTimestampPrecision,
@@ -510,6 +511,66 @@ public sealed class EndpointCapabilityProbe
             Conclusion = renamed && idStable
                 ? "同目录重命名原子且不改变文件 ID。重命名检测可以使用稳定文件 ID 作为第一判据。"
                 : "同目录重命名不满足原子性或文件 ID 稳定性，重命名检测必须降级为指纹配对并接受歧义。",
+        };
+    }
+
+    /// <summary>
+    /// 探测“仅空目录移入回收区”语义：非递归删除空目录必须成功，
+    /// 非空目录必须被拒绝且**内容不受影响**。
+    /// </summary>
+    private CapabilityFinding ProbeEmptyDirectoryRecycle()
+    {
+        var emptyDirectory = Path.Combine(_workDirectory, "empty-dir");
+        var nonEmptyDirectory = Path.Combine(_workDirectory, "non-empty-dir");
+        var keepFile = Path.Combine(nonEmptyDirectory, "keep.txt");
+
+        Directory.CreateDirectory(emptyDirectory);
+        Directory.CreateDirectory(nonEmptyDirectory);
+        File.WriteAllText(keepFile, "payload");
+
+        var emptyRemoved = false;
+        var nonEmptyRejected = false;
+        var contentIntact = false;
+
+        try
+        {
+            Directory.Delete(emptyDirectory, recursive: false);
+            emptyRemoved = !Directory.Exists(emptyDirectory);
+        }
+        catch (IOException)
+        {
+            emptyRemoved = false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            emptyRemoved = false;
+        }
+
+        try
+        {
+            Directory.Delete(nonEmptyDirectory, recursive: false);
+        }
+        catch (IOException)
+        {
+            nonEmptyRejected = true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            nonEmptyRejected = true;
+        }
+
+        contentIntact = File.Exists(keepFile);
+
+        var supported = emptyRemoved && nonEmptyRejected && contentIntact;
+
+        return new CapabilityFinding
+        {
+            Name = "仅空目录移入回收区（非递归删除）",
+            Support = supported ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
+            Evidence = $"空目录非递归删除成功={emptyRemoved}；非空目录被拒绝={nonEmptyRejected}；非空目录内容未受影响={contentIntact}。",
+            Conclusion = supported
+                ? "端点可以提供“仅空目录”语义：目录删除必须先确认目录为空，再用非递归删除；非空目录一律拒绝，不得递归删除。"
+                : "端点无法保证“仅空目录”语义：不得自动删除目录，也不得用递归删除降级，只能报告人工处理。",
         };
     }
 
@@ -969,6 +1030,11 @@ public sealed class EndpointCapabilityProbe
         if (_degradedCommitSupported)
         {
             capabilities |= EndpointCapabilities.RecycleBin;
+        }
+
+        if (IsSupported(findings, "仅空目录移入回收区（非递归删除）"))
+        {
+            capabilities |= EndpointCapabilities.EmptyDirectoryRecycle;
         }
 
         if (IsSupported(findings, "文件 ID 稳定性"))

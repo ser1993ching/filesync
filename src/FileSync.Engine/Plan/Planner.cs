@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Core.Model;
@@ -116,7 +117,7 @@ public sealed class Planner
             {
                 ct.ThrowIfCancellationRequested();
 
-                var item = BuildItem(decision, task, scanEpochId, index++);
+                var item = BuildItem(decision, task, scanEpochId, index++, header.CreatedAtUtc);
 
                 if (item is null)
                 {
@@ -224,7 +225,12 @@ public sealed class Planner
     }
 
     /// <summary>把一条判定转成计划项；不可执行时返回 null。</summary>
-    private SyncPlanItem? BuildItem(PathDecision decision, SyncTask task, Guid scanEpochId, int index)
+    private SyncPlanItem? BuildItem(
+        PathDecision decision,
+        SyncTask task,
+        Guid scanEpochId,
+        int index,
+        DateTimeOffset createdAtUtc)
     {
         var mapped = Map(decision.Result.Decision);
         if (mapped is null)
@@ -293,6 +299,7 @@ public sealed class Planner
                         AlternateTargetPath = action == SyncAction.KeepBoth
                             ? ConflictPath(decision.Path, direction, task.TaskId)
                             : null,
+                        RecyclePath = RecyclePathOf(decision.Path, operationId, createdAtUtc),
                     };
                 }
 
@@ -312,7 +319,7 @@ public sealed class Planner
                         ExpectedTargetFileId = target.FileId,
                         ExpectedLength = target.Length,
                         TargetExpectedToExist = true,
-                        RecyclePath = RecyclePath(decision.Path, task.TaskId),
+                        RecyclePath = RecyclePathOf(decision.Path, operationId, createdAtUtc),
                     };
                 }
 
@@ -344,6 +351,7 @@ public sealed class Planner
                     {
                         TargetExpectedToExist = true,
                         ExpectedLength = 0,
+                        RecyclePath = RecyclePathOf(decision.Path, operationId, createdAtUtc),
                     };
                 }
 
@@ -427,24 +435,11 @@ public sealed class Planner
     }
 
     /// <summary>
-    /// 回收位置：回收区在端点根下，同卷移动才能保证旧版本不丢（实验八结论 4）。
+    /// 回收位置：回收区在任务数据目录内，按「日期 / 操作 / 原名」分层
+    /// （`docs/任务计划.md` T1.5）。一次操作一个目录，不同操作不会互相覆盖。
     /// </summary>
-    private RelativePath RecyclePath(RelativePath path, string taskId)
-    {
-        var segments = new List<string> { _options.TrashDirectoryName };
-
-        if (_options.IsolateRecycleByTask)
-        {
-            segments.Add(SanitizeSegment(taskId));
-        }
-
-        foreach (var segment in path.Segments)
-        {
-            segments.Add(segment);
-        }
-
-        return RelativePath.FromSegments(segments);
-    }
+    private static RecyclePath RecyclePathOf(RelativePath path, string operationId, DateTimeOffset createdAtUtc) =>
+        RecyclePath.ForOperation(createdAtUtc, operationId, path.Name);
 
     private static string SanitizeSegment(string value)
     {

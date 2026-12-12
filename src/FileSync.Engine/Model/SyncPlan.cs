@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Core.Model;
 
@@ -75,8 +76,8 @@ public sealed record SyncPlanItem
 
     public bool TargetExpectedToExist { get; init; }
 
-    /// <summary>回收位置；删除类动作必填。</summary>
-    public RelativePath? RecyclePath { get; init; }
+    /// <summary>回收位置（回收区命名空间）；删除类动作必填。</summary>
+    public RecyclePath? RecyclePath { get; init; }
 
     /// <summary>
     /// 备用目标路径。KeepBoth 冲突副本写入这里；

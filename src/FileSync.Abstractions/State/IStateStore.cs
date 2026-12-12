@@ -24,6 +24,16 @@ public enum StateRecordType
     OperationCommitIntent,
     OperationTargetCommitted,
     OperationBaselineUpdated,
+
+    // 回收区协议（docs/目录同步与事务语义.md §5.2）。
+    // OperationRecycled：内容已确认在回收区里（文件删除事务的提交点）。
+    // OperationRecyclePlaceholderCreated：本次操作唯一的回收占位目录已建立（目录删除第一步）。
+    // OperationSourceRemoved：源空目录已非递归删除（目录删除第二步）。
+    // RecycleEntryPurged：保留策略清理了一个回收区条目（审计用）。
+    OperationRecycled,
+    OperationRecyclePlaceholderCreated,
+    OperationSourceRemoved,
+    RecycleEntryPurged,
 }
 
 /// <summary>

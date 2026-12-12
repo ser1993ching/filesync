@@ -22,6 +22,14 @@ public static class ReservedPaths
     /// <summary>冲突副本的文件名后缀模板（{side} 为 A 或 B）。</summary>
     public const string ConflictSuffixFormat = ".filesync-conflict-{side}";
 
+    /// <summary>
+    /// 回收区目录名（位于**任务数据目录**下，不在端点根内）。
+    ///
+    /// 回收区放在任务数据目录里：与端点同卷（改名而不是跨卷复制），
+    /// 又不会被同步到对端、也不会出现在用户的同步目录里。
+    /// </summary>
+    public const string RecycleDirectoryName = "recycle";
+
     /// <summary>构造冲突副本的文件名。</summary>
     public static string ConflictFileName(string fileName, string side)
     {

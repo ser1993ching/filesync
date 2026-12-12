@@ -83,6 +83,14 @@ public sealed record EndpointDescriptor
     /// <summary>根目录身份（卷序列号、共享 ID 等），用于跳过子树的信任判定。</summary>
     public string RootIdentity { get; init; } = string.Empty;
 
+    /// <summary>
+    /// 任务数据目录（绝对路径）。回收区位于其下（<c>&lt;state&gt;/recycle</c>）。
+    ///
+    /// 必须与同步 root 不重叠（F15，见 <see cref="Paths.StateRootGuard"/>），
+    /// 否则内部状态会被当成用户数据同步。未配置时为空字符串：端点不具备回收语义。
+    /// </summary>
+    public string StateRootPath { get; init; } = string.Empty;
+
     public PathComparisonRules Comparison { get; init; } = PathComparisonRules.WindowsNtfs;
 
     public TimestampSemantics Timestamps { get; init; } = new(TimestampPrecision.Unknown, true, false);
