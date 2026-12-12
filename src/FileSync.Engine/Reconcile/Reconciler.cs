@@ -151,9 +151,9 @@ public sealed class Reconciler
             ? null
             : ScanIndexReader.Open(baseIndexPath!, nameComparison: _options.NameComparison);
 
-        var a = new Head<ScanEntry>(aReader.ReadEntriesAsync(ct));
-        var b = new Head<ScanEntry>(bReader.ReadEntriesAsync(ct));
-        var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
+        await using var a = new Head<ScanEntry>(aReader.ReadEntriesAsync(ct));
+        await using var b = new Head<ScanEntry>(bReader.ReadEntriesAsync(ct));
+        await using var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
 
         while (true)
         {
@@ -409,7 +409,7 @@ public sealed class Reconciler
     /// <summary>
     /// 三路流的头部游标：只缓存一路的当前条目，内存占用与文件数无关。
     /// </summary>
-    private sealed class Head<T>(IAsyncEnumerable<T>? source)
+    private sealed class Head<T>(IAsyncEnumerable<T>? source) : IAsyncDisposable
     {
         private readonly IAsyncEnumerator<T>? _enumerator = source?.GetAsyncEnumerator();
 
@@ -443,6 +443,14 @@ public sealed class Reconciler
         {
             HasValue = false;
             Current = default;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_enumerator is not null)
+            {
+                await _enumerator.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 }
