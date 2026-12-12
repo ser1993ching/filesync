@@ -472,7 +472,7 @@ public static class LeaseRaceCommand
         var job = Job.Load(jobPath);
         job.WaitForStart();
 
-        var result = job.Mode switch        {
+        var result = job.Mode switch\n        {
             "acquire" => WorkerAcquire(job),
             "renew" => WorkerRenew(job),
             "read" or "read-share" => WorkerRead(job),
