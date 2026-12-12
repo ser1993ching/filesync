@@ -13,6 +13,102 @@ namespace FileSync.Tests;
 public sealed class ExecutorTests
 {
     [Fact]
+    public async Task ExecuteCreateDirectory_JournalsCreationAndAdvancesDirectoryBase()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddDirectory("empty/nested");
+        var target = new FakeEndpoint();
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-create-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("empty/nested"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+            Assert.Equal(EntryKind.Directory, (await target.GetMetadataAsync(item.RelativePath, CancellationToken.None))?.Kind);
+            Assert.Equal(
+                new[] {
+                    StateRecordType.OperationPrepared,
+                    StateRecordType.OperationCompleted,
+                    StateRecordType.OperationBaselineUpdated,
+                },
+                journal.Records.Select(record => record.Type));
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var baseline = Assert.Single(entries);
+            Assert.Equal(EntryKind.Directory, baseline.Kind);
+            Assert.Null(baseline.FullHash);
+            Assert.Equal(0, baseline.Length);
+            Assert.Equal(item.OperationId, baseline.LastOperationId);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCreateDirectory_RejectsFileAtTargetPath()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddDirectory("node");
+        var target = new FakeEndpoint().AddFile("node", "do not overwrite"u8.ToArray());
+        var journal = new RecordingStateStore();
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-dir-conflict-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.CreateDirectory,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("node"),
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.Equal("do not overwrite"u8.ToArray(), target.ReadFile("node"));
+            Assert.Equal(new[] { StateRecordType.OperationPrepared }, journal.Records.Select(record => record.Type));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCopy_WritesJournalInTransactionOrderAndCommitsVerifiedContent()
     {
         var planPath = NewPlanPath();
