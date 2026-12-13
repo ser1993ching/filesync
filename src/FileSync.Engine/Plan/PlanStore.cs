@@ -4,6 +4,7 @@ using System.Text;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Core.Model;
+using FileSync.Storage;
 using FileSync.Engine.Model;
 
 namespace FileSync.Engine.Plan;
@@ -422,7 +423,7 @@ public sealed class PlanWriter : IDisposable
             throw;
         }
 
-        File.Move(_tempPath, _finalPath, overwrite: true);
+        await AtomicFileReplace.MoveAsync(_tempPath, _finalPath, overwrite: true, ct).ConfigureAwait(false);
         _completed = true;
 
         return new PlanWriteSummary

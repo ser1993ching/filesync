@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using FileSync.Storage;
 
 namespace FileSync.Host;
 
@@ -149,6 +150,6 @@ public sealed class TaskStore
         File.WriteAllText(temporary, JsonSerializer.Serialize(document, JsonOptions));
 
         // 同卷内的覆盖替换是原子的：不会出现「写了一半的 JSON」。
-        File.Move(temporary, _path, overwrite: true);
+        AtomicFileReplace.Move(temporary, _path, overwrite: true);
     }
 }

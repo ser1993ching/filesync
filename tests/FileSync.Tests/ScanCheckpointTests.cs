@@ -1405,7 +1405,9 @@ public sealed class ScanCheckpointTests : IDisposable
     {
         // 一次不中断的扫描会删掉 checkpoint，所以用「枚举到最后一个目录时中断」把 checkpoint 留在磁盘上。
         // SyntheticEndpoint 的形状固定：根 + N 个目录，共 N+1 次枚举。
-        async Task<long> MeasureAsync(int directories, int interruptAtDirectory)
+        async Task<(long Length, ScanCheckpointData Checkpoint, Exception? Failure)> MeasureAsync(
+            int directories,
+            int interruptAtDirectory)
         {
             var index = NewIndexDirectory();
             var endpoint = new EnumerationInterruptingEndpoint(
@@ -1413,19 +1415,44 @@ public sealed class ScanCheckpointTests : IDisposable
                 interruptAtDirectory);
 
             var scanner = new Scanner(Options(index, checkpointEvery: 1));
-            await TryScanAsync(scanner, endpoint, CancellationToken.None);
+            var (_, failure, _) = await TryScanAsync(scanner, endpoint, CancellationToken.None);
 
             var path = CheckpointPath(index);
             Assert.True(File.Exists(path), $"{directories} 个目录被中断后没有留下 checkpoint。");
-            return new FileInfo(path).Length;
+
+            var checkpoint = await ScanCheckpoint.ReadAsync(path, CancellationToken.None);
+            Assert.NotNull(checkpoint);
+
+            return (new FileInfo(path).Length, checkpoint!, failure);
         }
 
-        var small = await MeasureAsync(500, interruptAtDirectory: 500);
-        var large = await MeasureAsync(2000, interruptAtDirectory: 2000);
+        var (small, smallCheckpoint, smallFailure) = await MeasureAsync(500, interruptAtDirectory: 500);
+        var (large, largeCheckpoint, largeFailure) = await MeasureAsync(2000, interruptAtDirectory: 2000);
+
+        // —— 加固（Card D）：这份 checkpoint 必须**来自用例注入的那个中断点**。
+        // 旧实现只比字节数，于是「扫描被外部原因提前打断」（WORKLOG §35.5.1 的瞬时文件锁）
+        // 只会变成噪声（比值偶尔越界），而不是变红 —— 断言必须盯住「中断原因」与「进度」。
+        Assert.NotNull(smallFailure);
+        Assert.IsNotType<UnauthorizedAccessException>(smallFailure);
+        Assert.Contains("模拟远端断线", smallFailure!.Message, StringComparison.Ordinal);
+        Assert.NotNull(largeFailure);
+        Assert.IsNotType<UnauthorizedAccessException>(largeFailure);
+        Assert.Contains("模拟远端断线", largeFailure!.Message, StringComparison.Ordinal);
+
+        // 枚举到第 500 / 2000 次被打断 → 已完成 499 / 1999 个目录（根 + N-1 个子目录）。
+        Assert.Equal(499, smallCheckpoint.CompletedDirectoryCount);
+        Assert.Equal(1999, largeCheckpoint.CompletedDirectoryCount);
+
+        // 「有界」的正面证据：完成 1999 个目录，但 checkpoint 里只留 1024 条前缀。
+        Assert.Equal(499, smallCheckpoint.CompletedDirectoryPrefix.Count);
+        Assert.Equal(
+            ScanCheckpointData.DefaultCompletedPrefixCapacity,
+            largeCheckpoint.CompletedDirectoryPrefix.Count);
 
         Assert.True(small > 0);
         Assert.True(small < 64 * 1024, $"500 个目录后 checkpoint {small} 字节，超出 64 KB 预算。");
         Assert.True(large < 64 * 1024, $"2000 个目录后 checkpoint {large} 字节，超出 64 KB 预算。");
+
 
         // 目录数 4 倍，checkpoint 不得按比例增长（允许少量常数级抖动）。
         Assert.True(

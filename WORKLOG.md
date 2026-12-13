@@ -1891,3 +1891,93 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
 监督者裁定：① 远端探测失败给 6 不给 3 —— 维持（配置已被接受，失败属环境/凭据/远端状态）；
 ② 探测层不再替用户建目录 —— 保留（原行为是缺陷：路径写错 → 静默建目录 → 退出码 0）；
 ③ `INetworkDriveResolver` 注入 —— 保留（判定可确定性测试，生产默认走系统状态）。
+
+## 37. 2026-12-14：Card D —— 状态文件原子替换的瞬时锁健壮性
+
+> 夜间执行计划 `work-night-exec/PLAN.md` Card D（监督者 t34 立卡，基于 §35.5.1 的诊断）。
+
+### 37.1 背景
+
+§35.5.1 定位到：扫描 checkpoint 的原子替换（`File.Move(temp, target, overwrite: true)`）
+撞上**瞬时文件锁**时抛 `UnauthorizedAccessException`（Win32 5），异常一路冒出扫描循环
+→ **整轮扫描失败**（CLI 退出码 4/6）。监督者独立复现了同一机制：
+目标文件被另一句柄以 `FileShare.Read` 打开时，覆盖替换必然失败；句柄释放后立刻再试即成功。
+
+这类锁的持有者不是我们（索引器 / IDE / 备份代理都可能是），而且只持有几十毫秒。
+「等一下再试」是对的；「一撞上就让整轮同步失败」是错的。
+
+### 37.2 做法
+
+1. **新增 `FileSync.Storage.AtomicFileReplace`**（内部状态文件的原子替换助手）：
+   - 只在**瞬时**故障上重试：`UnauthorizedAccessException`、带 Win32 5 / 32 / 33 的 `IOException`；
+     其它失败（磁盘满、路径非法）**不重试**，免得掩盖真因；
+   - **有界**：最多 6 次尝试，退避 10/20/40/80/160 ms，总等待 **310 ms**（≤ 400 ms 预算）；
+   - 耗尽后抛**有类型的** `AtomicFileReplaceException`（继承 `IOException`，
+     带目标路径 / 尝试次数 / 耗时 / 原始 Win32 码），上层能区分「瞬时锁没等到」与「真失败」；
+   - XML 注释写明**只给内部状态文件用**：端点与用户数据的替换语义由**端点能力**决定
+     （SMB 上原子替换不可用 → Win32 87 → 降级提交协议），在那里重试等于把能力结论糊成瞬时错误。
+2. **替换点**（全仓内部 `File.Move(..., overwrite: true)`，共 11 处）：
+   `ScanCheckpoint`、`ScanIndexWriter`（2）、`ScanIndexSegmentMerger`、`Scanner`（索引发布）、
+   `ScanStreamMerge`、`PlanStore`、`SnapshotStore`（2）、`PermanentFailureLedger`、`TaskStore`。
+   **端点层（`WindowsFileSystemEndpoint`）与 `EndpointCapabilityProbe` 的两处没有动**：
+   前者是数据语义，后者是能力探测（探测失败本身就是结论）。
+3. **加固 Card B 那条用例**（`Checkpoint_Size_Is_Bounded_And_Sublinear_In_Directory_Count`）：
+   现在除了比字节数，还要断言这份 checkpoint **来自用例注入的那个中断点** ——
+   中断原因是注入的「模拟远端断线」（不是 `UnauthorizedAccessException`）、
+   已完成目录数 499 / 1999、前缀长度 499 / **1024**（上限）。
+   于是「扫描被外部原因提前打断」会**变红**，而不是变成噪声。
+   原有断言一条没删、没放宽。
+
+### 37.3 坑
+
+1. **重名**：`FileSync.Platform.Windows.Endpoints.AtomicReplace` 已经存在（NTFS/SMB 的
+   `FileRenameInfoEx` 原子替换**原语**）。新助手另起名 `AtomicFileReplace`，
+   两个文件都 `using FileSync.Storage` + `using FileSync.Platform.Windows.Endpoints` 时
+   `AtomicReplace` 会歧义 —— **别把「原语」和「发布助手」混成一个名字**。
+2. **别覆盖同名文件**：第一版把新用例写进了已有的 `tests/FileSync.Tests/AtomicReplaceTests.cs`
+   （那是端点原语的回归门禁），5 条既有用例被冲掉了 —— 测试数当场少了 5 条才发现。
+   已恢复原文件，新用例另起 `AtomicFileReplaceTests.cs`。
+3. **临时插桩的代价**：跑 20 轮证据时把字节数落盘（环境变量开关），**跑完必须回退**；
+   本轮回退后 `git status` 里没有任何 `TEMP-DIAG`。
+4. **PowerShell 脚本要存成 UTF-8 with BOM**：无 BOM 时 PowerShell 5.1 按 ANSI 读，
+   中文注释里的字节被误解后会把后面的 `$bs = [string][char]92` 吃掉，
+   于是 UNC 路径变成 `192.168.1.101filesync`（表现为「NAS 明明在却全红」）。
+5. **那 25 秒不是重试花的**：把退避改成 0 ms 后那条用例仍是 25 s ——
+   成本是 2500 次**持久化** checkpoint 写（每目录一次，`Flush(flushToDisk)` 约 10 ms）。
+   旧实现只跑 5 s 是因为它**提前崩了**（扫描被打断在几百个目录处）。
+   生产默认 `checkpointEvery = 64`，代价可忽略。
+
+### 37.4 用例（+12）
+
+- `AtomicFileReplaceTests`（10）：目标被短暂占用 → 最终替换成功；
+  目标一直被占用 → **在预算内**抛 `AtomicFileReplaceException`（证明有界，不是挂死）；
+  非瞬时错误不重试（源文件不存在 → 立刻抛）；预算常量有界（6 次 / 310 ms / ≤ 400 ms）；
+  瞬时故障判定按 Win32 码（5/32/33 瞬时，112/2 不瞬时）。
+- `ScanCheckpointAtomicReplaceTests`（2）：checkpoint 在目标被短暂占用时仍能发布成功；
+  一直被占用时抛的是**有类型**异常，且旧内容仍在（替换失败 ≠ 丢数据）。
+- 加固 1 条（`Checkpoint_Size_Is_Bounded_And_Sublinear_In_Directory_Count`）：见 §37.2.3。
+
+### 37.5 门禁
+
+- Build 0 warning / 0 error；
+- Test **647 项 = 635 通过 / 12 SMB 跳过 / 0 失败**（基线 635 → 647，只增不减）；
+- 真机条件（`FILESYNC_PROBE_SMB_ROOT` 指向真 NAS）**647/647 通过 / 0 跳过**；
+- 随机模型 40 种子（`FILESYNC_MODEL_SEEDS=1..40`）**40/40 绿**；
+- `dotnet format --verify-no-changes` 干净；
+- **那条 checkpoint 用例连跑 20 轮**：20/20 绿，且字节数**完全确定**
+  （small 4948~4949、large 9154~9155、比值 1.8497~1.8502；旧实现是 2270~5887 / 0.61~1.76 的噪声）。
+
+### 37.6 监督者验收（t34；本轮执行者被 429 打断，工作由监督者接手收尾）
+
+| 项 | 结果 |
+|---|---|
+| build / test / format | 0 错 0 警；**647 项 = 635 通过 / 12 跳过 / 0 失败**（+12）；format 干净 |
+| 真机条件（`FILESYNC_PROBE_SMB_ROOT`） | **647/647 通过 / 0 跳过** |
+| 那条 flake 用例 | **连跑 20 轮全绿**（旧行为下它是噪声源） |
+| **变异检验** | 把 `MaxAttempts` 改成 1（等于不重试）→ 3 条用例变红（`目标被短暂占用_最终替换成功`、`重试预算有界`、`checkpoint 仍能发布`）；还原后全绿 |
+| 边界核对 | `WindowsFileSystemEndpoint` 与 `EndpointCapabilityProbe` 的两处 `File.Move` **未被改动**；`AtomicReplace`（端点原语）与 `AtomicFileReplace`（发布助手）名字分开 |
+| 加固是否越界 | 没有：只**新增**断言（中断原因、已完成目录数 499/1999、前缀 499/1024），原有字节数断言一条没删 |
+
+执行者自查记了一件值得肯定也值得警惕的事：第一版**误覆盖**了既有的
+`tests/FileSync.Tests/AtomicReplaceTests.cs`（端点原语的回归门禁），发现测试数少了 5 条后自行恢复。
+监督者复核确认原文件已完整恢复、5 条用例仍在 —— 这是本轮唯一的实质风险动作。

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Engine.Model;
+using FileSync.Storage;
 
 namespace FileSync.Engine.State;
 
@@ -176,7 +177,7 @@ public sealed class PermanentFailureLedger
 
         var temporary = _path + ".tmp";
         File.WriteAllText(temporary, JsonSerializer.Serialize(file, JsonOptions));
-        File.Move(temporary, _path, overwrite: true);
+        AtomicFileReplace.Move(temporary, _path, overwrite: true);
     }
 
     /// <summary>

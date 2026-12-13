@@ -203,7 +203,9 @@ public static class ScanCheckpoint
             throw new IOException("扫描 checkpoint 重新读取校验失败，拒绝替换。");
         }
 
-        File.Move(tempPath, path, overwrite: true);
+        // 原子替换：目标文件被别的句柄短暂占用时（索引器/IDE/备份代理）要有界重试，
+        // 不能一撞上就让整轮扫描失败（WORKLOG §35.5.1）。
+        await AtomicFileReplace.MoveAsync(tempPath, path, overwrite: true, ct).ConfigureAwait(false);
     }
 
     /// <summary>

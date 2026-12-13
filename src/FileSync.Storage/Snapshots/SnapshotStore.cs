@@ -71,7 +71,7 @@ public sealed class SnapshotStore
         }
 
         // 发布 Snapshot 文件。manifest 此刻仍指向旧 Snapshot，旧 Snapshot 仍然可用。
-        File.Move(tempPath, finalPath, overwrite: true);
+        await AtomicFileReplace.MoveAsync(tempPath, finalPath, overwrite: true, ct).ConfigureAwait(false);
 
         var manifest = new StateManifest
         {
@@ -146,7 +146,7 @@ public sealed class SnapshotStore
             throw new IOException("状态清单重新读取校验失败，拒绝替换 manifest。");
         }
 
-        File.Move(tempPath, ManifestPath, overwrite: true);
+        await AtomicFileReplace.MoveAsync(tempPath, ManifestPath, overwrite: true, ct).ConfigureAwait(false);
         return true;
     }
 

@@ -121,7 +121,7 @@ public sealed class ScanIndexWriter : IDisposable
             _stream.Flush(flushToDisk: true);
             _stream.Dispose();
 
-            File.Move(_tempPath, _finalPath, overwrite: true);
+            AtomicFileReplace.Move(_tempPath, _finalPath, overwrite: true);
 
             _stream = new FileStream(
                 _finalPath,
@@ -299,7 +299,7 @@ public sealed class ScanIndexWriter : IDisposable
         if (!_resumable)
         {
             // 发布：临时索引改名成正式索引（可续扫模式下它已经在最终位置上了）。
-            File.Move(_tempPath, _finalPath, overwrite: true);
+            AtomicFileReplace.Move(_tempPath, _finalPath, overwrite: true);
         }
 
         _completed = true;

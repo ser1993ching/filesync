@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Hashing;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
+using FileSync.Storage;
 using FileSync.Storage.Index;
 
 namespace FileSync.Engine.Scan;
@@ -477,7 +478,7 @@ internal static class ScanIndexStreamWriter
             throw new IOException($"归并出的扫描索引校验失败：{path}（期望 {count} 条）。", ex);
         }
 
-        File.Move(tempPath, path, overwrite: true);
+        await AtomicFileReplace.MoveAsync(tempPath, path, overwrite: true, ct).ConfigureAwait(false);
         return count;
     }
 

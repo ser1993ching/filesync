@@ -215,7 +215,7 @@ public static class ScanIndexSegmentMerger
                 throw new IOException($"归并出的扫描索引校验失败：{outputPath}（期望 {count} 条）。");
             }
 
-            File.Move(tempPath, outputPath, overwrite: true);
+            await AtomicFileReplace.MoveAsync(tempPath, outputPath, overwrite: true, ct).ConfigureAwait(false);
         }
         finally
         {

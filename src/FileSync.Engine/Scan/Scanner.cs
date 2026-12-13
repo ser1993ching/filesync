@@ -4,6 +4,7 @@ using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.Tasks;
 using FileSync.Engine.Model;
+using FileSync.Storage;
 using FileSync.Storage.Index;
 
 namespace FileSync.Engine.Scan;
@@ -1219,7 +1220,7 @@ public sealed class Scanner
                 _scanner._options.NameComparison,
                 ct).ConfigureAwait(false);
 
-            File.Move(mergedPath, _indexPath, overwrite: true);
+            await AtomicFileReplace.MoveAsync(mergedPath, _indexPath, overwrite: true, ct).ConfigureAwait(false);
 
             DiscardedEntryCount += merge.DiscardedEntryCount;
             _state.ObservedEntryCount = count;
