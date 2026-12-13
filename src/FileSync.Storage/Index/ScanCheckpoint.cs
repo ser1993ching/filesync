@@ -211,7 +211,13 @@ public static class ScanCheckpoint
                 return null;
             }
 
-            if (string.IsNullOrEmpty(data.EndpointId) || string.IsNullOrEmpty(data.ScannerVersion))
+            // 只拒绝「无法据此续扫」的 checkpoint。
+            //
+            // 不要在这里强求 ScannerVersion 非空：实现端自己写出的 checkpoint 由实现端决定要不要带，
+            // 读端拿不认识的字段值就作废，会让「同一个版本写、同一个版本读」都不成立。
+            // 真正的版本一致性校验在 Scanner 里做（ScannerVersion 不匹配 → 不复用）。
+            // EndpointId 为空则无法判断是哪个端点，属于不可用。
+            if (string.IsNullOrEmpty(data.EndpointId))
             {
                 SafeDelete(path);
                 return null;

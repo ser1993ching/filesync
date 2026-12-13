@@ -38,8 +38,19 @@ internal sealed class ScanResumePlan
     /// <summary>
     /// 旧 epoch 里被中断的那个目录（栈顶帧）：它的子项只写了一部分，
     /// 续扫时必须**整个重列**，之前的残留记录在合并时会被新记录覆盖。
+    ///
+    /// 为空表示上一轮「跑完了但有失败目录」（而不是被中断）：
+    /// 这种情况下没有半成品旧记录，旧段是完整可信的前缀，不需要裁切。
     /// </summary>
     public RelativePath? InterruptedDirectory { get; init; }
+
+    /// <summary>
+    /// 上一轮枚举失败、需要本轮补扫的目录（按前序遍历序，有界）。
+    ///
+    /// 它们是真正的「未完成目录清单」：本轮只要把它们枚举成功，扫描就能转成 `IsComplete = true`
+    /// （而不是像被中断目录那样「整个重列」）。
+    /// </summary>
+    public IReadOnlyList<RelativePath> RetryDirectories { get; init; } = [];
 
     /// <summary>
     /// 旧 epoch 已完成子树里的观察计数基数（条目/文件/目录/字节）。
@@ -86,4 +97,18 @@ internal sealed class ScanResumePlan
 
     /// <summary>已复用（= 不再重新枚举）的条目数基数。</summary>
     public long ReusedEntryCount => FileCount + DirectoryCount;
+
+    /// <summary>该目录是否是上一轮失败、本轮必须补扫的目录。</summary>
+    public bool IsRetryDirectory(RelativePath directory)
+    {
+        foreach (var candidate in RetryDirectories)
+        {
+            if (candidate == directory)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

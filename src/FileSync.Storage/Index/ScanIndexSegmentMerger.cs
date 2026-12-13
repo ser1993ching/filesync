@@ -390,15 +390,54 @@ public static class ScanIndexSegmentMerger
 
         public ScanEntry? Current { get; private set; }
 
+        /// <summary>读取末尾 <paramref name="count"/> 字节（不移动主读位置）。</summary>
+        private async Task<byte[]> ReadTailAsync(int count, CancellationToken ct)
+        {
+            var buffer = new byte[count];
+            var position = _stream.Position;
+            _stream.Position = _stream.Length - count;
+
+            try
+            {
+                await _stream.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _stream.Position = position;
+            }
+
+            return buffer;
+        }
+
+        /// <summary>尾巴是否是指定类型的结束尾巴（魔数完全匹配）。</summary>
+        private static bool IsFooter(byte[] tail, int footerLength, ReadOnlySpan<byte> magic) =>
+            tail.Length >= footerLength
+            && tail.AsSpan(tail.Length - magic.Length).SequenceEqual(magic);
+
         public async Task AdvanceAsync(CancellationToken ct)
         {
             Current = null;
 
             // 记录区结束于「结束尾」：完成尾或部分尾，两者都不能被当成记录。
+            //
+            // 两个尾长度不同（完成尾 20 B、部分尾 16 B），只靠长度判会漏：
+            // 16..19 字节的尾巴会被错误地当成长度字段去解析，读出垃圾长度。
+            // 因此按尾魔数精确判定，只剩「魔数完全对不上的半截尾」才用长度兜底。
             var remaining = _stream.Length - _stream.Position;
-            if (remaining <= ScanIndexFormat.PartialFooterLength)
+            if (remaining <= 0)
             {
                 return;
+            }
+
+            if (remaining <= ScanIndexFormat.CompleteFooterLength)
+            {
+                var tail = await ReadTailAsync((int)remaining, ct).ConfigureAwait(false);
+
+                if (IsFooter(tail, ScanIndexFormat.PartialFooterLength, ScanIndexFormat.PartialMagic)
+                    || IsFooter(tail, ScanIndexFormat.CompleteFooterLength, ScanIndexFormat.EndMagic))
+                {
+                    return;
+                }
             }
 
             await _stream.ReadExactlyAsync(_lengthBuffer, ct).ConfigureAwait(false);

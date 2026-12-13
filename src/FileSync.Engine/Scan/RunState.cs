@@ -39,7 +39,12 @@ internal sealed class RunState
         }
 
         // 旧 epoch 里就不完整的部分必须继续算作不完整：复用的观察不能「洗白」。
-        IsComplete = !resumePlan.HasSkippedPaths && resumePlan.FailedDirectoryCount == 0;
+        //
+        // 例外：上一轮的失败目录会由本轮**重新枚举**（RetryDirectories）。
+        // 它们本轮是重新观察、不是复用的旧观察，所以只要本轮枚举成功，就可以重新评作完整。
+        // 不复用旧值的关键在于不能「利用旧的失败清单把本轮也判成失败」。
+        // HasSkippedPaths 则相反：跳过的路径（联接/符号链接）本轮仍然会被跳过，必须承接。
+        IsComplete = !resumePlan.HasSkippedPaths;
 
         foreach (var item in resumePlan.FailedDirectories)
         {
@@ -160,18 +165,42 @@ internal sealed class RunState
         }
     }
 
-    /// <summary>一个目录的全部子项与子树都已写入索引。</summary>
-    public void OnDirectoryCompleted(RelativePath directory)
+    /// <summary>
+    /// 一个目录的全部子项与子树都已写入索引。
+    ///
+    /// 已完成目录清单必须是**前序遍历序**（续扫靠它判定「哪段子树连续覆盖」），
+    /// 但出栈顺序是**后序**（子目录先出栈、父目录后出栈）。
+    /// 因此这里按路径序插到正确位置，而不是简单追加：否则前缀会变成
+    /// <c>[a/b, a, ]</c> 这种后序串，续扫时会被判成「前缀不有序」而整轮重扫。
+    /// </summary>
+    public void OnDirectoryCompleted(RelativePath directory, StringComparison comparison)
     {
         CompletedCount++;
         RewalkedDirectoryCount++;
 
         // 内存里的前缀也必须是有界的（与 checkpoint 同口径）：
         // 超出容量就丢掉，后续目录不再参与「整棵子树跳过」。
-        if (_completedDirectories.Count < _prefixCapacity)
+        if (_completedDirectories.Count >= _prefixCapacity)
         {
-            _completedDirectories.Add(directory.Value);
+            return;
         }
+
+        _completedDirectories.Add(directory.Value);
+
+        // 插到第一个比它大的项之前（保持严格递增）。插入位置从后往前找：
+        // 前缀本身很短（有界），并且实际插入位置总在末尾附近，代价可以忽略。
+        var index = _completedDirectories.Count - 1;
+        while (index > 0
+            && PathOrder.Compare(
+                RelativePath.Parse(_completedDirectories[index - 1]),
+                directory,
+                comparison) > 0)
+        {
+            _completedDirectories[index] = _completedDirectories[index - 1];
+            index--;
+        }
+
+        _completedDirectories[index] = directory.Value;
     }
 
     public void OnDirectoryFailure(RelativePath directory, EndpointErrorKind kind)

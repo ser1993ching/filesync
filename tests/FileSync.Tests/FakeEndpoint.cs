@@ -194,6 +194,11 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         lock (EnumerationCounts)
         {
             EnumerationCounts.Clear();
+
+            // 序号也必须一起重置：FailEnumerationAtDirectory 是按「累计枚举到的第 N 个目录」判定的，
+            // 只清字典会让序号继续往上走，于是「扫到第 4 个目录失败」在续扫时还会在第 N+4 个目录上再炸一次，
+            // 续扫永远跑不到完整。
+            _directoryEnumerations = 0;
         }
     }
 
