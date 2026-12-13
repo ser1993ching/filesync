@@ -30,18 +30,72 @@ namespace FileSync.Storage.Index;
 ///   int32  operationIdByteCount
 ///   bytes  operationId   (UTF-8)
 /// </code>
-/// </summary>
+///
+/// 版本演进（T1.8 扫描 checkpoint 续扫）：
+/// <list type="bullet">
+/// <item>v1：严格前序遍历序的单文件索引，只有「完成并校验」一种形态。</item>
+/// <item>v2：记录编码与 v1 完全一致，只多出一个**可续扫索引头**与**部分索引尾**，
+/// 用来表达「扫描尚未结束、磁盘上只有前 N 条观察」这一中间状态
+/// （v3 低内存存储与扫描架构 §3「扫描结果以小批次写入磁盘临时索引，最终完成且校验后再作为
+/// 该 ScanEpoch 的有效观察结果」）。</item>
+/// </list>
+///
+/// v2 的可续扫文件头（紧跟 v1 头之后；v1 头字节布局不变，因此 v1 读取路径原样可用）：
+/// <code>
+/// int32  resumableMagic     0x52435358（"RCSX" 小端）
+/// int32  resumableVersion   1
+/// int64  baseEntryCount     续扫前已提交的条目数（合并时作为记录数校验）
+/// int32  scannerVersionByteCount
+/// bytes  scannerVersion     (UTF-8)
+/// int32  nameComparisonByteCount
+/// bytes  nameComparison     (UTF-8, StringComparison 名称)
+/// </code>
+/// 文件尾有两种形态，按魔数区分（两者都参与校验和之外的独立读取）：
+/// <code>
+/// 完成尾（v1/v2 通用）： int64 entryCount | uint crc32 | "FSIDXEND"
+/// 部分尾（仅 v2）：      int64 entryCount | int32 status | "FSIDXPRT"
+/// </code>
+/// 部分尾没有校验和：它表达的是「前面这些记录是已经刷盘的观察，不是有效结果」，
+/// 任何完整读取都必须经过完成尾的校验和验证。
 /// </summary>
 public static class ScanIndexFormat
 {
-    /// <summary>当前格式版本。</summary>
-    public const int CurrentVersion = 1;
+    /// <summary>
+    /// 当前格式版本。
+    ///
+    /// v2 = 可续扫格式（v1 索引仍然可读，读取端按文件头版本分派）。
+    /// </summary>
+    public const int CurrentVersion = 2;
 
     /// <summary>文件头魔数（8 字节）。</summary>
     public static ReadOnlySpan<byte> FileMagic => "FSIDX\0\0\0"u8;
 
     /// <summary>文件尾魔数（8 字节）。</summary>
     public static ReadOnlySpan<byte> EndMagic => "FSIDXEND"u8;
+
+    /// <summary>可续扫索引头的魔数（4 字节，小端 int32 0x52435358）。</summary>
+    public static ReadOnlySpan<byte> ResumableMagic => "RCSX"u8;
+
+    /// <summary>可续扫索引头的版本。</summary>
+    public const int ResumableVersion = 1;
+
+    /// <summary>部分索引尾的魔数（8 字节）：表示「扫描尚未结束，记录只是已刷盘的观察」。</summary>
+    public static ReadOnlySpan<byte> PartialMagic => "FSIDXPRT"u8;
+
+    /// <summary>部分索引尾的状态值：扫描被取消（可续扫）。</summary>
+    public const int PartialStatusCancelled = 1;
+
+    /// <summary>部分索引尾的状态值：扫描因异常中断（可续扫）。</summary>
+    public const int PartialStatusFailed = 2;
+
+    /// <summary>部分索引尾的状态值：已续扫完成、正在归并（临时中间态）。</summary>
+    public const int PartialStatusSealed = 3;
+
+    /// <summary>部分索引尾长度：int64 entryCount + int32 status + 8 字节魔数。</summary>
+    public const int PartialFooterLength = sizeof(long) + sizeof(int) + 8;
+
+    /// <summary>完成尾长度：int64 entryCount + uint crc32 + 8 字节魔数。</summary>
+    public const int CompleteFooterLength = sizeof(long) + sizeof(uint) + 8;
 
     /// <summary>单条记录的最大长度上限，防止损坏文件引发巨量分配。</summary>
     public const int MaxRecordLength = 64 * 1024;
@@ -227,6 +281,33 @@ public static class ScanIndexFormat
 
         return position;
     }
+
+    /// <summary>
+    /// 字符串枚举在磁盘上的稳定名称。不能直接写 (int) 枚举值：
+    /// 枚举顺序会随重构变化，而磁盘格式必须跨版本稳定可读。
+    /// </summary>
+    public static string ToWireName(StringComparison comparison) => comparison switch
+    {
+        StringComparison.CurrentCulture => "CurrentCulture",
+        StringComparison.CurrentCultureIgnoreCase => "CurrentCultureIgnoreCase",
+        StringComparison.InvariantCulture => "InvariantCulture",
+        StringComparison.InvariantCultureIgnoreCase => "InvariantCultureIgnoreCase",
+        StringComparison.Ordinal => "Ordinal",
+        StringComparison.OrdinalIgnoreCase => "OrdinalIgnoreCase",
+        _ => "OrdinalIgnoreCase",
+    };
+
+    /// <summary>把磁盘上的名称还原成比较规则；无法识别返回 null（调用方按「不匹配」处理）。</summary>
+    public static StringComparison? FromWireName(string? name) => name switch
+    {
+        "CurrentCulture" => StringComparison.CurrentCulture,
+        "CurrentCultureIgnoreCase" => StringComparison.CurrentCultureIgnoreCase,
+        "InvariantCulture" => StringComparison.InvariantCulture,
+        "InvariantCultureIgnoreCase" => StringComparison.InvariantCultureIgnoreCase,
+        "Ordinal" => StringComparison.Ordinal,
+        "OrdinalIgnoreCase" => StringComparison.OrdinalIgnoreCase,
+        _ => null,
+    };
 
     /// <summary>编码一条记录所需的最大字节数（含长度前缀）。</summary>
     public static int MaxEncodedSize(ScanEntry entry)

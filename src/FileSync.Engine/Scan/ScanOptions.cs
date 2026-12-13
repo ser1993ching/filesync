@@ -40,4 +40,28 @@ public sealed record ScanOptions
 
     /// <summary>扫描器版本，写入 ScanEpoch 以便追溯。</summary>
     public string ScannerVersion { get; init; } = "1.0";
+
+    /// <summary>
+    /// 是否启用扫描 checkpoint 续扫（T1.8）。默认开启。
+    ///
+    /// 关闭后每轮都是完整全量扫描，也不会读写任何 checkpoint 文件。
+    /// 注意：无论开关如何，扫描中断都**不能**证明删除（v3 低内存存储与扫描架构 §3），
+    /// 这个开关只影响「能不能复用上次已看过的子树」。
+    /// </summary>
+    public bool ResumeEnabled { get; init; } = true;
+
+    /// <summary>
+    /// 每完成多少个目录做一次持久化 checkpoint（索引 Flush(flushToDisk) + checkpoint 原子写入）。
+    /// 默认 64；必须 ≥ 1。
+    ///
+    /// 这个值决定「崩溃后最多丢掉多少个目录的观察」：越小越安全，代价是更多刷盘。
+    /// </summary>
+    public int CheckpointEveryDirectories { get; init; } = 64;
+
+    /// <summary>
+    /// checkpoint 里保存的「已完成目录前缀」容量上限（有界）。
+    /// checkpoint 不得随文件数增长（v3 低内存存储与扫描架构 §1），
+    /// 因此只保留连续覆盖的最长一段前缀；超过上限之后的目录不参与「整棵子树跳过」。
+    /// </summary>
+    public int MaxCompletedDirectoriesInCheckpoint { get; init; } = 1024;
 }
