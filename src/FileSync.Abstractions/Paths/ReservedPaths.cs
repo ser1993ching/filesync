@@ -46,4 +46,19 @@ public static class ReservedPaths
 
         return fileName + ConflictSuffixFormat.Replace("{side}", side, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// 构造第 <paramref name="ordinal"/> 代冲突副本的文件名。
+    ///
+    /// 同一路径可能连续发生多次冲突（用户改了一次、同步完又改一次）：
+    /// 固定名字会让第二次冲突永远撞上第一份副本，那一项就再也执行不成功，
+    /// 表现为「计划里一直挂着一条失败项」。序号让每一份副本都有自己的位置。
+    /// </summary>
+    public static string ConflictFileName(string fileName, string side, int ordinal)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(ordinal, 1);
+
+        var baseName = ConflictFileName(fileName, side);
+        return ordinal == 1 ? baseName : baseName + "-" + ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
 }

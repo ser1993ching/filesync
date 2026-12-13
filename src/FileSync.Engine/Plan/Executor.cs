@@ -764,6 +764,15 @@ public sealed class Executor
         };
     }
 
+    /// <summary>同一路径最多保留的冲突副本代数（超过就报失败，交人工处理，绝不覆盖旧副本）。</summary>
+    private const int MaxConflictCopyOrdinal = 64;
+
+    /// <summary>把名字放到指定路径的同目录下。</summary>
+    private static RelativePath SiblingPath(RelativePath path, string name) =>
+        path.Parent.IsRoot
+            ? RelativePath.Parse(name)
+            : RelativePath.Parse(path.Parent.Value + RelativePath.Separator + name);
+
     /// <summary>
     /// KeepBoth：目标端的旧文件先改名为冲突副本，再把源端内容写到正式路径。
     /// 两个版本都保留（规范 §5 KeepBoth 语义）。
@@ -803,10 +812,19 @@ public sealed class Executor
 
         if (existing is not null)
         {
-            var conflictExisting = await target.GetMetadataAsync(conflictPath, ct).ConfigureAwait(false);
-            if (conflictExisting is not null)
+            // 冲突副本的位置必须唯一：同一路径反复冲突时，第一份副本还躺在原地，
+            // 固定名字会让后面的项永远失败（计划里一直挂着一条失败项）。
+            // 这里按序号换一个名字，序号从 1 开始，与原命名完全兼容。
+            var ordinal = 1;
+            while (await target.GetMetadataAsync(conflictPath, ct).ConfigureAwait(false) is not null)
             {
-                return Failed(item, EndpointErrorKind.PermanentIo, $"冲突副本已存在：{conflictPath}");
+                ordinal++;
+                if (ordinal > MaxConflictCopyOrdinal)
+                {
+                    return Failed(item, EndpointErrorKind.PermanentIo, $"冲突副本位已达上限：{conflictPath}");
+                }
+
+                conflictPath = SiblingPath(item.RelativePath, ReservedPaths.ConflictFileName(item.RelativePath.Name, side, ordinal));
             }
 
             var moved = await target.MoveAsync(item.RelativePath, conflictPath, replaceExisting: false, ct).ConfigureAwait(false);
