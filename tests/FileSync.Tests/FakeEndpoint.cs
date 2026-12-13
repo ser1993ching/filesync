@@ -151,6 +151,86 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// <summary>最近一次提交的旧版本回收位置。</summary>
     public string? LastRecyclePath { get; private set; }
 
+    // ---------------------------------------------------------------- 枚举计量
+
+    /// <summary>
+    /// 每个目录被枚举的次数（键为端点内相对路径，根目录为空串）。
+    ///
+    /// 用于「续扫不得重复枚举已完成子树」这类断言：计量必须真实反映
+    /// <see cref="EnumerateAsync"/> 被调用的次数，而不是扫描器自报的数字。
+    /// </summary>
+    public Dictionary<string, int> EnumerationCounts { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>目录枚举的总次数（所有目录累加）。</summary>
+    public int TotalDirectoriesEnumerated
+    {
+        get
+        {
+            lock (EnumerationCounts)
+            {
+                var total = 0;
+                foreach (var count in EnumerationCounts.Values)
+                {
+                    total += count;
+                }
+
+                return total;
+            }
+        }
+    }
+
+    /// <summary>某个目录被枚举的次数；未枚举过返回 0。</summary>
+    public int EnumerationCountOf(string relativePath)
+    {
+        lock (EnumerationCounts)
+        {
+            return EnumerationCounts.TryGetValue(Normalize(relativePath), out var count) ? count : 0;
+        }
+    }
+
+    /// <summary>清空枚举计量（用于「同一端点实例上分阶段断言」）。</summary>
+    public void ResetEnumerationCounts()
+    {
+        lock (EnumerationCounts)
+        {
+            EnumerationCounts.Clear();
+        }
+    }
+
+    /// <summary>
+    /// 枚举到第 N 个目录时抛错（从 1 开始计，含根目录），用于精确模拟「扫到一半崩溃/断线」。
+    /// 计数跨调用累加，因此同一次扫描内第二次枚举同一目录也会计数。
+    /// 异常在产出任何条目之前抛出，避免半途截断造成的条目顺序不确定。
+    /// </summary>
+    public int? FailEnumerationAtDirectory { get; set; }
+
+    /// <summary>枚举到第 N 个目录时抛出的异常（配合 <see cref="FailEnumerationAtDirectory"/>）。</summary>
+    public Exception? EnumerationAtDirectoryFailure { get; set; }
+
+    /// <summary>每枚举一个目录回调一次（参数为累计枚举到的目录序号，从 1 开始）。</summary>
+    public Action<int>? OnDirectoryEnumerated { get; set; }
+
+    private int _directoryEnumerations;
+
+    private void RecordEnumeration(RelativePath directory)
+    {
+        int ordinal;
+        lock (EnumerationCounts)
+        {
+            var key = Key(directory);
+            EnumerationCounts.TryGetValue(key, out var count);
+            EnumerationCounts[key] = count + 1;
+            ordinal = ++_directoryEnumerations;
+        }
+
+        if (FailEnumerationAtDirectory is { } limit && ordinal >= limit)
+        {
+            throw EnumerationAtDirectoryFailure ?? new IOException($"枚举第 {ordinal} 个目录时失败（注入）。");
+        }
+
+        OnDirectoryEnumerated?.Invoke(ordinal);
+    }
+
     /// <summary>回收区根目录（与端点同卷的任务数据目录）。</summary>
     public string RecycleRootPath { get; set; } = "/fake-state/recycle";
 
@@ -270,6 +350,8 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         RelativePath directory,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
+        RecordEnumeration(directory);
+
         var prefix = Key(directory);
         if (EnumerationFailureFor is { } failureSelector)
         {
