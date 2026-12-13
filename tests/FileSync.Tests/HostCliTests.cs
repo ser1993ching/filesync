@@ -445,6 +445,43 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void doctor_带probe输出能力表_结论是允许降级拒绝三档()
+    {
+        var result = Run("doctor", "--probe", _rootA);
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+        Assert.Contains("能力 → 行为表", result.Output, StringComparison.Ordinal);
+        Assert.Contains("RecycleEmptyDirectory", result.Output, StringComparison.Ordinal);
+        Assert.Contains("Allowed", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void doctor_probe的json输出每种行为一行()
+    {
+        var result = Run("--json", "doctor", "--probe", _rootA);
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+
+        var rows = JsonNode.Parse(result.Output)!["result"]!["capabilities"]!.AsArray();
+        Assert.True(rows.Count >= 11, $"能力表行数过少：{rows.Count}");
+
+        foreach (var row in rows)
+        {
+            Assert.False(string.IsNullOrEmpty(row!["behavior"]!.GetValue<string>()));
+            Assert.Contains(
+                row["verdict"]!.GetValue<string>(),
+                new[] { "Allowed", "Degraded", "Refused" },
+                StringComparer.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void doctor_未知选项_返回2()
+    {
+        Assert.Equal(ExitCodes.UsageError, Run("doctor", "--wat").Code);
+    }
+
+    [Fact]
     public void 预览与执行必须二选一()
     {
         Run(

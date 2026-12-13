@@ -1,7 +1,9 @@
 using System.Reflection;
 using System.Text.Json.Nodes;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Host.Commands;
 using FileSync.Platform.Windows;
+using FileSync.Platform.Windows.Endpoints;
 
 namespace FileSync.Host;
 
@@ -83,7 +85,7 @@ public static class CommandLine
                 return ExitCodes.Success;
 
             case "doctor":
-                return Doctor(output, error, json);
+                return Doctor(output, error, json, globalOptions.DataRoot!, tokens);
 
             case "--help":
             case "-h":
@@ -149,21 +151,56 @@ public static class CommandLine
         };
     }
 
-    private static int Doctor(TextWriter output, TextWriter error, bool json)
+    private static int Doctor(TextWriter output, TextWriter error, bool json, string dataRoot, string[] tokens)
     {
+        string? probeRoot = null;
+
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            switch (tokens[i])
+            {
+                case "--probe" when i + 1 < tokens.Length:
+                    probeRoot = tokens[++i];
+                    break;
+
+                default:
+                    error.WriteLine($"错误[{ExitCodes.CodeName(ExitCodes.UsageError)}]：doctor 不支持选项 '{tokens[i]}'（可用：--probe <目录>）");
+                    return ExitCodes.UsageError;
+            }
+        }
+
         var targetFramework = TargetFramework();
+
+        JsonArray? policyRows = null;
+        string? probeError = null;
+
+        if (probeRoot is not null)
+        {
+            policyRows = DescribeCapabilityPolicy(probeRoot, dataRoot, out probeError);
+        }
+
+        if (policyRows is null && probeError is not null)
+        {
+            error.WriteLine($"错误[{ExitCodes.CodeName(ExitCodes.EndpointUnavailable)}]：{probeError}");
+            return ExitCodes.EndpointUnavailable;
+        }
 
         if (json)
         {
-            output.WriteLine(JsonEnvelope.Success(
-                "doctor",
-                new JsonObject
-                {
-                    ["platform"] = WindowsPlatform.PlatformDescription,
-                    ["runtime"] = WindowsPlatform.RuntimeVersion,
-                    ["targetFramework"] = targetFramework,
-                    ["modules"] = JsonEnvelope.ToArray(ModuleNames),
-                }));
+            var result = new JsonObject
+            {
+                ["platform"] = WindowsPlatform.PlatformDescription,
+                ["runtime"] = WindowsPlatform.RuntimeVersion,
+                ["targetFramework"] = targetFramework,
+                ["modules"] = JsonEnvelope.ToArray(ModuleNames),
+            };
+
+            if (policyRows is not null)
+            {
+                result["capabilities"] = policyRows;
+            }
+
+            output.WriteLine(JsonEnvelope.Success("doctor", result));
             return ExitCodes.Success;
         }
 
@@ -171,7 +208,78 @@ public static class CommandLine
         output.WriteLine($"运行时: .NET {WindowsPlatform.RuntimeVersion}");
         output.WriteLine($"目标框架: {targetFramework}");
         output.WriteLine($"模块: {string.Join(", ", ModuleNames)}");
+
+        if (policyRows is not null)
+        {
+            WriteCapabilityPolicy(output, probeRoot!, policyRows);
+        }
+
         return ExitCodes.Success;
+    }
+
+    /// <summary>
+    /// 探测一个路径并把「能力 → 允许/降级/拒绝」表算出来（T2.1）。
+    ///
+    /// 探测会在该路径下写临时文件并删掉（现有探针的契约），所以它是**显式选项**，不默认执行。
+    /// 任务数据目录取 <c>&lt;data-root&gt;/probe</c>：真实任务的数据目录也落在同卷，
+    /// 用空值会让回收区相关结论失真（全部显示为拒绝）。
+    /// </summary>
+    private static JsonArray? DescribeCapabilityPolicy(string probeRoot, string dataRoot, out string? error)
+    {
+        error = null;
+
+        try
+        {
+            var stateRoot = Path.Combine(dataRoot, "probe");
+            var endpoint = WindowsFileSystemEndpoint.CreateProbed(
+                probeRoot,
+                resolveFileIds: false,
+                stateRootPath: stateRoot);
+
+            var policy = new CapabilityPolicy(endpoint.Descriptor);
+            var rows = new JsonArray();
+
+            foreach (var decision in policy.Describe())
+            {
+                rows.Add(new JsonObject
+                {
+                    ["behavior"] = decision.Behavior.ToString(),
+                    ["verdict"] = decision.Verdict.ToString(),
+                    ["missing"] = decision.Missing.ToString(),
+                    ["reason"] = decision.Reason,
+                });
+            }
+
+            return rows;
+        }
+        catch (EndpointException ex)
+        {
+            error = $"能力探测失败：{ex.Message}";
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            error = $"能力探测失败：{ex.Message}";
+            return null;
+        }
+    }
+
+    private static void WriteCapabilityPolicy(TextWriter output, string probeRoot, JsonArray rows)
+    {
+        output.WriteLine();
+        output.WriteLine($"能力 → 行为表（{probeRoot}）：");
+        output.WriteLine("  行为  结论  说明");
+
+        foreach (var row in rows)
+        {
+            var behavior = row!["behavior"]!.GetValue<string>();
+            var verdict = row["verdict"]!.GetValue<string>();
+            var reason = row["reason"]!.GetValue<string>();
+            output.WriteLine($"  {behavior}  {verdict}  {reason}");
+        }
+
+        output.WriteLine();
+        output.WriteLine("  结论含义：Allowed = 按最强语义做；Degraded = 只能弱语义且不得对外宣称强语义；Refused = 不做。");
     }
 
     /// <summary>
@@ -266,7 +374,7 @@ public static class CommandLine
         writer.WriteLine("  sync        --task-id <id> --preview | --run");
         writer.WriteLine("  status      --task-id <id>");
         writer.WriteLine("  recover     --task-id <id>");
-        writer.WriteLine("  doctor      显示运行环境自检信息");
+        writer.WriteLine("  doctor      [--probe <目录>]  环境自检；带 --probe 时额外输出「能力 → 允许/降级/拒绝」表");
         writer.WriteLine("  version     显示版本号");
         writer.WriteLine("  help        显示本帮助");
         writer.WriteLine();

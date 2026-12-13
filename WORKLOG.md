@@ -12,11 +12,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
   T1.13 Host CLI 完整化），G1 六项全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
-- 下一步：**阶段 2（NAS 双向）**，按 `docs/任务计划.md` 的依赖顺序先做 X 轨道（X1 / X2，结论决定 T2.1 降级表）。
+- 阶段 2 **已开工**：T2.1（能力 → 行为判定表）✅ 见 §29；其余任务卡硬件（X1 管理员 USN 复跑、X2 真实 NAS 探测）。
+  下一步：X 轨道（X1 / X2）出结论 → T2.2 SMB 实机集成。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **527 项**（520 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **543 项**（536 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：阶段 1 已出闸（G1 通过），下一步阶段 2 的 X 轨道
@@ -54,9 +55,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 12. **修复一个引擎健壮性缺陷（非新任务）**：`TemporaryFileCleaner.WalkAsync` 对子目录枚举失败没兜底，
     ACL 拒绝子目录会把整轮同步带崩（退出码 6）；现按**与扫描器同口径**降级（子目录记一笔继续、根目录仍抛端点不可用），
     报告新增 `UnreadableDirectoryCount` / `UnreadableDirectories` / `IsScanComplete`。详见 WORKLOG §27。
-13. **G1 阶段 1 出口门禁 ✅（本会话）**：六条数据安全不变量逐条对到自动化用例（不是按名字猜），
+13. **T2.1 ✅（能力 → 行为判定表）**：`CapabilityPolicy` 给出 `Allowed / Degraded / Refused` 三档结论，
+    覆盖写、覆盖、回收、目录回收、持久化宣称、文件 ID、增量扫描、变化通知、多客户端九类行为；
+    `doctor --probe <目录>` 直接打印这张表（文本 + `--json`）。详见 §29。
+14. **G1 阶段 1 出口门禁 ✅（本会话）**：六条数据安全不变量逐条对到自动化用例（不是按名字猜），
     审计发现唯一缺口是「源文件内容未被意外修改」只有间接覆盖 → 补了 1 条真 NTFS 逐字节用例。详见 WORKLOG §28。
-14. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
+15. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
 
 最新本地门禁：**527 项测试**，520 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
@@ -1261,3 +1265,74 @@ G1 最后一条要求「数据安全不变量六条有自动化核对」。**只
 
 Test **527 项 = 520 通过 / 7 SMB 跳过 / 0 失败**；Build 0 warning / 0 error；
 `dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
+
+## 29. 2026-12-13：T2.1 端点能力 → 行为判定表（阶段 2 开工）
+
+> 阶段 2 的其余任务都卡硬件（X2 真实 NAS 探测、T2.2 实机集成），
+> 但 T2.1「能力分支与降级策略表」是纯本地的，先做。
+
+### 29.1 为什么要这一层
+
+能力分支原来是散在调用点的 `HasFlag` 判断：执行器判目录删除、回收区判目录语义、
+端点原语判原子替换……后果有两个：
+
+1. 同一个能力缺失，不同地方可能给出不同结论（§27 那个清理器缺陷就是同类问题的一个实例）；
+2. 没人能回答「**这台 NAS 上到底哪些动作会被降级、哪些会被拒绝**」——而这正是阶段 2 要交付给用户的东西。
+
+### 29.2 判定表（`src/FileSync.Abstractions/Endpoints/CapabilityPolicy.cs`）
+
+三档结论：`Allowed`（按最强语义做）/ `Degraded`（只能弱语义，且**不得对外宣称强语义**）/ `Refused`（不做）。
+
+| 行为 | 缺什么能力时 | 结论 |
+|---|---|---|
+| `Write` | 端点是只读 | **Refused** |
+| `CreateFile` | `AtomicCreate` | Degraded（临时文件 + 不覆盖重命名，提交前复核目标不存在） |
+| `OverwriteExistingFile` | `AtomicReplace` | Degraded（旧版先进回收区再提交） |
+| `OverwriteExistingFile` | `AtomicReplace` **且**无回收区 | **Refused**（旧版本无处可去 = 不可恢复的覆盖） |
+| `RecycleFile` | 没有回收区（无任务数据目录） | **Refused**（不得直接 delete 冒充可恢复删除） |
+| `RecycleEmptyDirectory` | `EmptyDirectoryRecycle` | **Refused**（明确禁止用递归删除降级） |
+| `ClaimDurability` | `DurableFlush` | Degraded（仍然 Flush，但不宣称已落盘） |
+| `TrustFileIdentity` | `StableFileId` | Degraded（退回完整指纹比较） |
+| `TrustFileIdentityAcrossRestart` | `PersistentFileId` | Degraded（重启后不得用 ID 判重命名） |
+| `IncrementalScan` | `UsnJournal` | Degraded（只能全量扫描） |
+| `TrustChangeNotifications` | `ChangeNotification` | Degraded（只能靠周期对账） |
+| `MultiClientLease` | `ReliableLease` | **Refused**（强制单客户端并告知用户） |
+
+能力全无（`EndpointCapabilities.None`，即未探测/探测失败）时结论等于「最保守的实机」：
+写允许、单步全部降级、**所有破坏性动作与多客户端全部拒绝** —— 有用例钉住这一整组。
+
+### 29.3 接线（只改判定来源，不改行为）
+
+| 调用点 | 改动 |
+|---|---|
+| `Executor.ExecuteDeleteDirectoryAsync` | `HasFlag(EmptyDirectoryRecycle)` → `policy.Evaluate(RecycleEmptyDirectory)`，拒绝时消息带上具体原因 |
+| `RecycleArea.SupportsEmptyDirectoryRecycle` | 同上 |
+| `doctor --probe <目录>` | 新增：探测 + 打印整张表（文本与 `--json` 两种），`result.capabilities` 每条含 `behavior / verdict / missing / reason` |
+
+**故意没有接的一处**：`WindowsFileSystemEndpoint.MoveAsync` 仍然自己读 `AtomicReplace`。
+那是**原语层**选择「调不调 ReplaceFile」，不是策略决策；让它去问策略层等于把策略塞进原语，
+反而会让「端点能力」和「sink 实现」互相依赖。
+
+`doctor --probe` 需要在该路径下写临时文件（现有探针契约：写完删掉），所以它是**显式选项**；
+任务数据目录取 `<data-root>/probe`，否则「回收区是否存在」会被误判成全部拒绝。
+
+### 29.4 本机实测（`doctor --probe`）
+
+```
+Write Allowed / CreateFile Allowed / OverwriteExistingFile Allowed / RecycleFile Allowed
+RecycleEmptyDirectory Allowed / ClaimDurability Degraded / TrustFileIdentity Allowed
+TrustFileIdentityAcrossRestart Degraded / IncrementalScan Degraded
+TrustChangeNotifications Degraded / MultiClientLease Allowed
+```
+
+与阶段 0 实验一致：本机 NTFS **没有持久化刷盘证据**（`DurableFlush` 未获证）、
+**USN 需要管理员**（`IncrementalScan` 降级）、文件 ID 稳定但不保证重启后有效。
+这三条正是 X1（管理员复跑）要消掉的降级项。
+
+### 29.5 门禁
+
+- Build 0 warning / 0 error；
+- Test **543 项 = 536 通过 / 7 SMB 跳过 / 0 失败**（527 + 16 项新增：13 项 `CapabilityPolicyTests` + 3 项 `doctor` 用例）；
+- `dotnet format --verify-no-changes` 干净（新文件是 LF，被格式门禁抓到并转成 CRLF —— 记一笔：
+  编辑器/工具写文件时要注意行尾，否则 `format --verify-no-changes` 会红）；
+- Architecture Gate 全通过（新增类型落在 Abstractions，未引入反向依赖）。

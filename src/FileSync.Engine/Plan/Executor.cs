@@ -1177,13 +1177,16 @@ public sealed class Executor
         var side = item.Direction == PlanDirection.ToB ? "b" : "a";
         var recyclePath = item.RecyclePath ?? RecyclePathOf(item.RelativePath, item.OperationId);
 
-        // 1. 能力门禁：端点不能保证「仅空目录」语义时拒绝自动删除目录。
-        if (!target.Descriptor.Capabilities.HasFlag(EndpointCapabilities.EmptyDirectoryRecycle))
+        // 1. 能力门禁：结论统一走 CapabilityPolicy（T2.1），不在调用点各自写 HasFlag ——
+        //    「端点不能保证仅空目录语义」时拒绝自动删除目录，不得用递归删除降级。
+        var policy = new CapabilityPolicy(target.Descriptor);
+        var directoryRecycle = policy.Evaluate(EndpointBehavior.RecycleEmptyDirectory);
+        if (directoryRecycle.IsRefused)
         {
             return Failed(
                 item,
                 EndpointErrorKind.UnsupportedCapability,
-                $"端点不支持“仅空目录移入回收区”，拒绝自动删除目录：{item.RelativePath}（不得用递归删除降级）。");
+                $"拒绝自动删除目录：{item.RelativePath}（{directoryRecycle.Reason}）");
         }
 
         if (string.IsNullOrEmpty(target.RecycleRootPath))

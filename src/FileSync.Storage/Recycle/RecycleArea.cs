@@ -35,9 +35,11 @@ public sealed class RecycleArea
     /// <summary>端点是否具备回收语义。</summary>
     public bool IsAvailable => !string.IsNullOrEmpty(_endpoint.RecycleRootPath);
 
-    /// <summary>端点是否保证「仅空目录移入回收区」语义。</summary>
+    /// <summary>端点是否保证「仅空目录移入回收区」语义（结论统一走 <see cref="CapabilityPolicy"/>）。</summary>
     public bool SupportsEmptyDirectoryRecycle =>
-        _endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.EmptyDirectoryRecycle);
+        new CapabilityPolicy(_endpoint.Descriptor)
+            .Evaluate(EndpointBehavior.RecycleEmptyDirectory)
+            .CanProceed;
 
     /// <summary>构造某次操作的回收区路径。</summary>
     public RecyclePath CreatePath(string operationId, string originalName, DateTimeOffset timestampUtc) =>
