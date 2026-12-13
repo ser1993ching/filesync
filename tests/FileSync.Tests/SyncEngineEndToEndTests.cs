@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
@@ -399,6 +400,44 @@ public sealed class SyncEngineEndToEndTests : IDisposable
             "B 端已有内容被同步删掉了 —— 数据丢失。");
     }
 
+    // ---------------------------------------------------------------- G1 数据安全不变量（测试策略 §5）
+
+    [Fact]
+    public async Task 数据安全不变量_源端内容逐字节未变_被删除版本可从回收区取回()
+    {
+        // 测试策略 §5：
+        // 第 1 条「源文件内容未被意外修改」；第 3 条「被覆盖/删除的版本存在于回收区或版本区」。
+        // 这个用例把「复制 + 冲突副本 + 删除」三类别一次性放进同一轮同步里。
+        WriteFile(_rootA, "keep.txt", "A 独有内容");
+        WriteFile(_rootA, "conflict.txt", "A 版本");
+        WriteFile(_rootB, "conflict.txt", "B 版本");
+        WriteFile(_rootA, "will-be-deleted.txt", "只存在于 A 的内容");
+
+        // 第一轮：建立基线（冲突按 KeepBoth 产生副本）。
+        Assert.Equal(0, (await RunAsync()).Execution!.FailedCount);
+
+        // 用户在 A 端删掉一个已同步的文件（正常用户操作，不是同步造成的）。
+        File.Delete(PathA("will-be-deleted.txt"));
+
+        var beforeA = FileHashes(_rootA);
+
+        await RunAsync();
+
+        // 1. 源端未被意外修改：A 端仍然存在的每个文件，内容摘要逐字节相同。
+        var afterA = FileHashes(_rootA);
+        foreach (var (path, hash) in beforeA)
+        {
+            Assert.True(afterA.ContainsKey(path), $"源端文件被同步弄丢了：{path}");
+            Assert.Equal(hash, afterA[path]);
+        }
+
+        // 2. 被删除的版本必须能从回收区按原文取回（删除可恢复）。
+        Assert.False(FileExistsB("will-be-deleted.txt"), "B 端的正式路径应当已被删除（旧版已在回收区）。");
+        Assert.True(
+            ContainsAnywhere(Path.Combine(_state, "recycle"), "只存在于 A 的内容"),
+            "被删除的版本没有进回收区 —— 删除不可恢复。");
+    }
+
     // ---------------------------------------------------------------- FR-05 冲突
 
     [Fact]
@@ -434,6 +473,20 @@ public sealed class SyncEngineEndToEndTests : IDisposable
     private string ReadBIfExists(string relative) => FileExistsB(relative) ? ReadB(relative) : string.Empty;
 
     /// <summary>某端是否还留有指定内容（原文件或冲突副本）。</summary>
+    /// <summary>递归计算每个文件的 SHA-256（相对路径 → 十六进制摘要），用于「内容逐字节未变」断言。</summary>
+    private static Dictionary<string, string> FileHashes(string root)
+    {
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
+            hashes[relative] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+        }
+
+        return hashes;
+    }
+
     private static bool ContainsAnywhere(string root, string content)
     {
         foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))

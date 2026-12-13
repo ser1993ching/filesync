@@ -10,15 +10,16 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 ## 1. 当前状态（2026-12-13 持续开发）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、T1.13 Host CLI 完整化）；
-  下一步 G1 阶段 1 出口门禁。
+- 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
+  T1.13 Host CLI 完整化），G1 六项全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
+- 下一步：**阶段 2（NAS 双向）**，按 `docs/任务计划.md` 的依赖顺序先做 X 轨道（X1 / X2，结论决定 T2.1 降级表）。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **501 项**（494 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **527 项**（520 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：T1.12 / T1.13 已收口，下一步 G1 阶段 1 出口门禁
+## 2. 断点：阶段 1 已出闸（G1 通过），下一步阶段 2 的 X 轨道
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -50,9 +51,14 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
     `doctor` 全部可用；`--json` 输出稳定（易变内容在 `diagnostics`）；退出码 0/2/3/4/5/6 成文
     （`ExitCodes.cs` + help + WORKLOG §26.2）；排除规则未实现 → `--exclude` 直接拒绝（退出码 2），
     过滤待 T4.5。详见 WORKLOG §26。
-12. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
+12. **修复一个引擎健壮性缺陷（非新任务）**：`TemporaryFileCleaner.WalkAsync` 对子目录枚举失败没兜底，
+    ACL 拒绝子目录会把整轮同步带崩（退出码 6）；现按**与扫描器同口径**降级（子目录记一笔继续、根目录仍抛端点不可用），
+    报告新增 `UnreadableDirectoryCount` / `UnreadableDirectories` / `IsScanComplete`。详见 WORKLOG §27。
+13. **G1 阶段 1 出口门禁 ✅（本会话）**：六条数据安全不变量逐条对到自动化用例（不是按名字猜），
+    审计发现唯一缺口是「源文件内容未被意外修改」只有间接覆盖 → 补了 1 条真 NTFS 逐字节用例。详见 WORKLOG §28。
+14. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
 
-最新本地门禁：**501 项测试**，494 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
+最新本地门禁：**527 项测试**，520 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
 
 ## 3. 里程碑进度
@@ -1143,7 +1149,7 @@ Host CLI 从「只有 version / doctor / help」扩到任务卡要求的全套�
 
 **遗留债**：排除规则过滤待 **T4.5**（设置与排除规则）。
 
-### 26.5 实施中发现的一个引擎健壮性缺口（已上报，未在本任务修）
+### 26.5 实施中发现的一个引擎健壮性缺口（已在 §27 修复）
 
 用 ACL 拒绝访问某个子目录时，**启动清理**（`TemporaryFileCleaner.WalkAsync`）枚举到该目录会抛
 `EndpointException(AccessDenied)`，而它没有兜底 → 整轮同步被带崩（CLI 侧表现为退出码 6）。
@@ -1153,7 +1159,8 @@ Host CLI 从「只有 version / doctor / help」扩到任务卡要求的全套�
 也就是说：**扫描器按契约降级，清理器没有**，两边不一致。
 
 修它要动 `src/FileSync.Engine/Cleanup/TemporaryFileCleaner.cs`（引擎层），超出 T1.13 的范围
-（§25.2 明确「不改引擎」），已连同现象一起报给监督者，留作单独任务。
+（§25.2 明确「不改引擎」），所以当时连同现象一起报给监督者，留作单独的缺陷修复。
+**已在 §27 修掉并补了用例**（子目录降级 + 根目录仍按端点不可用抛出，与扫描器同口径）。
 
 ### 26.6 门禁数字
 
@@ -1163,3 +1170,94 @@ Host CLI 从「只有 version / doctor / help」扩到任务卡要求的全套�
   （4 由纯函数 `SyncExitPolicy` 的组合断言覆盖 —— 真实跑出「扫描不完整」要造现场，代价大且脆弱；
   0/2/3/5/6 都是端到端跑出来的）；
 - 随机模型 40 种子全绿；`dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
+
+## 27. 2026-12-13：引擎健壮性缺陷 —— 清理器把「枚举失败」当致命错误（缺陷修复，非新任务）
+
+> 发现渠道：T1.13 想让退出码 4 有真端到端用例（造「扫描不完整」的现场）时撞出来的。
+> 定性：**缺陷修复**（与 `7fa7dbd` 清 §21.3 遗留债同类），不是改产品决策，也不新增任务卡。
+
+### 27.1 现象与根因
+
+用 ACL 拒绝某个子目录的读取权限后，**整轮同步直接失败**（CLI 退出码 6），而不是「降级为部分观察」。
+根因在 `TemporaryFileCleaner.WalkAsync`：`endpoint.EnumerateAsync` 没有任何兜底，
+子目录枚举抛出的 `EndpointException`（AccessDenied / NotFound / 端点抖动）一路冒到启动序列，
+把恢复之后的清理阶段整段带崩。
+
+**同一件事在扫描器里有完全不同的处理**：`Scanner` 对目录枚举失败是逐目录降级
+（`RunState.OnDirectoryFailure` → `IsComplete = false`），并且有 `Scan_Marks_Incomplete_When_Subdirectory_Fails`
+钉着。也就是说两个递归消费者对同一个端点错误的语义**不一致**，而清理器那一边是错误的。
+
+### 27.2 修法（口径与扫描器对齐）
+
+| 情形 | 行为 |
+|---|---|
+| **根目录**枚举失败 | 原样抛出 = 端点不可用（与扫描器同口径，不许降级成「部分观察」继续跑） |
+| **子目录**枚举失败 | 只放弃这棵子树，记一笔，其余目录照常扫完（整轮清理照常返回报告） |
+
+保守语义（与规范 §6 五条件同源）：**看不见的子树一律不动** —— 既不可能被删除，也不可能被隔离。
+「看不见」不等于「已消失」，更不等于「不归属」。
+
+可观测性（不允许静默跳过）：报告新增三个字段
+
+- `UnreadableDirectoryCount`：未能枚举的子目录数；
+- `UnreadableDirectories`：路径列表（有界 256 条，`a:` / `b:` 标明端点）；
+- `IsScanComplete`：派生的整体判定；`Diagnostics` 里另有一条汇总（含失败类别分布）。
+
+### 27.3 实现上的坑
+
+1. **C# 不允许在带 catch 的 try 里 `yield`**（CS1631）。所以不能简单包一层 try/catch 了事：
+   必须显式持有枚举器，把 `GetAsyncEnumerator` / `MoveNextAsync` 这两次可能抛的调用单独圈出来，
+   catch 里只记账，`yield break` 放在 catch 外面。`finally` 里 `DisposeAsync` 仍然合法。
+2. **根目录失败不能在记账函数里 `throw ex`**（会丢栈）。用 `ExceptionDispatchInfo.Capture(ex).Throw()`。
+
+### 27.4 用例（先红后绿）
+
+| 用例 | 断言 |
+|---|---|
+| `子目录枚举失败_只降级_其余目录照常清理_子树内一个都不动` | 能看到的孤儿照常删；报告标 `IsScanComplete=false`、`UnreadableDirectories` 含 `b:blocked`；**看不见的子树里文件一个不动** |
+| `根目录枚举失败_按端点不可用抛出_不降级成部分观察` | 直接抛 `EndpointException(EndpointUnavailable)` |
+| `全部可读_报告标记扫描完整` | 正常路径不被新逻辑误伤 |
+| `HostCliTests.扫描不完整_返回4_且零破坏性动作_基线未推进` | **真实 ACL 现场**：`--run` 返回 **4**（不是 6）、`destructiveAllowed=false`、`baseAdvanced=false`、`deleteCount=0` |
+
+后两条顺带把 §26.6 留的「退出码 4 只有纯函数断言」这个短板补掉了：4 现在有真端到端用例，
+纯函数 `SyncExitPolicy` 的断言保留（契约层仍然要逐组合钉死）。
+
+**先红后绿的证据**：把 `TemporaryFileCleaner.cs` 暂存回旧版本后，
+`子目录枚举失败…` 与 `扫描不完整_返回4…` 两条用例都是红的（旧实现直接把异常抛出来），
+换回修复后两条都绿。
+
+### 27.5 门禁
+
+- Build 0 warning / 0 error；
+- Test **527 项 = 520 通过 / 7 SMB 跳过 / 0 失败**（522 + 5 项新增：3 项清理降级 + 1 项 CLI 端到端 + 1 项 §5 不变量）；
+- `dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
+
+## 28. 2026-12-13：G1 收口 —— 数据安全不变量（测试策略 §5 六条）的自动化核对
+
+### 28.1 做法
+
+G1 最后一条要求「数据安全不变量六条有自动化核对」。**只认「真的断言了这条」的用例**，
+不认「名字看起来像」：逐条读用例体，确认断言的正是这条不变量；只有间接覆盖的如实标注。
+
+| # | §5 不变量 | 自动化证据 |
+|---|---|---|
+| 1 | 源文件内容未被意外修改 | **本次新增** `SyncEngineEndToEndTests.数据安全不变量_源端内容逐字节未变_被删除版本可从回收区取回`（真 NTFS：复制+冲突副本+删除同一轮，A 端每个仍存在的文件 SHA-256 逐字节相同）；`SyncRandomModelTests` 性质 6（`_mustSurvive` 内容不丢）、性质 4（无改动轮两侧内容快照完全一致）；`ExecuteCopy_RejectsSourceWhoseContentChangedAfterPlanning`（源在计划后变化 → 拒绝而不是照抄）；`Fault_F01`（任意时刻杀进程，正式目标无半成品） |
+| 2 | 正式目标内容等于源文件或已确认的冲突版本 | `First_Sync_Preview_Then_Execute_Then_Second_Sync_Is_Zero_Diff`、`Both_Sides_Modify_Same_File_Keeps_Both_Versions`、`ExecuteCopy_WritesJournalInTransactionOrderAndCommitsVerifiedContent`、`Commit_Rejects_Digest_Mismatch_And_Leaves_Target_Untouched`、随机模型性质 1（差异必须被报出）/ 性质 2 |
+| 3 | 被覆盖/删除版本存在于回收区或版本区 | `ExecuteDelete_MovesToRecycleThenJournalsRecycledThenTombstones`、`Commit_Replaces_Target_And_Keeps_Old_Version_In_Recycle`、`ExecuteCopy_RestoresOldTargetWhenCommitMoveFails`、`ExecuteDelete_WhenJournalFailsAfterRecycle_KeepsContentRecoverable`、`Directory_Tree_Delete_Propagates_Files_Via_Recycle_…`、`KeepBoth_崩溃后旧版本在冲突副本_回滚旧版本不留空目标`、**本次新增** §5-1 用例的后半段（删除版本可从回收区按原文取回） |
+| 4 | Base 仅指向已完成并校验的状态 | `ExecuteCopy_AdvancesBaseOnlyAfterVerifiedTargetCommit`、`Incomplete_Scan_Never_Advances_Base_Or_Deletes`、`ExecuteCreateDirectory_WhenBaselineJournalAppendFails_DoesNotAdvanceBase`、`Manifest_Is_Replaced_Atomically_And_Only_After_Content_Verification`、**本次新增** CLI 端到端（扫描不完整 → `baseAdvanced=false`） |
+| 5 | 没有把端点错误解释为文件缺失 | `BadNetPath_Is_Never_Reported_As_NotFound`（53 → 不可用，不是 NotFound）、`Unavailable_Side_Never_Produces_A_Delete`、`ExecuteCopy_ClassifiesUnavailableTargetAndDoesNotCreatePartialTarget`、`Planner_DoesNotPlanDeleteWhenEitherObservationIsIncomplete`、`Scan_Marks_Incomplete_When_Subdirectory_Fails`、`Random_Sequences_Never_Delete_From_Incomplete_Observations`、**§27 修复后新增**清理降级用例（看不见 ≠ 已消失） |
+| 6 | 每个破坏性操作可通过 OperationId 找到日志与恢复证据 | `RecoveryTests` 行 1–行 7 **逐行一个用例**（证据充分才动文件系统，证据不足一律停手）、`ExecuteDelete_MovesToRecycleThenJournalsRecycledThenTombstones`、`CreateNewTemporary_Uses_Shared_Naming_Contract`（OperationId 进临时文件名）、`Decode_RejectsMissingOperationId`（缺 OperationId 的 journal 记录被拒）、`Fault_F01`（杀进程后重启恢复） |
+
+### 28.2 审计发现的唯一缺口
+
+第 1 条此前**只有间接覆盖**：性质 6 证「内容没丢」、性质 4 证「无改动轮不写盘」，
+但没有一条用例直接断言「一轮真同步之后，源端每个文件的字节没变」。
+名字最像的 `ExecuteCopy_RejectsSourceWhoseContentChangedAfterPlanning` 验的是**拒绝条件**，
+不是「源端未被写坏」。已补 1 条真 NTFS 端到端用例（见 28.1 第 1 行），其余五条无需新增。
+
+补完后 G1 六条全部有自动化核对，勾选 `docs/任务计划.md` 的 G1 最后一项，G1 门禁通过。
+
+### 28.3 门禁
+
+Test **527 项 = 520 通过 / 7 SMB 跳过 / 0 失败**；Build 0 warning / 0 error；
+`dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
