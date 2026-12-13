@@ -719,3 +719,17 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - **踩坑**：给**目录**设置 mtime 不能用 `File.SetLastWriteTimeUtc`（它按文件打开目录，
   Windows 直接 `UnauthorizedAccessException`），要用 `Directory.SetLastWriteTimeUtc`。
 - 门禁：Build 0 warning / 0 error；Test **473 项**（466 通过 / 7 SMB 跳过 / 0 失败）。
+
+### 22.4 F14：10 万文件扫描，内存有界 + 结果完整（子项 T1.11-4）
+
+- 用例：`ScannerMemoryTests.Fault_F14_十万文件扫描_内存有界且结果完整可验证`（合成端点 200 目录 × 500 文件）。
+  钉两件事：**有界**（文件数 ×100 后存活堆增量仍在同一量级）、**完整**（观测条目数与索引条目数都是 100,200）。
+- **测量口径的坑**：测的是「扫描前 / 扫描后 `GC.GetTotalMemory(forceFullCollection: true)`」的差值，
+  扫描期间 GC 回收的垃圾比新分配的多时，差值会是**负数**（实测 -123 KB ~ -33 KB）。
+  这类噪声与文件数无关，所以不影响"有界"这条结论，但写报告时必须说清楚，
+  否则看起来像"内存变负了"。
+- 实测曲线（已写进 `docs/故障注入矩阵.md` §5.1）：1 千文件 +209 KB / 1 万文件 -123 KB / 10 万文件 +120 KB
+  （连续三轮，量级稳定在百 KB 级）。与实验七（1 万 → 100 万文件，443 KB → 451 KB）形状一致。
+- **边界**：绝对内存上限（Working Set / Private Bytes / 100 万文件 / 固定基准机）属 T1.12，
+  本轮只证"形状"，报告里明确写了"不得当作达标结论"。
+- 门禁：Build 0 warning / 0 error；Test **474 项**（467 通过 / 7 SMB 跳过 / 0 失败）。

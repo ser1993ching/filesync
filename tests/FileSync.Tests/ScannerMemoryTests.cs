@@ -1,3 +1,4 @@
+using Xunit.Abstractions;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Scan;
 using FileSync.Storage.Index;
@@ -24,7 +25,13 @@ public sealed class ScannerMemoryTests : IDisposable
 {
     private readonly string _state = Path.Combine(Path.GetTempPath(), "filesync-mem-" + Guid.NewGuid().ToString("N"));
 
-    public ScannerMemoryTests() => Directory.CreateDirectory(_state);
+    private readonly ITestOutputHelper _output;
+
+    public ScannerMemoryTests(ITestOutputHelper output)
+    {
+        _output = output;
+        Directory.CreateDirectory(_state);
+    }
 
     public void Dispose()
     {
@@ -134,6 +141,98 @@ public sealed class ScannerMemoryTests : IDisposable
 
         var growth = large - small;
         Assert.True(growth < 2 * 1024 * 1024, $"文件数 10 倍后存活堆增加 {growth / 1024.0:F1} KB，疑似按文件数增长。");
+    }
+
+    /// <summary>
+    /// F14：10 万 / 100 万文件扫描。
+    ///
+    /// 通过标准：**内存有界、结果完整性可验证**。
+    ///
+    /// 本轮（T1.11）只证两件事：
+    /// 1. **有界**：文件数从 1 千涨到 10 万（100 倍），存活托管堆不得跟着线性增长；
+    /// 2. **完整**：扫描索引里一条不少（观测条目数 = 目录数 + 文件数，索引条目数逐条核对）。
+    ///
+    /// 具体的内存上限数值验收属 T1.12（固定基准机 + 完整口径），
+    /// 本用例只钉住「不随文件数线性增长」这条形状性质；实测曲线写进
+    /// `docs/故障注入矩阵.md` §5.1。
+    /// </summary>
+    [Fact]
+    public async Task Fault_F14_十万文件扫描_内存有界且结果完整可验证()
+    {
+        // 预热：JIT 与运行时的一次性缓存不参与采样（否则会把初始化开销算成"规模增长"）。
+        await MeasureScanAsync(10, 10);
+
+        var small = await MeasureScanAsync(10, 100);
+        var medium = await MeasureScanAsync(100, 100);
+        var large = await MeasureScanAsync(200, 500);
+
+        _output.WriteLine(
+            $"F14 存活托管堆增量（字节；负值=GC 时机噪声，与文件数无关）："
+            + $"1千文件={small.RetainedHeap} 1万文件={medium.RetainedHeap} 10万文件={large.RetainedHeap}");
+
+        // 完整性：观测条目数与索引条目数都必须是「目录数 + 文件数」，一条不少。
+        Assert.Equal(100_000L + 200, large.ObservedEntryCount);
+        Assert.Equal(100_000 + 200, large.IndexEntryCount);
+        Assert.True(large.IsComplete);
+
+        // 有界：10 万文件后存活堆仍在 MB 量级以内。
+        Assert.True(
+            large.RetainedHeap < 8 * 1024 * 1024,
+            $"10 万文件后存活堆 {large.RetainedHeap / 1024.0:F1} KB，超出预算。");
+
+        // 有界（形状）：文件数 ×100，存活堆不得跟着 ×100。
+        var growth = large.RetainedHeap - small.RetainedHeap;
+        Assert.True(
+            growth < 4 * 1024 * 1024,
+            $"文件数 ×100 后存活堆增加 {growth / 1024.0:F1} KB，疑似按文件数线性增长。");
+    }
+
+    /// <summary>扫一次并测量存活堆、观测条目数与索引条目数。</summary>
+    private async Task<ScanMeasurement> MeasureScanAsync(int directoryCount, int filesPerDirectory)
+    {
+        var endpoint = new SyntheticEndpoint(directoryCount, filesPerDirectory);
+        var scanner = new Scanner(Options());
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+
+        var result = await scanner.ScanAsync(endpoint, CancellationToken.None);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        var after = GC.GetTotalMemory(forceFullCollection: true);
+
+        var indexEntries = 0;
+        using (var reader = ScanIndexReader.Open(result.IndexPath!))
+        {
+            await foreach (var _ in reader.ReadEntriesAsync(CancellationToken.None))
+            {
+                indexEntries++;
+            }
+        }
+
+        return new ScanMeasurement
+        {
+            RetainedHeap = after - before,
+            ObservedEntryCount = result.ObservedEntryCount,
+            IndexEntryCount = indexEntries,
+            IsComplete = result.IsComplete,
+        };
+    }
+
+    /// <summary>一次扫描的测量结果。</summary>
+    private sealed record ScanMeasurement
+    {
+        public required long RetainedHeap { get; init; }
+
+        public required long ObservedEntryCount { get; init; }
+
+        public required int IndexEntryCount { get; init; }
+
+        public required bool IsComplete { get; init; }
     }
 
     private async Task<long> MeasureReconcileRetainedHeapAsync(int directoryCount, int filesPerDirectory)
