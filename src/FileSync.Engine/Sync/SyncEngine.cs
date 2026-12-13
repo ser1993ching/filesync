@@ -116,10 +116,24 @@ public sealed record SyncRunResult
     /// <summary>
     /// 本轮是否允许产生删除结论。
     ///
-    /// 必须两侧扫描都完整（`IsComplete`）才允许：未观察到的子树绝不能变成删除
-    /// （`docs/低内存存储与扫描架构.md` §3；阶段 0 实验五：断线不得压成「文件不存在」）。
+    /// 两个条件同时成立才允许：
+    /// <list type="number">
+    /// <item>两侧扫描都完整（`IsComplete`）：未观察到的子树绝不能变成删除
+    /// （`docs/低内存存储与扫描架构.md` §3；阶段 0 实验五：断线不得压成「文件不存在」）；</item>
+    /// <item>没有待收口的可用性丢失（T2.3 补偿对账）——**上一轮断过线，这一轮即使扫完整也不删**。</item>
+    /// </list>
+    /// 由引擎判定后写入（不再是派生属性）：补偿对账是跨轮状态，扫描结果本身看不出来。
     /// </summary>
-    public bool DestructiveAllowed => ScanA.IsComplete && ScanB.IsComplete;
+    public required bool DestructiveAllowed { get; init; }
+
+    /// <summary>本轮是否因为上一轮断线而强制全量扫描（不信任任何 checkpoint / 已完成子树）。</summary>
+    public bool ForcedFullScan { get; init; }
+
+    /// <summary>本轮是否因上一轮断线而继续禁止破坏性动作（补偿对账尚未收口）。</summary>
+    public bool CompensationPending { get; init; }
+
+    /// <summary>本轮是否收口了上一轮留下的可用性丢失（健康扫描完成；删除权限在再下一轮恢复）。</summary>
+    public bool CompensationCleared { get; init; }
 
     /// <summary>
     /// 本轮是否真的推进了基线。
@@ -193,6 +207,14 @@ public sealed class SyncEngine
             [SideB] = CreateTracker(SideB),
         };
 
+        // 跨轮证据（T2.3 补偿对账）：上一轮是否因为不可达而放弃过。
+        // 有的话：这一轮强制全量扫描 + 继续禁止破坏性动作，健康跑完才收口。
+        var compensationPending = await CompensationMarker
+            .IsPendingAsync(journal, ct)
+            .ConfigureAwait(false);
+
+        var context = new RoundContext(ForceFullScan: compensationPending, CompensationPending: compensationPending);
+
         var retries = 0;
 
         while (true)
@@ -201,7 +223,7 @@ public sealed class SyncEngine
 
             try
             {
-                var result = await RunOnceAsync(task, journal, baseStore, ct).ConfigureAwait(false);
+                var result = await RunOnceAsync(task, journal, baseStore, context, ct).ConfigureAwait(false);
 
                 // 整轮真的跑完了（两侧都做过实际 IO）——这是唯一能宣告 Healthy 的证据。
                 foreach (var tracker in availability.Values)
@@ -209,11 +231,20 @@ public sealed class SyncEngine
                     tracker.OnIOSuccess();
                 }
 
+                // 补偿对账收口：删除权限按约定在**再下一轮**才恢复（这一轮仍然不删）。
+                if (compensationPending)
+                {
+                    await CompensationMarker
+                        .MarkRecoveredAsync(journal, task.TaskId, Now(), ct)
+                        .ConfigureAwait(false);
+                }
+
                 return result with
                 {
                     AvailabilityA = availability[SideA].Snapshot(),
                     AvailabilityB = availability[SideB].Snapshot(),
                     RetryAttempts = retries,
+                    CompensationCleared = compensationPending,
                 };
             }
             catch (EndpointSideFailureException failure)
@@ -222,6 +253,15 @@ public sealed class SyncEngine
 
                 if (plan is null || !plan.ShouldRetry)
                 {
+                    // 放弃这一轮之前，先把「断过线」这件事落进 journal：
+                    // 下一轮读到它就不会因为「扫描恰好完整」而放行删除。
+                    if (EndpointErrors.IsAvailabilityLoss(failure.Failure.Kind))
+                    {
+                        await CompensationMarker
+                            .MarkLostAsync(journal, task.TaskId, failure.Side, failure.Failure.Kind, Now(), ct)
+                            .ConfigureAwait(false);
+                    }
+
                     // 预算用尽或永久失败：直接把端点错误抛给调用方（CLI 映射为退出码 6）。
                     throw failure.Failure;
                 }
@@ -231,6 +271,13 @@ public sealed class SyncEngine
             }
         }
     }
+
+    private DateTimeOffset Now() => _options.Clock?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    /// <summary>一轮编排的额外上下文（跨轮证据带来的限制）。</summary>
+    /// <param name="ForceFullScan">是否强制全量扫描（不信任 checkpoint）。</param>
+    /// <param name="CompensationPending">是否仍在补偿对账窗口内（禁止破坏性动作）。</param>
+    private readonly record struct RoundContext(bool ForceFullScan, bool CompensationPending);
 
     /// <summary>
     /// 记录一次端点失败并算出下一次重试计划。
@@ -273,6 +320,7 @@ public sealed class SyncEngine
         SyncTask task,
         IStateStore journal,
         BaseStore? baseStore,
+        RoundContext context,
         CancellationToken ct)
     {
         // 1. 启动序列：恢复 → 清理。恢复没收敛就整轮不启动。
@@ -294,7 +342,7 @@ public sealed class SyncEngine
         // 2. 两侧扫描。扫描器是同一个实例？不行：索引目录必须分离，
         //    否则两侧索引会互相覆盖（同名的 scan-<epoch>.idx 不冲突，但 checkpoint 是同一个 scan.ckpt）。
         //    因此每侧一个 Scanner，共享同一套有界参数。
-        var (scanA, scanB) = await ScanBothAsync(task, ct).ConfigureAwait(false);
+        var (scanA, scanB) = await ScanBothAsync(task, context.ForceFullScan, ct).ConfigureAwait(false);
 
         // 3. 三方判定 → 计划。
         var comparison = _options.Scan.NameComparison;
@@ -313,7 +361,13 @@ public sealed class SyncEngine
 
         // 连续永久失败已达阈值的路径：不再进计划（WORKLOG §21.3 遗留债）。
         var suppressed = LoadSuppressedKeys();
-        var planner = new Planner(_options.Planner with { SuppressedKeys = suppressed });
+        // 补偿对账窗口内暂停一切删除：即使两侧扫描都完整，那份观察也建立在
+        // 「刚恢复、数据可能还没全回来」的时刻上。被暂停的删除会进 AttentionPaths（可观测）。
+        var planner = new Planner(_options.Planner with
+        {
+            SuppressedKeys = suppressed,
+            SuppressDeletions = context.CompensationPending,
+        });
 
         var plan = await planner.PlanAsync(
             reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct),
@@ -334,6 +388,9 @@ public sealed class SyncEngine
                 Startup = startup,
                 AvailabilityA = Neutral(SideA),
                 AvailabilityB = Neutral(SideB),
+                DestructiveAllowed = IsDestructiveAllowed(scanA, scanB, context),
+                ForcedFullScan = context.ForceFullScan,
+                CompensationPending = context.CompensationPending,
             };
         }
 
@@ -344,7 +401,8 @@ public sealed class SyncEngine
             PermanentFailureLedgerPath =
                 _options.PermanentFailureLedgerPath ?? _options.Executor.PermanentFailureLedgerPath,
         });
-        var baseStoreForRun = DestructiveAllowed(scanA, scanB) ? baseStore : null;
+        var destructiveAllowed = IsDestructiveAllowed(scanA, scanB, context);
+        var baseStoreForRun = destructiveAllowed ? baseStore : null;
 
         ExecutionSummary execution;
         try
@@ -370,8 +428,17 @@ public sealed class SyncEngine
             Startup = startup,
             AvailabilityA = Neutral(SideA),
             AvailabilityB = Neutral(SideB),
+            DestructiveAllowed = destructiveAllowed,
+            ForcedFullScan = context.ForceFullScan,
+            CompensationPending = context.CompensationPending,
         };
     }
+
+    /// <summary>
+    /// 本轮能否产生删除结论：两侧扫描完整 **且** 不在补偿对账窗口内。
+    /// </summary>
+    private static bool IsDestructiveAllowed(ScanResult a, ScanResult b, RoundContext context) =>
+        !context.CompensationPending && a.IsComplete && b.IsComplete;
 
     private static EndpointAvailabilityReport Neutral(string side) =>
         new(
@@ -414,17 +481,24 @@ public sealed class SyncEngine
     /// <summary>
     /// 两侧扫描。每侧独立索引目录，避免 checkpoint 互相覆盖。
     /// </summary>
-    private async Task<(ScanResult A, ScanResult B)> ScanBothAsync(SyncTask task, CancellationToken ct)
+    private async Task<(ScanResult A, ScanResult B)> ScanBothAsync(
+        SyncTask task,
+        bool forceFullScan,
+        CancellationToken ct)
     {
         var options = _options.Scan;
 
-        var scannerA = new Scanner(options with
+        // 补偿对账窗口内强制全量扫描：上一轮断过线，checkpoint 里的「已完成子树」
+        // 来自一个不可信的时刻，不能拿它当「这些子树没变」的证据。
+        var effective = forceFullScan ? options with { ResumeEnabled = false } : options;
+
+        var scannerA = new Scanner(effective with
         {
             IndexDirectory = Path.Combine(options.IndexDirectory, "a"),
             SpillDirectory = Path.Combine(options.SpillDirectory, "a"),
         });
 
-        var scannerB = new Scanner(options with
+        var scannerB = new Scanner(effective with
         {
             IndexDirectory = Path.Combine(options.IndexDirectory, "b"),
             SpillDirectory = Path.Combine(options.SpillDirectory, "b"),

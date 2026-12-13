@@ -46,6 +46,14 @@ public enum StateRecordType
     // TemporaryFileQuarantined：归属存疑，移入隔离区等人工判断（绝不直接删除）。
     TemporaryFileDeleted,
     TemporaryFileQuarantined,
+
+    // 端点可用性与补偿对账（docs/任务计划.md T2.3）。
+    // AvailabilityLost：这一轮因为端点不可达而放弃（预算用尽）。**跨轮证据**：
+    //   下一轮读到它就必须强制全量扫描并继续禁止破坏性动作。
+    // AvailabilityRecovered：一轮健康扫描完成，补偿对账收口（删除权限在再下一轮恢复）。
+    // 这两类记录不带 OperationId，恢复器按「非操作记录」跳过，不影响 §5 七行判定。
+    AvailabilityLost,
+    AvailabilityRecovered,
 }
 
 /// <summary>

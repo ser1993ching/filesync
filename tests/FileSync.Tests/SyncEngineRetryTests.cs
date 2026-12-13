@@ -159,6 +159,73 @@ public sealed class SyncEngineRetryTests : IDisposable
         Assert.Equal(1, denied.EnumerateCalls);
     }
 
+    // ---------------------------------------------------------------- 恢复后补偿对账（F04/F05）
+
+    [Fact]
+    public async Task 断线后下一轮_强制全量且仍禁止删除_再下一轮才恢复删除()
+    {
+        // 基线：A 有 keep.txt，B 有 b-only.txt → 双向补齐，两端各两份。
+        File.WriteAllText(Path.Combine(_rootA, "keep.txt"), "A 独有");
+        File.WriteAllText(Path.Combine(_rootB, "b-only.txt"), "只存在于 B");
+
+        var first = await new SyncEngine(Options(maxAttempts: 1))
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.True(first.DestructiveAllowed);
+        Assert.False(first.CompensationPending);
+        Assert.False(first.ForcedFullScan);
+        Assert.True(File.Exists(Path.Combine(_rootB, "keep.txt")));
+
+        // 1) 断线轮：A 一直不可达 → 抛端点错误，并把「断过线」落进 journal。
+        var brokenTask = _task with
+        {
+            EndpointA = new FlakyEndpoint(_task.EndpointA, int.MaxValue, EndpointErrorKind.EndpointUnavailable),
+        };
+
+        await Assert.ThrowsAsync<EndpointException>(
+            () => new SyncEngine(Options(maxAttempts: 1))
+                .RunAsync(brokenTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None));
+
+        // 2) 恢复轮：用户在 A 端删掉 b-only.txt（正常情况下这会在 B 端传播成删除）。
+        File.Delete(Path.Combine(_rootA, "b-only.txt"));
+
+        var recovered = await new SyncEngine(Options(maxAttempts: 1))
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        // 强制全量 + 继续禁止删除：断线前的 checkpoint 不可信，恢复瞬间的观察也不可信。
+        Assert.True(recovered.CompensationPending);
+        Assert.True(recovered.ForcedFullScan);
+        Assert.False(recovered.DestructiveAllowed);
+        Assert.True(recovered.CompensationCleared);
+
+        // B 端那份必须还在（这一轮不许删）。
+        Assert.True(File.Exists(Path.Combine(_rootB, "b-only.txt")), "补偿对账窗口内发生了删除 —— 伪删除防线失效。");
+
+        // 3) 再下一轮：补偿已收口，删除权限恢复，删除才真正传播。
+        var after = await new SyncEngine(Options(maxAttempts: 1))
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.False(after.CompensationPending);
+        Assert.False(after.ForcedFullScan);
+        Assert.True(after.DestructiveAllowed);
+        Assert.False(File.Exists(Path.Combine(_rootB, "b-only.txt")), "收口之后删除没有传播。");
+    }
+
+    [Fact]
+    public async Task 健康轮次_不需要补偿_也不强制全量()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        var result = await new SyncEngine(Options(maxAttempts: 1))
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.False(result.CompensationPending);
+        Assert.False(result.ForcedFullScan);
+        Assert.False(result.CompensationCleared);
+        Assert.True(result.DestructiveAllowed);
+        Assert.Equal(0, result.RetryAttempts);
+    }
+
     private SyncEngineOptions Options(int maxAttempts) =>
         _workspace.BuildEngineOptions(
             runStartupSequence: false,

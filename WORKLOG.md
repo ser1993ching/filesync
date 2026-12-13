@@ -13,12 +13,13 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
   T1.13 Host CLI 完整化），G1 六项全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
 - 阶段 2 **已开工**：T2.1（能力 → 行为判定表）✅ 见 §29；其余任务卡硬件（X1 管理员 USN 复跑、X2 真实 NAS 探测）。
-  T2.3 已落两刀：退避策略 + 可用性状态机（§30）、引擎外层退避重试与零破坏性保证（§31）；
-  剩「恢复后补偿对账」（跨轮证据落 journal + 强制全量 + 健康轮次前禁止删除）。X 轨道出结论后进 T2.2。
+  T2.3 ✅ 全部落地：退避策略 + 可用性状态机（§30）、引擎外层退避重试（§31）、
+  恢复后补偿对账（跨轮证据 + 强制全量 + 再下一轮才恢复删除，§32）；只剩真机标定。
+  下一步：X1（管理员 USN 复跑）/ X2（真实 NAS 探测）出结论 → T2.2 SMB 实机集成。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **577 项**（570 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **579 项**（572 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.3
@@ -1462,3 +1463,65 @@ TrustChangeNotifications Degraded / MultiClientLease Allowed
 - Build 0 warning / 0 error；
 - Test **577 项 = 570 通过 / 7 SMB 跳过 / 0 失败**（573 + 4 项新增；套件耗时回到 15 s）；
 - `dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
+
+## 32. 2026-12-13：T2.3 收口 —— 恢复后补偿对账（跨轮证据 + 强制全量 + 再下一轮才恢复删除）
+
+> 用户 2026-12-13 选定口径 **B**：健康轮次自己仍然禁止删除，**再下一轮**才恢复删除权限。
+
+### 32.1 补的是什么缺口
+
+进程内的可用性 tracker 只护住「这一轮」。真正的危险形态是**下一轮**：
+链路恢复了、扫描「完整」了，于是删除判定被放行，而服务端数据可能还没回来
+（实验五：恢复瞬间错误码仍是 53）。所以断线这件事必须跨轮可见。
+
+### 32.2 做法
+
+新记录类型（追加在枚举末尾，数值不变）：`AvailabilityLost` / `AvailabilityRecovered`。
+两者都**不带 OperationId** —— `RecoveryJournalIndex` 按「非操作记录」跳过，
+不影响规范 §5 的七行恢复判定（实现前先确认过这一点）。
+
+| 时机 | 动作 |
+|---|---|
+| 本轮因不可达而放弃（预算用尽） | 先记 `AvailabilityLost` 再抛端点错误 |
+| 下一轮起始读到待收口标记 | **强制全量扫描**（`ResumeEnabled=false`：断线前的 checkpoint 不可信）+ 继续禁止删除 |
+| 该轮健康跑完 | 记 `AvailabilityRecovered` 收口，但**这一轮仍然不删**（口径 B） |
+| 再下一轮 | 删除权限恢复正常 |
+
+`SyncRunResult` 新增 `DestructiveAllowed`（从派生属性改成引擎判定）、
+`ForcedFullScan`、`CompensationPending`、`CompensationCleared`，Host 侧可观测。
+
+### 32.3 关键坑：`DestructiveAllowed=false` 并不会阻止删除
+
+第一版只把 `baseStoreForRun` 置空，结果补偿轮**照样删了**（新用例当场红）：
+删除能不能发生，真正的门禁在 **`Reconciler.CanDelete`（两侧 `IsComplete`）+ Planner 的删除确认**，
+`baseStore` 只控制「基线能不能推进」。也就是说：
+**「不推进基线」和「不做破坏性动作」是两件事，必须分别关掉。**
+
+修法：`PlannerOptions.SuppressDeletions`（补偿窗口内为 true）——
+删除类判定不进计划，并**列入 `AttentionPaths`**（不许静默丢弃：
+「没删」和「不需要删」在报告里必须能区分）。
+
+### 32.4 用例（真 NTFS + 真 journal，跨引擎实例）
+
+`断线后下一轮_强制全量且仍禁止删除_再下一轮才恢复删除`：
+1. 基线轮：两端各自补齐；
+2. 断线轮：A 一直不可达 → 抛 `EndpointUnavailable`，journal 落 `AvailabilityLost`；
+3. 恢复轮：用户在 A 删掉 `b-only.txt` → 该轮 `CompensationPending/ForcedFullScan/CompensationCleared` 全为真、
+   `DestructiveAllowed=false`，**B 端那份文件必须还在**（伪删除防线）；
+4. 再下一轮：标记已收口 → 删除才真正传播。
+
+另一条 `健康轮次_不需要补偿_也不强制全量` 守住「没断过线时这套机制零副作用」。
+
+### 32.5 已知债务
+
+每轮起始重放一次整本 journal 找标记。恢复器本来每轮也整本重放，
+所以**不引入新的数量级**；但 journal 压缩/快照落地后，这里要改成读快照（已记入 §6 债务）。
+
+### 32.6 门禁
+
+- Build 0 warning / 0 error；
+- Test **579 项 = 572 通过 / 7 SMB 跳过 / 0 失败**（577 + 2 项新增）；
+- `dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。
+
+**T2.3 至此三项全部落地**：退避+抖动+预算（§30/§31）、不可达期间暂停判定与删除（§31/§32）、
+恢复需实际读写确认 + 恢复后补偿对账（§32）。剩下的是**真机标定**（X2 接上 NAS 后复跑常数）。

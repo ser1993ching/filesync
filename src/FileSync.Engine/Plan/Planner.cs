@@ -22,6 +22,15 @@ public sealed record PlannerOptions
     /// 同一键连续永久失败达到阈值后就不该每轮重试（WORKLOG §21.3 遗留债）。
     /// </summary>
     public IReadOnlySet<string>? SuppressedKeys { get; init; }
+
+    /// <summary>
+    /// 是否暂停一切删除动作（T2.3 补偿对账）。
+    ///
+    /// 置为 true 时，删除类判定**不进计划**并列入需人工处理清单（可观测，不静默丢弃）。
+    /// 用途：端点刚断线恢复的那一轮，即使两侧扫描都「完整」，那份观察仍建立在
+    /// 「数据可能还没全回来」的时刻上 —— 这一轮宁可什么都不删。
+    /// </summary>
+    public bool SuppressDeletions { get; init; }
 }
 
 /// <summary>计划生成结果。</summary>
@@ -126,7 +135,11 @@ public sealed class Planner
                 if (item is null)
                 {
                     skipped++;
-                    if (decision.NeedsAttention)
+
+                    // 补偿对账窗口内被暂停的删除必须明确报出来（否则「没删」看起来和「不需要删」一样）。
+                    var suppressedDelete = _options.SuppressDeletions && IsDeleteDecision(decision.Result.Decision);
+
+                    if (decision.NeedsAttention || suppressedDelete)
                     {
                         AddAttention(attention, decision.Path);
                     }
@@ -218,6 +231,10 @@ public sealed class Planner
         }
     }
 
+    /// <summary>该判定是否属于删除类（用于补偿对账窗口的显式报出）。</summary>
+    private static bool IsDeleteDecision(SyncDecision decision) =>
+        decision is SyncDecision.DeleteOnA or SyncDecision.DeleteOnB or SyncDecision.DeleteBoth;
+
     private static void AddAttention(List<string> attention, RelativePath path)
     {
         if (attention.Count < MaxAttentionPaths)
@@ -272,7 +289,7 @@ public sealed class Planner
         // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
         // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
         if ((action == SyncAction.DeleteToRecycle || action == SyncAction.DeleteDirectory)
-            && !decision.CanDelete)
+            && (!decision.CanDelete || _options.SuppressDeletions))
         {
             return null;
         }
