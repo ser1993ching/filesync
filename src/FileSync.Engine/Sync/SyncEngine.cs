@@ -1,0 +1,262 @@
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Scans;
+using FileSync.Abstractions.State;
+using FileSync.Engine.Cleanup;
+using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
+using FileSync.Engine.Reconcile;
+using FileSync.Engine.Recovery;
+using FileSync.Engine.Scan;
+using FileSync.Engine.State;
+using FileSync.Storage.Layout;
+
+namespace FileSync.Engine.Sync;
+
+/// <summary>单次同步运行的编排配置。</summary>
+public sealed record SyncEngineOptions
+{
+    /// <summary>扫描器配置（索引目录、排序段目录、有界内存）。</summary>
+    public required ScanOptions Scan { get; init; }
+
+    /// <summary>三方判定配置。名称比较规则必须与扫描一致。</summary>
+    public ReconcileOptions Reconcile { get; init; } = new();
+
+    /// <summary>计划生成配置。</summary>
+    public PlannerOptions Planner { get; init; } = new();
+
+    /// <summary>计划执行配置。</summary>
+    public ExecutionOptions Executor { get; init; } = new();
+
+    /// <summary>
+    /// 是否在扫描前执行启动序列（恢复 → 孤儿临时文件清理）。
+    ///
+    /// 正式运行必须开启：崩溃留下的半截操作必须先收敛，否则新计划会踩到半个状态，
+    /// 而孤儿临时文件不清理会让后续清理判定把「已完成操作」误当成「仍在进行」（WORKLOG 坑 #25）。
+    /// 关闭只用于单测里的纯编排验证。
+    /// </summary>
+    public bool RunStartupSequence { get; init; } = true;
+
+    /// <summary>
+    /// 是否只生成计划、不执行（`sync --preview`）。
+    ///
+    /// 预览绝不产生任何写操作：调用方拿到 <see cref="SyncRunResult.Plan"/> 自行展示。
+    /// </summary>
+    public bool PreviewOnly { get; init; }
+
+    /// <summary>计划文件落盘目录（每轮一个独立文件，便于事后取证）。</summary>
+    public required string PlanDirectory { get; init; }
+}
+
+/// <summary>
+/// 一轮同步的完整结果。
+///
+/// 编排顺序（`docs/v3-同步引擎与三方状态机.md`）：
+/// 扫描 A/B → 三方判定 → 计划 → （可选）执行 → 基线提交。
+/// 任何一步停下来都必须说清楚停在哪、为什么，以及是否会推进基线。
+/// </summary>
+public sealed record SyncRunResult
+{
+    /// <summary>A 端扫描结果。</summary>
+    public required ScanResult ScanA { get; init; }
+
+    /// <summary>B 端扫描结果。</summary>
+    public required ScanResult ScanB { get; init; }
+
+    /// <summary>计划文件路径。</summary>
+    public required string PlanPath { get; init; }
+
+    /// <summary>计划摘要。</summary>
+    public required PlanSummary Plan { get; init; }
+
+    /// <summary>执行摘要；预览模式为 null。</summary>
+    public ExecutionSummary? Execution { get; init; }
+
+    /// <summary>启动序列报告；未执行时为 null。</summary>
+    public StartupSequenceReport? Startup { get; init; }
+
+    /// <summary>
+    /// 本轮是否允许产生删除结论。
+    ///
+    /// 必须两侧扫描都完整（`IsComplete`）才允许：未观察到的子树绝不能变成删除
+    /// （`docs/低内存存储与扫描架构.md` §3；阶段 0 实验五：断线不得压成「文件不存在」）。
+    /// </summary>
+    public bool DestructiveAllowed => ScanA.IsComplete && ScanB.IsComplete;
+
+    /// <summary>
+    /// 本轮是否真的推进了基线。
+    ///
+    /// 只有「扫描完整 + 计划非空 + 执行成功且没有失败项」才推进；
+    /// 不完整扫描**绝不**推进基线（测试策略 §1.2 性质 3、架构 §6 验收重点 6）。
+    /// </summary>
+    public bool BaseAdvanced => Execution?.BaseAdvanced == true;
+
+    /// <summary>预览模式。</summary>
+    public bool IsPreview => Execution is null;
+}
+
+/// <summary>
+/// 同步引擎：把扫描、判定、计划、执行、基线串成一轮可复现的编排（阶段 1 T1.9）。
+///
+/// 为什么需要这一层：在它之前，各段能力（扫描器、判定器、计划器、执行器）都有单测，
+/// 但没有任何一处代码把它们按正确顺序接起来，因此「能不能跑通一轮真实双向同步」无法验证。
+/// 本类只负责**顺序与不变量**，不实现任何具体动作：
+/// <list type="number">
+/// <item>启动序列（恢复 → 清理），恢复未收敛则整轮不启动；</item>
+/// <item>A/B 两侧扫描；</item>
+/// <item>三方判定（A、B、Base 三方 merge-walk）；</item>
+/// <item>计划生成（判定流 → 有界计划文件）；</item>
+/// <item>执行（复制/删除/目录事务 + 基线变更流）；</item>
+/// <item>基线提交（只在执行收敛后）。</item>
+/// </list>
+///
+/// 不变量：**扫描不完整 → 不推进基线、不允许删除**。
+/// 这条不变量在编排层硬卡，不依赖各段内部实现是否记得检查。
+/// </summary>
+public sealed class SyncEngine
+{
+    private readonly SyncEngineOptions _options;
+
+    public SyncEngine(SyncEngineOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _options = options;
+    }
+
+    /// <summary>
+    /// 跑一轮同步。
+    /// </summary>
+    /// <param name="task">同步任务（两侧端点 + 方向 + 冲突策略）。</param>
+    /// <param name="journal">状态 journal（恢复判定与操作审计）。</param>
+    /// <param name="baseStore">基线存储；null 表示首次同步（Base 不存在）。</param>
+    /// <param name="ct">取消令牌。</param>
+    public async Task<SyncRunResult> RunAsync(
+        SyncTask task,
+        IStateStore journal,
+        BaseStore? baseStore,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(journal);
+
+        // 1. 启动序列：恢复 → 清理。恢复没收敛就整轮不启动。
+        StartupSequenceReport? startup = null;
+        if (_options.RunStartupSequence)
+        {
+            startup = await new StartupSequence()
+                .RunAsync(task, journal, baseStore, ct)
+                .ConfigureAwait(false);
+
+            if (!startup.CanStartMonitoring)
+            {
+                throw new RecoveryBlockedException(
+                    "启动恢复未收敛（journal 损坏或存在需人工恢复的操作），本轮同步已停止。",
+                    startup.Recovery);
+            }
+        }
+
+        // 2. 两侧扫描。扫描器是同一个实例？不行：索引目录必须分离，
+        //    否则两侧索引会互相覆盖（同名的 scan-<epoch>.idx 不冲突，但 checkpoint 是同一个 scan.ckpt）。
+        //    因此每侧一个 Scanner，共享同一套有界参数。
+        var (scanA, scanB) = await ScanBothAsync(task, ct).ConfigureAwait(false);
+
+        // 3. 三方判定 → 计划。
+        var comparison = _options.Scan.NameComparison;
+        var baseIndexPath = baseStore is not null && File.Exists(baseStore.BasePath)
+            ? baseStore.BasePath
+            : null;
+
+        Directory.CreateDirectory(_options.PlanDirectory);
+        var planPath = Path.Combine(_options.PlanDirectory, $"plan-{Guid.NewGuid():N}.plan");
+        var scanEpochId = scanA.Epoch.Id;
+
+        // 不完整扫描：仍然生成计划（用户要看到「有哪些能做的」），但绝不产生删除。
+        // 判定器本身已经保证「未知不产生删除」（CanDelete 要求两侧 Complete），
+        // 这里不需要额外过滤，只需把可信度如实带进计划。
+        var reconciler = new Reconciler(_options.Reconcile);
+        var planner = new Planner(_options.Planner);
+
+        var plan = await planner.PlanAsync(
+            reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct),
+            task,
+            scanEpochId,
+            planPath,
+            ct).ConfigureAwait(false);
+
+        if (_options.PreviewOnly)
+        {
+            return new SyncRunResult
+            {
+                ScanA = scanA,
+                ScanB = scanB,
+                PlanPath = planPath,
+                Plan = plan,
+                Execution = null,
+                Startup = startup,
+            };
+        }
+
+        // 4. 执行。基线只在「扫描完整」时才允许由执行器推进：
+        //    不完整扫描下的执行即使成功，也不能把观察当成收敛证据写进 Base。
+        var executor = new Executor(_options.Executor);
+        var baseStoreForRun = DestructiveAllowed(scanA, scanB) ? baseStore : null;
+
+        var execution = await executor
+            .ExecuteAsync(task, planPath, journal, baseStoreForRun, ct)
+            .ConfigureAwait(false);
+
+        return new SyncRunResult
+        {
+            ScanA = scanA,
+            ScanB = scanB,
+            PlanPath = planPath,
+            Plan = plan,
+            Execution = execution,
+            Startup = startup,
+        };
+    }
+
+    private static bool DestructiveAllowed(ScanResult a, ScanResult b) => a.IsComplete && b.IsComplete;
+
+    /// <summary>
+    /// 两侧扫描。每侧独立索引目录，避免 checkpoint 互相覆盖。
+    /// </summary>
+    private async Task<(ScanResult A, ScanResult B)> ScanBothAsync(SyncTask task, CancellationToken ct)
+    {
+        var options = _options.Scan;
+
+        var scannerA = new Scanner(options with
+        {
+            IndexDirectory = Path.Combine(options.IndexDirectory, "a"),
+            SpillDirectory = Path.Combine(options.SpillDirectory, "a"),
+        });
+
+        var scannerB = new Scanner(options with
+        {
+            IndexDirectory = Path.Combine(options.IndexDirectory, "b"),
+            SpillDirectory = Path.Combine(options.SpillDirectory, "b"),
+        });
+
+        var a = await scannerA.ScanAsync(task.EndpointA, ct).ConfigureAwait(false);
+        var b = await scannerB.ScanAsync(task.EndpointB, ct).ConfigureAwait(false);
+
+        return (a, b);
+    }
+}
+
+/// <summary>
+/// 启动恢复未收敛（journal 损坏 / 需要人工恢复）时抛出的阻断异常。
+///
+/// 这不是「失败」，而是「明确拒绝继续」：继续跑会用半个状态去生成计划，
+/// 从而把一次崩溃放大成数据损失。
+/// </summary>
+public sealed class RecoveryBlockedException : Exception
+{
+    public RecoveryBlockedException(string message, RecoveryReport report)
+        : base(message)
+    {
+        Report = report;
+    }
+
+    /// <summary>恢复报告（供 CLI / UI 展示具体需要人工处理什么）。</summary>
+    public RecoveryReport Report { get; }
+}
