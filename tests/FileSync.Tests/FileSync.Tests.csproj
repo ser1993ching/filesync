@@ -41,6 +41,14 @@
     </AssemblyAttribute>
   </ItemGroup>
 
+  <!--
+    跨版本状态夹具：由 .NET 8 构建真实写出的状态目录（journal / 扫描索引 / 基线），
+    供 CrossVersionStateTests 验证新版本能读懂旧版本状态（迁移 M4）。
+  -->
+  <ItemGroup>
+    <Content Include="Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- 分层门禁需要读取各项目的 csproj 以校验依赖方向。 -->
   <ItemGroup>
     <None Include="..\..\src\*\*.csproj"

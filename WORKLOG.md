@@ -10,12 +10,14 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 ## 1. 当前状态（2026-12-13 持续开发）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 ✅ / 1-5 ✅（回收区与版本区，含仅空目录回收）/ 1-6 ✅（启动恢复器）/ 1-7 ✅（孤儿临时文件清理与隔离区）/ 1-8 ✅（扫描 checkpoint 续扫）/ 1-9 ✅（本地端到端 TwoWay）/ 1-10 ⬜（端到端随机模型）。
-- 主线基线 `main`：`c009b74`（T1.8 收口修正后；GitHub + Gitee 同步以推送记录为准）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **457 项**（450 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 阶段 1 **进行中**：1-1 ~ 1-11 全部 ✅（含 T1.11 故障注入矩阵；剩 T1.12 低内存验收、T1.13 Host CLI → G1 门禁）。
+- **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
+  由用户 2026-12-13 的决定覆盖。
+- 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
+- 最新本地门禁：Build 0 warning / 0 error；Test **489 项**（482 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：T1.9 已收口，下一步 T1.10（端到端随机模型）
+## 2. 断点：T1.11 已收口 + .NET 11 迁移完成，下一步 T1.12（低内存验收）
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -32,11 +34,17 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
    收口时修正了三个真问题（详见 `WORKLOG.md` §20.2）。
 6. T1.9 ✅：本地端到端（真实 NTFS 双临时目录 + `WindowsFileSystemEndpoint`）覆盖
    预览→计划→执行→基线→二次零差异、双向创建/删除、空目录与嵌套空目录、非空保护、KeepBoth、类型冲突子树隔离、不完整扫描不推进基线。
-7. **T1.10 ⬜ 下一步**：端到端随机模型（性质 1–6，内存参考模型 + 种子可复现 + 覆盖全部判定类型 + ≥3 类故障注入）。
-8. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
+7. T1.10 ✅：端到端随机模型（真实 NTFS 双目录 + 7 类随机用户操作 + 3 类故障注入；
+   六条性质里最关键的一条改成「不允许静默不一致」而不是「必须一致」）。详见 §21。
+8. T1.11 ✅：故障注入矩阵 F01–F16 本地部分（矩阵报告 `docs/故障注入矩阵.md`；F01/F08/F09/F12/F14 补齐用例；
+   连续永久失败 N 次降级为需人工处理，清掉 §21.3 遗留债）。详见 §22。
+9. **.NET 11 迁移 ✅（本会话）**：TFM `net8.0` → `net11.0`，SDK 钉 11.0.101，
+   跨版本状态兼容用例 `CrossVersionStateTests`（用 .NET 8 真实写出的状态字节验证 .NET 11 可读）。详见 §23。
+10. **T1.12 ⬜ 下一步**：低内存验收（40 MB 级 + 100 万文件口径），迁移时的内存对照数据可直接复用（§23.3）。
+11. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
 
-最新本地门禁：**457 项测试**，450 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
-Format Verify 在本地 SDK 8.0.406 上对 3 个**未改动**的历史文件报差异（详见 §16.6），本次新增/修改文件格式干净。
+最新本地门禁：**489 项测试**，482 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
+Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
 
 ## 3. 里程碑进度
 
@@ -787,3 +795,75 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - ❌ F04（NAS 侧）/ F05 / F10 / F13 / F16 未做：需要真实 SMB、租约实现、事件队列 —— 归属阶段 2/3，
     报告 §3 已写清每条"为什么本地跑不了 + 归属哪个任务 + 触发条件"，不用本地假端点的结果冒充。
   - ⚠️ 100 万文件规模与绝对内存上限未做（T1.12 口径）；本轮只证"内存不随文件数线性增长"这条形状。
+
+## 23. 2026-12-13：.NET 8 → .NET 11 迁移（Phase A–D）
+
+用户决定：**由 .NET 8 迁移到 .NET 11**（覆盖 `docs/` 里原有的 .NET 8 约束；规范文档本身不改）。
+执行依据是监督目录的 `migration-dotnet11-plan.md`（Phase A–F）。
+
+### 23.1 提交序列
+
+| 提交 | 阶段 | 内容 |
+|---|---|---|
+| `0422502` | Phase A | 新增 `global.json`（SDK 11.0.101 / `rollForward=latestFeature`）；CI 两个作业同时安装 8.0.x + 11.0.1xx。**TFM 不动**，先证「换 SDK 不换 TFM」本身是绿的。 |
+| `b66a170` | Phase B | `Directory.Build.props`：`net8.0` → `net11.0`；`CrashWorker.csproj` 删掉重复的 TFM 行改为继承；`System.IO.Hashing` 8.0.0 → 11.0.1。 |
+| 本次 | Phase C/D | 跨版本状态兼容用例 + 迁移报告 + 本文档。 |
+
+### 23.2 结果：编译与分析器零阻力
+
+- 换 TFM 后 `dotnet build FileSync.sln` **0 错误 0 警告**，一条新 analyzer 规则都没冒出来
+  （`TreatWarningsAsErrors=true` + `AnalysisLevel=latest` 本来是预期的主要阻力）。
+- 原因值得记下来：仓库没有用 `BinaryFormatter` / `System.Drawing.Common` / `AppDomain` / `Thread.Abort` /
+  动态反射序列化这些"迁移雷区"，原生面只有 user32 / gdi32 / kernel32 共 25 处 `DllImport`——这些签名跨版本稳定。
+- **测试栈按「最小升级」原则没动**（`Microsoft.NET.Test.Sdk 17.11.1` / `xunit 2.9.2` / `coverlet 6.0.2` 仍工作正常）；
+  只升了 `System.IO.Hashing` 到 11.0.1 与运行时对齐。
+
+### 23.3 运行时行为验证（Phase D）
+
+| 验证项 | 方法 | 结果 |
+|---|---|---|
+| 用例集合 | `dotnet test --list-tests` 存档（`migration-baseline/tests-net8.txt`，485 项） | net11 上 485 项逐条仍存在，无用例消失 |
+| 功能 | 全量测试 Release 连跑两轮 | 489 项 = 482 通过 / 7 SMB 跳过 / 0 失败（489 = 485 + 新增 4 项跨版本用例），两轮一致 |
+| 随机模型 | `FILESYNC_MODEL_SEEDS=1..40` | 40 种子全绿（63 s），与 net8 结论一致 |
+| 内存（10 万条目扫描，`ScannerMemoryTests` 4 项） | 同一 DLL 用 `vstest` 跑 3 次，采样 testhost `WorkingSet64` 峰值 | net8：83.7 / 84.3 / 86.1 MB；**net11：84.1 / 83.3 / 82.6 MB** → 无回归（噪声内，中位数略低） |
+| 崩溃注入 | F01（复制 1%/50%/99% 强杀）/ F02 / F03 等含在 485 项内 | 全绿 |
+| 格式门禁 | `dotnet format FileSync.sln --verify-no-changes` | 全仓干净 —— 钉住 SDK 后 §16.6 记的 3 个历史文件差异消失，说明那本来就是 SDK 浮动导致的规则差异 |
+
+**内存测量口径**（写清楚免得被误读）：采样的是 testhost 进程 `WorkingSet64` 峰值，40 ms 一次；
+这是粗口径对照，不是 §5 六口径的完整报告，T1.12 仍要按规范补 Managed Heap / Private Bytes / Native / 句柄 / FSW 内核池。
+
+### 23.4 跨版本状态兼容（M4，本次新增用例）
+
+产品承诺「升级客户端不丢状态」，但「格式没变」只有拿旧版本写出的真实字节读一遍才算证明。
+做法：在 `.NET 8` 的 worktree（`0422502`，TFM 仍是 net8.0）里用**临时生成器**真实跑两轮同步
+（A 端 `readme.txt` / `docs/a.txt` / `docs/b.txt` / 空目录 `empty`，B 端 `only-b.txt` 第二轮被改），
+把生成的状态目录（journal / 扫描索引 / 基线 / 计划）提交为夹具
+`tests/FileSync.Tests/Fixtures/net8-state/`（47 KB，去掉 recycle 目录）。
+
+`CrossVersionStateTests`（4 项，`Category=IntegrationTests`）在 .NET 11 上验证：
+
+1. 夹具随测试输出一起落地（防止有人把 csproj 的 `Content` 项删了，用例静默不跑）。
+2. 基线索引 `snapshots/base.idx`：`Header.Version == 2`、footer 计数与枚举条目数一致、
+   6 个条目路径与类型正确、`docs/a.txt` 长度 5 —— 长度/类型字段位置没漂移。
+3. 四份扫描索引 `scans/{a,b}/*.idx`：全部可读、校验通过、条目合计 ≥ 6。
+4. `journal/state.log`：`ReplayAsync` 回放 ≥ 4 条、序号唯一且单调 —— 半条或 CRC 错会直接抛。
+
+> 生成器只存在于 net8 worktree，不进仓库；仓库里只留「旧版本写出的字节」和读它的用例。
+
+### 23.5 明确没做的事（避免误读为已完成）
+
+- **TFM 仍写 `net11.0`（没有改成 `net11.0-windows`）**：迁移期不同时改 TFM 形状，平台校验留给后续单独一步。
+- **`DllImport` 没有改 `LibraryImport`**：`Marshal.GetLastWin32Error` 语义要单独对照，按计划列为独立提交。
+- **发布形态未定**（self-contained / single-file / AOT 都没做）：属计划 Phase E，需要干净机验证。
+- **`.NET 11 的支持期**（STS，约 18 个月）未做产品决策：迁移完成 ≠ 发行基线确定，仍需在发布前确认。
+- **真实 NAS / 100 万文件长稳**没做（本来就是阶段 2 / T1.12 的口径）。
+
+### 23.6 踩坑
+
+1. **用 `-p:TargetFramework=net8.0` 造 net8 对照构建行不通**：全局属性不往 `ProjectReference` 传，
+   引用项目仍是 net11 → `NETSDK1005` / "不能被指向 net8.0 的项目引用"。正确做法是
+   `git worktree add --detach <旧提交>` 单独构建，这也正是本次生成跨版本夹具的方式。
+2. **`ScanIndexReader.IsVerified` 要读完才算数**：打开后立刻断言 IsVerified 会假红（footer 计数与页校验
+   在完整枚举后才成立）。用例里的断言顺序因此是"先枚举、再校验"。
+3. **取证式夹具的价值**：夹具一旦进仓库，就变成"存储格式向后兼容"的永久门禁；
+   以后任何人改 `ScanIndexFormat` 都会在这里撞红，比写在文档里的约定可靠。
