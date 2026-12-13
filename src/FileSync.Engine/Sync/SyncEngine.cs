@@ -1,6 +1,7 @@
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
+using FileSync.Engine.Availability;
 using FileSync.Engine.Cleanup;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
@@ -57,6 +58,23 @@ public sealed record SyncEngineOptions
     /// <summary>连续失败多少次后降级为“需人工处理”。</summary>
     public int MaxConsecutivePermanentFailures { get; init; } =
         PermanentFailureLedger.DefaultMaxConsecutiveFailures;
+
+    /// <summary>
+    /// 端点不可达时的退避重试配置（T2.3）。
+    ///
+    /// 触发条件很窄：只有**可用性丢失**类错误（EndpointUnavailable / Timeout / TransientIo）
+    /// 才会重试，且要消耗预算；权限拒绝、名称非法、文件被占用这些路径局部错误一律不重试。
+    /// </summary>
+    public RetryBackoffOptions Retry { get; init; } = RetryBackoffOptions.Default;
+
+    /// <summary>时钟注入（测试用；默认 UTC now）。</summary>
+    public Func<DateTimeOffset>? Clock { get; init; }
+
+    /// <summary>抖动采样注入（测试用；返回 [0,1]）。</summary>
+    public Func<double>? JitterSample { get; init; }
+
+    /// <summary>等待注入（测试用；默认 <see cref="Task.Delay(TimeSpan, CancellationToken)"/>）。</summary>
+    public Func<TimeSpan, CancellationToken, Task>? DelayStrategy { get; init; }
 }
 
 /// <summary>
@@ -85,6 +103,15 @@ public sealed record SyncRunResult
 
     /// <summary>启动序列报告；未执行时为 null。</summary>
     public StartupSequenceReport? Startup { get; init; }
+
+    /// <summary>A 端可用性快照（T2.3：断线/超时后可观测）。</summary>
+    public required EndpointAvailabilityReport AvailabilityA { get; init; }
+
+    /// <summary>B 端可用性快照。</summary>
+    public required EndpointAvailabilityReport AvailabilityB { get; init; }
+
+    /// <summary>本轮因端点不可达而重试的次数（0 = 一次跑通）。</summary>
+    public int RetryAttempts { get; init; }
 
     /// <summary>
     /// 本轮是否允许产生删除结论。
@@ -136,6 +163,16 @@ public sealed class SyncEngine
 
     /// <summary>
     /// 跑一轮同步。
+    ///
+    /// **外层带可用性退避重试**（T2.3）：端点整体不可达（断线 / 超时 / 传输错误）时，
+    /// 整轮作废并退避重跑 —— 而不是把一个瞬时抖动当成「这一轮失败」直接扔给用户。
+    ///
+    /// 为什么重试放在整轮外层而不是扫描器内部：
+    /// 断线是**端点级**事件，而扫描器已经保证「抛错就封存 checkpoint、不发布完成索引」，
+    /// 所以「整轮作废 → 退避 → 重跑」是最容易论证正确的形态（不存在半个观察被当成结论），
+    /// 在目录枚举深处做局部重试反而会和续扫/checkpoint 语义缠在一起。
+    ///
+    /// 硬约束：**不可达期间绝不产生破坏性判定**——预算用尽时直接抛出，不做任何删除。
     /// </summary>
     /// <param name="task">同步任务（两侧端点 + 方向 + 冲突策略）。</param>
     /// <param name="journal">状态 journal（恢复判定与操作审计）。</param>
@@ -150,6 +187,94 @@ public sealed class SyncEngine
         ArgumentNullException.ThrowIfNull(task);
         ArgumentNullException.ThrowIfNull(journal);
 
+        var availability = new Dictionary<string, EndpointAvailabilityTracker>(StringComparer.Ordinal)
+        {
+            [SideA] = CreateTracker(SideA),
+            [SideB] = CreateTracker(SideB),
+        };
+
+        var retries = 0;
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            try
+            {
+                var result = await RunOnceAsync(task, journal, baseStore, ct).ConfigureAwait(false);
+
+                // 整轮真的跑完了（两侧都做过实际 IO）——这是唯一能宣告 Healthy 的证据。
+                foreach (var tracker in availability.Values)
+                {
+                    tracker.OnIOSuccess();
+                }
+
+                return result with
+                {
+                    AvailabilityA = availability[SideA].Snapshot(),
+                    AvailabilityB = availability[SideB].Snapshot(),
+                    RetryAttempts = retries,
+                };
+            }
+            catch (EndpointSideFailureException failure)
+            {
+                var plan = RecordFailure(availability, failure.Side, failure.Failure.Kind);
+
+                if (plan is null || !plan.ShouldRetry)
+                {
+                    // 预算用尽或永久失败：直接把端点错误抛给调用方（CLI 映射为退出码 6）。
+                    throw failure.Failure;
+                }
+
+                retries++;
+                await DelayAsync(plan.Delay, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 记录一次端点失败并算出下一次重试计划。
+    ///
+    /// 返回 null 表示**不该重试**（路径局部错误：不让端点停摆，也不消耗退避预算）。
+    /// </summary>
+    private static RetryPlan? RecordFailure(
+        IReadOnlyDictionary<string, EndpointAvailabilityTracker> trackers,
+        string side,
+        EndpointErrorKind kind)
+    {
+        var sides = side == UnknownSide ? new[] { SideA, SideB } : new[] { side };
+
+        RetryPlan? plan = null;
+
+        foreach (var name in sides)
+        {
+            var tracker = trackers[name];
+
+            if (!tracker.OnIOFailure(kind))
+            {
+                continue;
+            }
+
+            plan = tracker.NextRetry();
+        }
+
+        return plan;
+    }
+
+    private EndpointAvailabilityTracker CreateTracker(string side) =>
+        new(side, _options.Retry, _options.Clock, _options.JitterSample);
+
+    private Task DelayAsync(TimeSpan delay, CancellationToken ct) =>
+        _options.DelayStrategy is { } strategy
+            ? strategy(delay, ct)
+            : Task.Delay(delay, ct);
+
+    private async Task<SyncRunResult> RunOnceAsync(
+        SyncTask task,
+        IStateStore journal,
+        BaseStore? baseStore,
+        CancellationToken ct)
+    {
         // 1. 启动序列：恢复 → 清理。恢复没收敛就整轮不启动。
         StartupSequenceReport? startup = null;
         if (_options.RunStartupSequence)
@@ -207,6 +332,8 @@ public sealed class SyncEngine
                 Plan = plan,
                 Execution = null,
                 Startup = startup,
+                AvailabilityA = Neutral(SideA),
+                AvailabilityB = Neutral(SideB),
             };
         }
 
@@ -219,9 +346,19 @@ public sealed class SyncEngine
         });
         var baseStoreForRun = DestructiveAllowed(scanA, scanB) ? baseStore : null;
 
-        var execution = await executor
-            .ExecuteAsync(task, planPath, journal, baseStoreForRun, ct)
-            .ConfigureAwait(false);
+        ExecutionSummary execution;
+        try
+        {
+            execution = await executor
+                .ExecuteAsync(task, planPath, journal, baseStoreForRun, ct)
+                .ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            // 执行阶段抛出的端点级错误：归不到具体哪一侧（条目层失败是逐项收集，不会抛），
+            // 因此两侧都记一笔（保守：宁可都当成可疑，也不漏判可用性）。
+            throw new EndpointSideFailureException(UnknownSide, ex);
+        }
 
         return new SyncRunResult
         {
@@ -231,8 +368,30 @@ public sealed class SyncEngine
             Plan = plan,
             Execution = execution,
             Startup = startup,
+            AvailabilityA = Neutral(SideA),
+            AvailabilityB = Neutral(SideB),
         };
     }
+
+    private static EndpointAvailabilityReport Neutral(string side) =>
+        new(
+            side,
+            EndpointAvailability.Healthy,
+            ConsecutiveFailures: 0,
+            LastFailure: null,
+            SinceFirstFailure: TimeSpan.Zero,
+            DestructiveAllowed: true,
+            RequiresExplicitProbe: false,
+            RejectedProbes: 0);
+
+    /// <summary>端点标记：A 侧。</summary>
+    private const string SideA = "a";
+
+    /// <summary>端点标记：B 侧。</summary>
+    private const string SideB = "b";
+
+    /// <summary>归不到具体侧（例如执行阶段整体抛错）。</summary>
+    private const string UnknownSide = "?";
 
     private static bool DestructiveAllowed(ScanResult a, ScanResult b) => a.IsComplete && b.IsComplete;
 
@@ -271,11 +430,51 @@ public sealed class SyncEngine
             SpillDirectory = Path.Combine(options.SpillDirectory, "b"),
         });
 
-        var a = await scannerA.ScanAsync(task.EndpointA, ct).ConfigureAwait(false);
-        var b = await scannerB.ScanAsync(task.EndpointB, ct).ConfigureAwait(false);
+        var a = await ScanSideAsync(SideA, scannerA, task.EndpointA, ct).ConfigureAwait(false);
+        var b = await ScanSideAsync(SideB, scannerB, task.EndpointB, ct).ConfigureAwait(false);
 
         return (a, b);
     }
+
+    /// <summary>
+    /// 扫一侧，并把端点级错误打上「哪一侧」的标记（外层重试需要知道该记谁的账）。
+    /// </summary>
+    private static async Task<ScanResult> ScanSideAsync(
+        string side,
+        Scanner scanner,
+        IFileSystemEndpoint endpoint,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await scanner.ScanAsync(endpoint, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            throw new EndpointSideFailureException(side, ex);
+        }
+    }
+}
+
+/// <summary>
+/// 带端点标记的端点级失败（引擎内部用）。
+///
+/// 存在的理由：重试预算要记在具体某一侧头上，而 <see cref="EndpointException"/> 不知道自己是哪一侧。
+/// 这个包装只在引擎内部传播，向外抛时一律解包回原始的 <see cref="EndpointException"/>（调用方的语义不变）。
+/// </summary>
+internal sealed class EndpointSideFailureException : Exception
+{
+    public EndpointSideFailureException(string side, EndpointException failure)
+        : base(failure.Message, failure)
+    {
+        Side = side;
+    }
+
+    /// <summary>哪一侧（"a" / "b"，或 "?" 表示归不到具体侧）。</summary>
+    public string Side { get; }
+
+    /// <summary>原始的端点异常。</summary>
+    public EndpointException Failure => (EndpointException)InnerException!;
 }
 
 /// <summary>

@@ -107,7 +107,8 @@ public sealed class TaskWorkspace : IDisposable
     public SyncEngineOptions BuildEngineOptions(
         bool previewOnly = false,
         bool runStartupSequence = true,
-        ExecutionOptions? executor = null)
+        ExecutionOptions? executor = null,
+        RetryBackoffOptions? retry = null)
     {
         var comparison = Comparison;
 
@@ -138,6 +139,9 @@ public sealed class TaskWorkspace : IDisposable
             // 连续永久失败台账：同一键连续永久失败 3 次后，该路径不再进计划
             // （WORKLOG §21.3 遗留债）。
             PermanentFailureLedgerPath = Layout.FailureLedgerPath,
+
+            // 端点不可达的退避重试（T2.3）。测试需要注入「不真的等待」的策略时，从这里传。
+            Retry = retry ?? RetryBackoffOptions.Default,
         };
     }
 

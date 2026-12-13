@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Engine.Availability;
 using FileSync.Engine.Sync;
 
 namespace FileSync.Host.Commands;
@@ -107,6 +109,13 @@ public static class SyncCommand
                 ["mode"] = preview ? "preview" : "run",
                 ["destructiveAllowed"] = result.DestructiveAllowed,
                 ["baseAdvanced"] = result.BaseAdvanced,
+                // T2.3：可用性快照（断线/超时恢复后能看出这一轮经历了什么）。
+                ["availability"] = new JsonObject
+                {
+                    ["a"] = AvailabilityJson(result.AvailabilityA),
+                    ["b"] = AvailabilityJson(result.AvailabilityB),
+                },
+                ["retryAttempts"] = result.RetryAttempts,
                 ["plan"] = new JsonObject
                 {
                     ["itemCount"] = result.Plan.ItemCount,
@@ -158,6 +167,22 @@ public static class SyncCommand
                 lines: DescribeLines(result));
         }
     }
+
+    /// <summary>
+    /// 可用性快照转 JSON（T2.3）。
+    ///
+    /// 放进 result 而不是 diagnostics：它是**判定依据**（这一轮的删除判定有没有被放行），
+    /// 不是耗时之类的诊断噪声。只有「距首次失败多久」随轮次变化，刻意不导出。
+    /// </summary>
+    private static JsonObject AvailabilityJson(EndpointAvailabilityReport report) => new()
+    {
+        ["state"] = report.State.ToString(),
+        ["destructiveAllowed"] = report.DestructiveAllowed,
+        ["requiresExplicitProbe"] = report.RequiresExplicitProbe,
+        ["consecutiveFailures"] = report.ConsecutiveFailures,
+        ["lastFailure"] = report.LastFailure?.ToString(),
+        ["rejectedProbes"] = report.RejectedProbes,
+    };
 
     /// <summary>按执行结果决定退出码。</summary>
     private static int DecideExitCode(SyncRunResult result) => SyncExitPolicy.Decide(

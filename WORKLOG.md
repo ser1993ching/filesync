@@ -13,12 +13,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
   T1.13 Host CLI 完整化），G1 六项全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
 - 阶段 2 **已开工**：T2.1（能力 → 行为判定表）✅ 见 §29；其余任务卡硬件（X1 管理员 USN 复跑、X2 真实 NAS 探测）。
-  T2.3 已落下第一刀（退避策略 + 端点可用性状态机，纯逻辑，见 §30）；
-  下一步：T2.3 第二刀（把可用性接进扫描/计划 + 调度器 + 恢复后补偿对账），X 轨道出结论后进 T2.2。
+  T2.3 已落两刀：退避策略 + 可用性状态机（§30）、引擎外层退避重试与零破坏性保证（§31）；
+  剩「恢复后补偿对账」（跨轮证据落 journal + 强制全量 + 健康轮次前禁止删除）。X 轨道出结论后进 T2.2。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **573 项**（566 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **577 项**（570 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.3
@@ -1394,3 +1394,71 @@ TrustChangeNotifications Degraded / MultiClientLease Allowed
 - Test **573 项 = 566 通过 / 7 SMB 跳过 / 0 失败**（543 + 30 项新增 `RetryBackoffTests`）；
 - `dotnet format --verify-no-changes` 干净（新文件再次踩到 LF/CRLF：写文件后要统一转 CRLF，见 §29.5）；
 - Architecture Gate 全通过。
+
+## 31. 2026-12-13：T2.3 第二刀 —— 把可用性接进引擎（外层退避重试 + 零破坏性保证）
+
+> 第一刀只落了纯逻辑（§30）。这一刀让引擎真的按它行事，并且**改了一处行为**：
+> 端点不可达不再「一失败就整轮扔给用户」，而是先退避重试。
+
+### 31.1 改了什么
+
+`SyncEngine.RunAsync` 拆成两层：外层是**可用性重试循环**，内层是一次完整的编排（原逻辑）。
+
+| 触发 | 行为 |
+|---|---|
+| 可用性丢失（`EndpointUnavailable` / `Timeout` / `TransientIo`） | 整轮作废 → 退避 → 重跑一轮；失败次数记到**具体哪一侧**的账上 |
+| 路径局部错误（`AccessDenied` / `NotFound` / `Locked` / `InvalidName` / …） | **不重试**，直接抛（重试它只等于把一个被占用文件放大成整轮卡住） |
+| 预算用尽 | 直接抛原始 `EndpointException`（CLI 仍是退出码 6），**不做任何删除** |
+| 一轮真的跑完 | 两侧 tracker `OnIOSuccess()` → `Healthy`。整轮跑完是唯一「实际 IO 成功」的强证据 |
+
+侧别归属：`EndpointException` 不知道自己是哪一侧，所以扫描按侧包一层
+`EndpointSideFailureException`（引擎内部类型，对外抛时一律解包回原始端点异常，调用方语义不变）。
+执行阶段整体抛错时归不到具体侧 → 两侧**都**记一笔（保守：宁可都当可疑，也不漏判）。
+
+### 31.2 为什么重试放在整轮外层（而不是扫描器内部）
+
+断线是**端点级**事件，而扫描器已经保证「抛错就封存 checkpoint、不发布完成索引」
+（`Scanner.cs` 的枚举失败分支）。所以「整轮作废 → 退避 → 重跑」不存在「半个观察被当成结论」的可能，
+正确性最好论证；反过来在目录枚举深处做局部重试，就要和续扫/checkpoint 语义纠缠 —— 那是 bug 温床。
+
+### 31.3 可观测（`sync --json` 的 `result`）
+
+```json
+"availability": {
+  "a": { "state": "Healthy", "destructiveAllowed": true, "requiresExplicitProbe": false,
+         "consecutiveFailures": 0, "lastFailure": null, "rejectedProbes": 0 },
+  "b": { … }
+},
+"retryAttempts": 0
+```
+
+放在 `result` 而不是 `diagnostics`：它是**判定依据**（这一轮能不能删），不是耗时噪声。
+只有「距首次失败多久」随轮次变化，刻意不导出（那才是 diagnostics 该管的东西）。
+
+### 31.4 用例（真 NTFS + 真端点，等待策略注入成空操作）
+
+| 用例 | 断言 |
+|---|---|
+| `断线两次后恢复_整轮重试并收敛` | `RetryAttempts == 2`、文件真的复制过去、基线推进、两侧回到 `Healthy` |
+| `重试预算用尽_直接抛端点错误_不留半个结果` | 抛 `EndpointUnavailable`；**B 侧什么都没有、基线文件不存在** |
+| `权限拒绝不重试_只试一次就停手` | 抛 `AccessDenied`；根枚举只被调用 1 次（`AccessDenied` 不消耗退避预算） |
+| `sync的json带可用性快照与重试次数`（Host CLI） | 正常轮次 `state=Healthy`、`destructiveAllowed=true`、`retryAttempts=0` |
+
+> 踩坑：加了重试之后 `SyncEngineEndToEndTests` 从 5 s 涨到 **67 s** ——
+> 旧用例注入的是「端点一直不可达」，于是它把生产的 60 秒预算真的睡完了。
+> 修法：`TaskWorkspace.BuildEngineOptions` 增加 `retry` 参数，该用例显式传 `MaxAttempts = 1`。
+> 教训：**重试预算一类的时间常量进入生产默认值后，任何「期望它失败」的旧用例都要显式缩短预算**，
+> 否则测试会悄悄变慢而不是变红。
+
+### 31.5 还没做（T2.3 剩「恢复后补偿对账」）
+
+跨轮证据还没落盘：进程内 tracker 只护住「这一轮」。真正的危险形态是**下一轮**——
+链路恢复了、扫描「完整」了，于是删除被放行。要做：
+把「发生过可用性丢失」写进 journal，下一轮读到就**强制全量扫描 + 继续禁止删除**，
+直到一轮健康扫描完成（对应 F04/F05 的补偿对账）。
+
+### 31.6 门禁
+
+- Build 0 warning / 0 error；
+- Test **577 项 = 570 通过 / 7 SMB 跳过 / 0 失败**（573 + 4 项新增；套件耗时回到 15 s）；
+- `dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。

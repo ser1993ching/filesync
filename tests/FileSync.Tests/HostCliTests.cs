@@ -482,6 +482,26 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public async Task sync的json带可用性快照与重试次数()
+    {
+        // T2.3：断线重试是否发生、端点是否健康，属于**判定依据**（决定这一轮能不能删），
+        // 所以放在 result 而不是 diagnostics。
+        await File.WriteAllTextAsync(Path.Combine(_rootA, "x.txt"), "x");
+
+        Run("task", "add", "--task-id", "avail", "--name", "可用性", "--root-a", _rootA, "--root-b", _rootB);
+
+        var run = Run("--json", "sync", "--task-id", "avail", "--run");
+
+        Assert.Equal(ExitCodes.Success, run.Code);
+
+        var result = JsonNode.Parse(run.Output)!["result"]!;
+
+        Assert.Equal("Healthy", result["availability"]!["a"]!["state"]!.GetValue<string>());
+        Assert.True(result["availability"]!["a"]!["destructiveAllowed"]!.GetValue<bool>());
+        Assert.Equal(0, result["retryAttempts"]!.GetValue<int>());
+    }
+
+    [Fact]
     public void 预览与执行必须二选一()
     {
         Run(

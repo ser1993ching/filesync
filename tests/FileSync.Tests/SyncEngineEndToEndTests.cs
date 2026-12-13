@@ -541,7 +541,11 @@ public sealed class SyncEngineEndToEndTests : IDisposable
         var broken = new FailingEndpoint(_task.EndpointA);
 
         var brokenTask = _task with { EndpointA = broken };
-        var engine = new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false));
+
+        // 这个用例要的是「端点一直不可达」的最终结果，不是退避过程：
+        // 给一次尝试的预算，否则它会真的把生产预算（60 秒）睡完。
+        var noRetry = RetryBackoffOptions.Default with { MaxAttempts = 1 };
+        var engine = new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false, retry: noRetry));
 
         await Assert.ThrowsAnyAsync<Exception>(
             () => engine.RunAsync(brokenTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None));
