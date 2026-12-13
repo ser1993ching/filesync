@@ -87,22 +87,41 @@ public sealed class TemporaryFileCleaner
 
         var diagnostics = new List<string>();
         var sides = new[] { (Side: "a", Endpoint: task.EndpointA), (Side: "b", Endpoint: task.EndpointB) };
+        var actions = new List<TemporaryFileCleanupAction>();
+        var reasonCounts = new Dictionary<CleanupReason, int>();
 
         // 1. 扫描端点根，找临时文件候选（流式，内存与目录规模无关）。
         var candidates = new List<(string Side, IFileSystemEndpoint Endpoint, TemporaryFileCandidate Candidate)>();
         var truncated = false;
+        var scannedFiles = 0;
+        var notTemporaryFiles = 0;
 
         foreach (var (side, endpoint) in sides)
         {
-            await foreach (var candidate in ScanAsync(endpoint, ct).ConfigureAwait(false))
+            await foreach (var file in ScanAsync(endpoint, ct).ConfigureAwait(false))
             {
+                scannedFiles++;
+
+                if (!file.IsTemporary)
+                {
+                    // 不是本工具的临时文件：完全不动（只计数）。
+                    notTemporaryFiles++;
+                    continue;
+                }
+
                 if (candidates.Count >= _options.MaxEntriesPerRun)
                 {
                     truncated = true;
                     break;
                 }
 
-                candidates.Add((side, endpoint, candidate));
+                candidates.Add((side, endpoint, new TemporaryFileCandidate
+                {
+                    Path = file.Path,
+                    TargetName = file.TargetName,
+                    OperationId = file.OperationId,
+                    Length = file.Length,
+                }));
             }
 
             if (truncated)
@@ -111,17 +130,20 @@ public sealed class TemporaryFileCleaner
             }
         }
 
+        if (notTemporaryFiles > 0)
+        {
+            reasonCounts[CleanupReason.NotTemporaryName] = notTemporaryFiles;
+        }
+
         if (candidates.Count == 0)
         {
-            return Empty();
+            return Empty(scannedFiles, notTemporaryFiles);
         }
 
         // 2. 重放一次 journal，只保留候选文件涉及的 OperationId 的归属状态。
         var ownerships = await CollectOwnershipAsync(journal, candidates, ct).ConfigureAwait(false);
 
         // 3. 逐个判定并处置。
-        var actions = new List<TemporaryFileCleanupAction>();
-        var reasonCounts = new Dictionary<CleanupReason, int>();
         var deleted = 0;
         var quarantined = 0;
         var kept = 0;
@@ -167,7 +189,8 @@ public sealed class TemporaryFileCleaner
 
         return new TemporaryFileCleanupReport
         {
-            ScannedCount = candidates.Count,
+            ScannedCount = scannedFiles,
+            TemporaryFileCount = candidates.Count,
             DeletedCount = deleted,
             QuarantinedCount = quarantined,
             KeptCount = kept,
@@ -194,23 +217,38 @@ public sealed class TemporaryFileCleaner
         public long Length { get; init; }
     }
 
+    /// <summary>扫描到的文件（临时文件与非临时文件都算扫描数）。</summary>
+    private readonly record struct ScannedFile
+    {
+        public required RelativePath Path { get; init; }
+
+        /// <summary>是否符合临时文件命名约定（能解析出 OperationId）。</summary>
+        public required bool IsTemporary { get; init; }
+
+        public required string TargetName { get; init; }
+
+        public required string OperationId { get; init; }
+
+        public long Length { get; init; }
+    }
+
     /// <summary>
-    /// 递归扫描端点根，产出临时文件候选。
+    /// 递归扫描端点根，产出扫描到的文件。
     ///
     /// 递归深度有界（<see cref="TemporaryFileCleanupOptions.MaxDepth"/>），
     /// 广度是流式的：任何时刻只持有当前目录的枚举器。
     /// </summary>
-    private async IAsyncEnumerable<TemporaryFileCandidate> ScanAsync(
+    private async IAsyncEnumerable<ScannedFile> ScanAsync(
         IFileSystemEndpoint endpoint,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        await foreach (var candidate in WalkAsync(endpoint, RelativePath.Root, 0, ct).ConfigureAwait(false))
+        await foreach (var file in WalkAsync(endpoint, RelativePath.Root, 0, ct).ConfigureAwait(false))
         {
-            yield return candidate;
+            yield return file;
         }
     }
 
-    private async IAsyncEnumerable<TemporaryFileCandidate> WalkAsync(
+    private async IAsyncEnumerable<ScannedFile> WalkAsync(
         IFileSystemEndpoint endpoint,
         RelativePath directory,
         int depth,
@@ -234,16 +272,14 @@ public sealed class TemporaryFileCleaner
             }
 
             // 条件 1：文件名能解析出 OperationId。解析不出来 → 不是本工具的临时文件，完全不动。
-            if (!TemporaryFileNaming.TryParse(entry.Path.Name, out var targetName, out var operationId))
-            {
-                continue;
-            }
+            var isTemporary = TemporaryFileNaming.TryParse(entry.Path.Name, out var targetName, out var operationId);
 
-            yield return new TemporaryFileCandidate
+            yield return new ScannedFile
             {
                 Path = entry.Path,
-                TargetName = targetName,
-                OperationId = operationId,
+                IsTemporary = isTemporary,
+                TargetName = isTemporary ? targetName : string.Empty,
+                OperationId = isTemporary ? operationId : string.Empty,
                 Length = entry.Length,
             };
         }
@@ -435,7 +471,7 @@ public sealed class TemporaryFileCleaner
         // 五条件全部成立 → 可以删除。
         if (!_options.AllowDelete)
         {
-            return Keep(side, candidate, CleanupReason.None, "按配置未启用删除，临时文件保留。");
+            return Skip(side, candidate, CleanupReason.DeleteDisabled, "按配置未启用删除，临时文件跳过。");
         }
 
         try
@@ -481,7 +517,7 @@ public sealed class TemporaryFileCleaner
     {
         if (!_options.AllowQuarantine)
         {
-            return Keep(side, candidate, reason, message + "（按配置未启用隔离，保留）");
+            return Skip(side, candidate, CleanupReason.QuarantineDisabled, message + "（按配置未启用隔离，跳过）");
         }
 
         var stateRoot = endpoint.Descriptor.StateRootPath;
@@ -562,6 +598,21 @@ public sealed class TemporaryFileCleaner
             Message = message,
         };
 
+    /// <summary>本次不处理（既不删也不隔离）。</summary>
+    private static TemporaryFileCleanupAction Skip(
+        string side,
+        TemporaryFileCandidate candidate,
+        CleanupReason reason,
+        string message) => new()
+        {
+            Side = side,
+            Path = candidate.Path.Value,
+            OperationId = candidate.OperationId,
+            Disposition = TemporaryFileDisposition.Skipped,
+            Reason = reason,
+            Message = message,
+        };
+
     /// <summary>租约是否仍然有效（挡住清理）。</summary>
     private async Task<bool> IsLeaseActiveAsync(string? taskId, CancellationToken ct)
     {
@@ -616,16 +667,26 @@ public sealed class TemporaryFileCleaner
         await journal.AppendAsync(type, "cleanup", bytes, ct).ConfigureAwait(false);
     }
 
-    private static TemporaryFileCleanupReport Empty() => new()
+    private static TemporaryFileCleanupReport Empty(int scannedFiles = 0, int notTemporaryFiles = 0)
     {
-        ScannedCount = 0,
-        DeletedCount = 0,
-        QuarantinedCount = 0,
-        KeptCount = 0,
-        SkippedCount = 0,
-        DeletedBytes = 0,
-        Truncated = false,
-        ReasonCounts = new Dictionary<CleanupReason, int>(),
-        Actions = [],
-    };
+        var reasonCounts = new Dictionary<CleanupReason, int>();
+        if (notTemporaryFiles > 0)
+        {
+            reasonCounts[CleanupReason.NotTemporaryName] = notTemporaryFiles;
+        }
+
+        return new TemporaryFileCleanupReport
+        {
+            ScannedCount = scannedFiles,
+            TemporaryFileCount = 0,
+            DeletedCount = 0,
+            QuarantinedCount = 0,
+            KeptCount = 0,
+            SkippedCount = 0,
+            DeletedBytes = 0,
+            Truncated = false,
+            ReasonCounts = reasonCounts,
+            Actions = [],
+        };
+    }
 }

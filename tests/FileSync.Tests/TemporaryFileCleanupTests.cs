@@ -39,7 +39,8 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         var report = await new TemporaryFileCleaner().CleanupAsync(
             CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
 
-        Assert.Equal(1, report.ScannedCount);
+        Assert.Equal(2, report.ScannedCount);
+        Assert.Equal(1, report.TemporaryFileCount);
         Assert.Equal(1, report.DeletedCount);
         Assert.Equal(0, report.QuarantinedCount);
 
@@ -63,9 +64,13 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         var report = await new TemporaryFileCleaner().CleanupAsync(
             CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
 
-        Assert.Equal(0, report.ScannedCount);
+        Assert.Equal(2, report.ScannedCount);
+        Assert.Equal(0, report.TemporaryFileCount);
         Assert.Equal(0, report.DeletedCount);
         Assert.Equal(0, report.QuarantinedCount);
+
+        // 不符合命名约定的文件按原因分类统计（完全不动）。
+        Assert.Equal(2, report.ReasonCounts[CleanupReason.NotTemporaryName]);
 
         // 用户文件一个都不能动。
         Assert.True(endpoint.FileExists("dir/my-backup.filesync-tmp.bak"));
@@ -84,6 +89,7 @@ public sealed class TemporaryFileCleanupTests : IDisposable
             CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
 
         Assert.Equal(1, report.ScannedCount);
+        Assert.Equal(1, report.TemporaryFileCount);
         Assert.Equal(0, report.DeletedCount);
         Assert.Equal(1, report.QuarantinedCount);
         Assert.Equal(1, report.ReasonCounts[CleanupReason.UnknownOperation]);
@@ -205,6 +211,29 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         Assert.Equal(1, report.KeptCount);
         Assert.Equal(1, report.ReasonCounts[CleanupReason.UsageUnknown]);
         Assert.True(endpoint.FileExists(temporary));
+    }
+
+    [Fact]
+    public async Task 配置未启用删除_临时文件跳过不删不隔离()
+    {
+        var endpoint = NewEndpoint();
+        var temporary = AddTemporaryFile(endpoint, "dir", OperationId);
+
+        var journal = new InMemoryStateStore();
+        await AppendAsync(journal, StateRecordType.OperationPrepared, OperationId);
+        await AppendAsync(journal, StateRecordType.OperationCompleted, OperationId);
+
+        var report = await new TemporaryFileCleaner(new TemporaryFileCleanupOptions { AllowDelete = false })
+            .CleanupAsync(CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
+
+        Assert.Equal(1, report.SkippedCount);
+        Assert.Equal(0, report.DeletedCount);
+        Assert.Equal(0, report.QuarantinedCount);
+        Assert.Equal(1, report.ReasonCounts[CleanupReason.DeleteDisabled]);
+
+        // 既不删也不隔离：文件原封不动。
+        Assert.True(endpoint.FileExists(temporary));
+        Assert.Equal(0, endpoint.QuarantineCount);
     }
 
     [Fact]
@@ -385,6 +414,7 @@ public sealed class TemporaryFileCleanupTests : IDisposable
             CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
 
         Assert.Equal(3, report.ScannedCount);
+        Assert.Equal(3, report.TemporaryFileCount);
         Assert.Equal(1, report.DeletedCount);
         Assert.Equal(1, report.KeptCount);
         Assert.Equal(1, report.QuarantinedCount);

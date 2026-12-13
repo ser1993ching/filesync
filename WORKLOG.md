@@ -12,7 +12,7 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **进行中**：1-1 ✅ / 1-2 ✅ / 1-3 ✅ / 1-4 ✅ / 1-5 ✅（回收区与版本区，含仅空目录回收）/ 1-6 ✅（启动恢复器：七行判定表 + 崩溃注入验收）/ 1-7 ✅（孤儿临时文件清理与隔离区）/ 1-8 ⬜。
 - 主线基线 `main`：`b47919e`（T1.5 收口后的主线基线；T1.6 的提交在本地，**未推送**）。
-- 最新本地门禁：Build 0 warning / 0 error；Test 408 项（401 passed、7 SMB skipped、0 failed）；Architecture Gate 23 项全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test 409 项（402 passed、7 SMB skipped、0 failed）；Architecture Gate 23 项全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：T1.7 已收口，下一步 T1.8（扫描 checkpoint 续扫）
@@ -30,7 +30,7 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 5. T1.9：本地端到端覆盖空目录、嵌套空目录、双向创建/删除、非空保护和类型冲突。
 6. **回收区界面（查看/定位/还原）属阶段 4。**
 
-最新本地门禁：408 项测试，401 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 23 项通过。
+最新本地门禁：409 项测试，402 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 23 项通过。
 Format Verify 在本地 SDK 8.0.406 上对 3 个**未改动**的历史文件报差异（详见 §16.6），本次新增/修改文件格式干净。
 
 ## 3. 里程碑进度
@@ -45,7 +45,7 @@ Format Verify 在本地 SDK 8.0.406 上对 3 个**未改动**的历史文件报�
 | 1-4 | 计划生成 + 事务执行收口（扩展目录同步） | Draft PR #3；目录判定/创建事务、Base 与计划格式边界加固已提交 | `f65c604` CI 全绿；目录删除/恢复未实现 |
 | 1-5 | 回收区与版本区（含仅空目录回收、删除熔断） | `a87f300` | 368 项 |
 | 1-6 | 启动恢复器（七行判定表 + 目录/删除恢复 + 崩溃注入） | 本地提交（未推送） | 394 项 |
-| 1-7 | 孤儿临时文件清理与隔离区（五条件 + 隔离区 + 结构化报告） | 本地提交（未推送） | 408 项 |
+| 1-7 | 孤儿临时文件清理与隔离区（五条件 + 隔离区 + 结构化报告） | 本地提交（未推送） | 409 项 |
 
 ## 4. 阶段 0 固化的工程硬约束（实现时不得违反）
 
@@ -557,13 +557,16 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   - 恢复未收敛（journal 损坏 / 需人工恢复）时**不做清理**，更不启动监控与新计划；
   - 清理在恢复判定之后：恢复仍在引用（或无法收敛）的操作，其临时文件一律保留；
   - 清理本身可重复执行：没有候选文件就什么都不做（第二次启动零动作、零写入）。
-- 结构化报告 `TemporaryFileCleanupReport`：扫描数、删除数、隔离数、保留数、跳过数、
-  删除字节数、按原因分类的统计、有界的逐条明细、诊断信息 —— 供 Host/CLI 与 UI 使用（UI 属阶段 4）。
+- 结构化报告 `TemporaryFileCleanupReport`：扫描数（扫到的全部文件）、临时文件候选数、
+  删除数、隔离数、保留数、跳过数（本次配置不允许处理）、删除字节数、
+  按原因分类的统计（`NotTemporaryName` / `UnknownOperation` / `LiveOperation` /
+  `ManualRecoveryPending` / `TaskLeaseActive` / `FileInUse` / `UsageUnknown` / `DeleteFailed` …）、
+  有界的逐条明细、诊断信息 —— 供 Host/CLI 与 UI 使用（UI 属阶段 4）。
 
 ### 19.4 收口状态与能力声明
 
-- 本地门禁：Build 0 warning / 0 error；Test **408 项**（401 通过 / 7 SMB 跳过 / 0 失败）；
-  Architecture Gate 23 项全通过。新增测试 14 项（394 → 408）。
+- 本地门禁：Build 0 warning / 0 error；Test **409 项**（402 通过 / 7 SMB 跳过 / 0 失败）；
+  Architecture Gate 23 项全通过。新增测试 15 项（394 → 409）。
 - **能力声明（可对外说）**：
   - ✅ 孤儿临时文件可安全清理：五条件缺一不可，证据不足一律不删；
   - ✅ 归属存疑的临时文件进隔离区并留原路径与原因，人工可回溯；

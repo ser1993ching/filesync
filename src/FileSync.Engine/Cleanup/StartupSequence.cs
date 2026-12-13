@@ -95,6 +95,7 @@ public sealed class StartupSequence
     private static TemporaryFileCleanupReport EmptyCleanup() => new()
     {
         ScannedCount = 0,
+        TemporaryFileCount = 0,
         DeletedCount = 0,
         QuarantinedCount = 0,
         KeptCount = 0,

@@ -48,6 +48,12 @@ public enum CleanupReason
     /// <summary>删除失败。</summary>
     DeleteFailed,
 
+    /// <summary>本次配置不允许删除（只保留与报告）。</summary>
+    DeleteDisabled,
+
+    /// <summary>本次配置不允许移入隔离区（只保留与报告）。</summary>
+    QuarantineDisabled,
+
     /// <summary>隔离区不可用（没有任务数据目录）。</summary>
     QuarantineUnavailable,
 
@@ -85,8 +91,11 @@ public sealed record TemporaryFileCleanupAction
 /// </summary>
 public sealed record TemporaryFileCleanupReport
 {
-    /// <summary>扫描到的临时文件候选数。</summary>
+    /// <summary>扫描到的文件总数（两个端点根下的所有文件）。</summary>
     public required int ScannedCount { get; init; }
+
+    /// <summary>其中属于本工具的临时文件候选数（文件名符合临时文件命名约定）。</summary>
+    public required int TemporaryFileCount { get; init; }
 
     /// <summary>删除数（已证明是孤儿）。</summary>
     public required int DeletedCount { get; init; }
@@ -97,7 +106,7 @@ public sealed record TemporaryFileCleanupReport
     /// <summary>保留数（仍在使用 / 是证据 / 无法判断占用状态）。</summary>
     public required int KeptCount { get; init; }
 
-    /// <summary>跳过数（不是本工具的临时文件，完全不动）。</summary>
+    /// <summary>跳过数（本次配置不允许处理：既不删也不隔离）。</summary>
     public required int SkippedCount { get; init; }
 
     /// <summary>删除释放的字节数。</summary>
