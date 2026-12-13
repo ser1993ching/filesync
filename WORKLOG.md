@@ -13,14 +13,15 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
   T1.13 Host CLI 完整化），G1 六项全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
 - 阶段 2 **已开工**：T2.1（能力 → 行为判定表）✅ 见 §29；其余任务卡硬件（X1 管理员 USN 复跑、X2 真实 NAS 探测）。
-  下一步：X 轨道（X1 / X2）出结论 → T2.2 SMB 实机集成。
+  T2.3 已落下第一刀（退避策略 + 端点可用性状态机，纯逻辑，见 §30）；
+  下一步：T2.3 第二刀（把可用性接进扫描/计划 + 调度器 + 恢复后补偿对账），X 轨道出结论后进 T2.2。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **543 项**（536 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **573 项**（566 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：阶段 1 已出闸（G1 通过），下一步阶段 2 的 X 轨道
+## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.3
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -1336,3 +1337,60 @@ TrustChangeNotifications Degraded / MultiClientLease Allowed
 - `dotnet format --verify-no-changes` 干净（新文件是 LF，被格式门禁抓到并转成 CRLF —— 记一笔：
   编辑器/工具写文件时要注意行尾，否则 `format --verify-no-changes` 会红）；
 - Architecture Gate 全通过（新增类型落在 Abstractions，未引入反向依赖）。
+
+## 30. 2026-12-13：T2.3 第一刀 —— 退避策略与端点可用性状态机（纯逻辑，尚未接入引擎）
+
+> 为什么先做这个：阶段 2 其余任务卡真实 NAS，但**断线语义**是剩下唯一「数据丢失级」的未实现风险，
+> 而且它是 T2.4 租约接管、T2.6 周期对账的前置。本刀只落纯逻辑，**不改任何现有行为**。
+
+### 30.1 现在的断线保护只有一个兜底
+
+「扫描不完整 → 不许删」挡不住真正的危险形态：**重连后的下一轮**。
+链路恢复了、扫描「完整」了，删除判定于是被放行 —— 如果恢复只是链路层面恢复、
+服务端数据还没回来，这一轮就会把「读到的空目录」当成「用户删光了」。
+规范（NAS 适配层 §10）要求的三件事现在一行代码都没有：退避 + 抖动 + 预算、
+不可达期间暂停判定与删除、恢复必须实际读写确认。
+
+### 30.2 落了两块纯逻辑
+
+**`RetryBackoff`（Abstractions/Endpoints）**
+
+- `DelayFor(attempt, options, jitterSample)`：指数增长 + 上限封顶 + ±抖动，采样 0.5 等于不加抖动，
+  所以「裸退避曲线」本身可断言，抖动只验边界；
+- `NextAttempt(kind, completedAttempts, elapsed, options, jitterSample)`：
+  `Retry` / `StopPermanent`（永久失败直接停手）/ `BudgetExhausted`（预算用尽，转而要求实际探测）；
+- `IsRetryable` 成为**单一事实来源**：`EndpointException.IsRetryable` 改为委托它，
+  免得「异常上说的」和「调度器做的」两处结论漂移。
+
+默认常量按**实验五实测标定**：断线后恢复可用需要 58 次 / 29.5 s，
+预算给到 60 s（约 2 倍余量），累计等待 0.25 / 0.5 / 1 / 2 / 4 / 8 / 8 … 秒。
+有一条用例专门守这个标定：累计等待必须能越过 29.5 s，且次数预算不得先于时间预算耗尽。
+真机遇到更长期断线时**加大 `MaxElapsed` 而不是缩短间隔**（缩短间隔只会惊群）。
+
+**`EndpointAvailabilityTracker`（Engine/Availability）**
+
+三态 `Healthy / Degraded / Unavailable`，而不是布尔：
+
+| 规则 | 理由 |
+|---|---|
+| 只有 `Healthy` 才 `DestructiveAllowed` | 不可达期间的「远端缺失」不能当删除依据（实验五：断线报 53，不是 2/3） |
+| 只有**可用性丢失**类错误才改变状态 | `AccessDenied / NotFound / Locked / InvalidName` 是路径局部错误，一个用户锁着的文件不该让整轮删除停摆 |
+| 预算用尽 → `Unavailable`，必须 `TryConfirmRecovery` | 规范：恢复判定必须实际做一次读写 |
+| `TryConfirmRecovery(actualIoPerformed: false, …)` → **拒绝**并计数 | 不接受「连上了 / 句柄能打开」当证据 —— 伪删除就是从这种"看起来恢复了"开始的 |
+
+时钟与抖动都外部注入，所以时间语义全是精确断言，不靠 sleep。
+
+### 30.3 本刀**没有**做的事（下一步）
+
+1. 引擎还没消费这个状态机：扫描/计划还没有「不可达期间暂停破坏性判定」的接线；
+2. 没有调度器（谁在什么时候 `NextRetry` 并真的等待/重试）；
+3. 没有恢复后的补偿对账（F04/F05）。
+
+这三件是第二刀，会改引擎行为，需要单独的用例与门禁。
+
+### 30.4 门禁
+
+- Build 0 warning / 0 error；
+- Test **573 项 = 566 通过 / 7 SMB 跳过 / 0 失败**（543 + 30 项新增 `RetryBackoffTests`）；
+- `dotnet format --verify-no-changes` 干净（新文件再次踩到 LF/CRLF：写文件后要统一转 CRLF，见 §29.5）；
+- Architecture Gate 全通过。

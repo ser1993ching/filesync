@@ -22,16 +22,14 @@ public sealed class EndpointException : Exception
 
     public RelativePath? Path { get; }
 
-    /// <summary>按 v3 NAS 适配层 §9，只有可恢复错误才允许重试。</summary>
-    public bool IsRetryable => Kind switch
-    {
-        EndpointErrorKind.EndpointUnavailable => true,
-        EndpointErrorKind.Timeout => true,
-        EndpointErrorKind.SharingViolation => true,
-        EndpointErrorKind.Locked => true,
-        EndpointErrorKind.TransientIo => true,
-        _ => false,
-    };
+    /// <summary>
+    /// 按 v3 NAS 适配层 §9，只有可恢复错误才允许重试。
+    ///
+    /// 判定走 <see cref="RetryBackoff.IsRetryable"/>：**单一事实来源** ——
+    /// 异常上说的和调度器做的必须是同一套结论，否则「能重试的错误被丢掉」
+    /// 或「不能重试的错误被无限重试」只在长时间运行后才暴露。
+    /// </summary>
+    public bool IsRetryable => RetryBackoff.IsRetryable(Kind);
 
     /// <summary>远端不可达时，依赖"远端缺失"的删除判定必须暂停。</summary>
     public bool IsAvailabilityLoss => Kind is EndpointErrorKind.EndpointUnavailable or EndpointErrorKind.Timeout;
