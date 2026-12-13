@@ -1,0 +1,429 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using FileSync.Host;
+
+namespace FileSync.Tests;
+
+/// <summary>
+/// Host CLI 的门禁（T1.13）。
+///
+/// 盯三件事：
+/// <list type="number">
+/// <item>**退出码是对外契约**：每个失败类别一个码，调用方靠它决定「改配置 / 重试 / 人工处理」；</item>
+/// <item><c>--json</c> 的稳定字段必须逐字节可复现（易变内容一律进 diagnostics）；</item>
+/// <item>危险输入必须被挡住：数据目录与同步 root 重叠（F15）、不生效的排除规则、重复任务 id。</item>
+/// </list>
+/// </summary>
+public sealed class HostCliTests : IDisposable
+{
+    private readonly string _root;
+
+    private readonly string _dataRoot;
+
+    private readonly string _rootA;
+
+    private readonly string _rootB;
+
+    public HostCliTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), $"filesync-cli-{Guid.NewGuid():N}"[..24]);
+        _dataRoot = Path.Combine(_root, "data");
+        _rootA = Path.Combine(_root, "a");
+        _rootB = Path.Combine(_root, "b");
+
+        Directory.CreateDirectory(_dataRoot);
+        Directory.CreateDirectory(_rootA);
+        Directory.CreateDirectory(_rootB);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root))
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // 清理失败不影响测试结论。
+        }
+    }
+
+    // ---------------------------------------------------------------- 退出码
+
+    [Fact]
+    public void 未知命令_返回2()
+    {
+        var result = Run("frobnicate");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Equal(2, result.Code);
+    }
+
+    [Fact]
+    public void 未知选项_返回2()
+    {
+        var result = Run("task", "list", "--wat");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+    }
+
+    [Fact]
+    public void 缺少必填选项_返回2()
+    {
+        var result = Run("task", "add", "--name", "x");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+    }
+
+    [Fact]
+    public void 排除规则未实现_返回2_并说明尚未实现()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "带排除",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--exclude", "node_modules");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("T4.5", result.Error, StringComparison.Ordinal);
+        Assert.Contains("排除规则", result.Error, StringComparison.Ordinal);
+
+        // 更要紧的：不能真把这条规则存下来（存了不生效 = 数据事故级坑）。
+        var list = Run("--json", "task", "list");
+        Assert.DoesNotContain("node_modules", list.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 任务不存在_返回3()
+    {
+        var result = Run("status", "--task-id", "根本没有这个任务");
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Equal(3, result.Code);
+    }
+
+    [Fact]
+    public void 同步root不存在_返回3()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "缺目录",
+            "--root-a", Path.Combine(_root, "不存在"),
+            "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+    }
+
+    [Fact]
+    public void 两侧root重叠_返回3()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "自己同步自己",
+            "--root-a", _rootA,
+            "--root-b", Path.Combine(_rootA, "子目录"));
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+    }
+
+    [Fact]
+    public void 数据目录落在同步root内_返回3_拒绝运行()
+    {
+        // F15：数据目录在同步 root 内 → 扫描器会把自己的状态当用户文件同步出去，必须拒绝。
+        var nestedData = Path.Combine(_rootA, "数据目录");
+
+        var result = Run(
+            "--data-root", nestedData,
+            "task", "add",
+            "--name", "危险配置",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Contains("F15", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 任务id重复_返回3()
+    {
+        var add = Run(
+            "task", "add",
+            "--task-id", "dup",
+            "--name", "第一个",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var again = Run(
+            "task", "add",
+            "--task-id", "dup",
+            "--name", "第二个",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, again.Code);
+    }
+
+    [Fact]
+    public void 删除不存在的任务_返回3()
+    {
+        var result = Run("task", "remove", "--task-id", "查无此任务");
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+    }
+
+    [Fact]
+    public void 端点不可用_返回6()
+    {
+        // 数据目录指向一个普通文件 → 数据目录不可用（环境问题，退出码 6）。
+        var blocked = Path.Combine(_root, "not-a-directory");
+        File.WriteAllText(blocked, "我是文件，不是目录");
+
+        var result = RunWithDataRoot(blocked, "task", "add", "--name", "x", "--root-a", _rootA, "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.EndpointUnavailable, result.Code);
+        Assert.Equal(6, result.Code);
+    }
+
+    [Fact]
+    public async Task 退出码映射_每个结果组合都有断言()
+    {
+        // 这一层是纯函数：退出码判定是对外契约，必须逐个组合钉死。
+        // （真实跑出「扫描不完整」需要造出现场，代价大且脆弱；策略层断言更稳。）
+        Assert.Equal(ExitCodes.Success, SyncExitPolicy.Decide(true, false, 0));
+        Assert.Equal(ExitCodes.SyncFailed, SyncExitPolicy.Decide(true, false, 1));
+        Assert.Equal(ExitCodes.ManualInterventionRequired, SyncExitPolicy.Decide(true, true, 0));
+        Assert.Equal(ExitCodes.ManualInterventionRequired, SyncExitPolicy.Decide(true, true, 3));
+        Assert.Equal(ExitCodes.SyncFailed, SyncExitPolicy.Decide(false, false, 0));
+        Assert.Equal(ExitCodes.ManualInterventionRequired, SyncExitPolicy.Decide(false, true, 0));
+    }
+
+    [Fact]
+    public async Task 恢复未收敛_返回5()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_rootA, "hello.txt"), "你好");
+
+        var add = Run(
+            "task", "add",
+            "--task-id", "broken",
+            "--name", "损坏的 journal",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+        Assert.Equal(ExitCodes.Success, add.Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "broken", "--run").Code);
+
+        // 把 journal 中间的一段字节改坏 → 判定为「中间损坏」（不是尾部半写）→ 必须停机。
+        var journalPath = Path.Combine(_dataRoot, "tasks", "broken", "journal", "state.log");
+        Assert.True(File.Exists(journalPath), "journal 应当存在");
+
+        var bytes = File.ReadAllBytes(journalPath);
+        Assert.True(bytes.Length > 64, $"journal 太小，无法构造中间损坏（{bytes.Length} 字节）");
+
+        bytes[bytes.Length / 2] ^= 0xFF;
+        File.WriteAllBytes(journalPath, bytes);
+
+        var result = Run("--json", "recover", "--task-id", "broken");
+
+        Assert.Equal(ExitCodes.ManualInterventionRequired, result.Code);
+        Assert.Equal(5, result.Code);
+    }
+
+    [Fact]
+    public void help_列出全部退出码()
+    {
+        var result = Run("help");
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+
+        foreach (var code in new[]
+                 {
+                     ExitCodes.Success,
+                     ExitCodes.UsageError,
+                     ExitCodes.ConfigurationInvalid,
+                     ExitCodes.SyncFailed,
+                     ExitCodes.ManualInterventionRequired,
+                     ExitCodes.EndpointUnavailable,
+                 })
+        {
+            Assert.Contains($"  {code}  ", result.Output, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void doctor_显示当前目标框架_不是net8()
+    {
+        var result = Run("doctor");
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+        Assert.Contains("net11.0", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("net8.0", result.Output, StringComparison.Ordinal);
+    }
+
+    // ---------------------------------------------------------------- 任务往返
+
+    [Fact]
+    public void 任务增删查_往返()
+    {
+        var add = Run(
+            "task", "add",
+            "--task-id", "t1",
+            "--name", "我的任务",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--direction", "one-way-to-b",
+            "--conflict", "keep-both");
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var list = Run("--json", "task", "list");
+        Assert.Equal(ExitCodes.Success, list.Code);
+        Assert.Contains("\"taskId\": \"t1\"", list.Output, StringComparison.Ordinal);
+        Assert.Contains("OneWayToB", list.Output, StringComparison.Ordinal);
+
+        var remove = Run("task", "remove", "--task-id", "t1");
+        Assert.Equal(ExitCodes.Success, remove.Code);
+
+        var after = Run("--json", "task", "list");
+        Assert.DoesNotContain("\"taskId\": \"t1\"", after.Output, StringComparison.Ordinal);
+    }
+
+    // ---------------------------------------------------------------- JSON 契约
+
+    [Fact]
+    public void json_稳定字段两次输出逐字节一致()
+    {
+        Run(
+            "task", "add",
+            "--task-id", "stable",
+            "--name", "稳定任务",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+
+        var first = Run("--json", "task", "list");
+        var second = Run("--json", "task", "list");
+
+        Assert.Equal(ExitCodes.Success, first.Code);
+        Assert.Equal(ExitCodes.Success, second.Code);
+
+        // 整个输出本来就该一致（list 没有易变内容）。
+        Assert.Equal(first.Output, second.Output);
+
+        // 去掉 diagnostics 后仍然一致（为将来往 diagnostics 里塞易变字段留余地）。
+        Assert.Equal(StableJson(first.Output), StableJson(second.Output));
+
+        // status 同理：它的易变内容（检查时刻、数据目录路径）都在 diagnostics 里。
+        var statusFirst = Run("--json", "status", "--task-id", "stable");
+        var statusSecond = Run("--json", "status", "--task-id", "stable");
+        Assert.Equal(ExitCodes.Success, statusFirst.Code);
+        Assert.Equal(StableJson(statusFirst.Output), StableJson(statusSecond.Output));
+    }
+
+    [Fact]
+    public void json_含schemaVersion与稳定字段分层()
+    {
+        var result = Run("--json", "task", "list");
+
+        var root = JsonNode.Parse(result.Output)!.AsObject();
+
+        Assert.Equal(JsonEnvelope.SchemaVersion, root["schemaVersion"]!.GetValue<int>());
+        Assert.Equal("task.list", root["command"]!.GetValue<string>());
+        Assert.Equal("ok", root["outcome"]!.GetValue<string>());
+        Assert.Equal(0, root["exitCode"]!.GetValue<int>());
+        Assert.NotNull(root["result"]);
+        Assert.NotNull(root["diagnostics"]);
+    }
+
+    [Fact]
+    public void json_错误信封带退出码与错误码()
+    {
+        var result = Run("--json", "status", "--task-id", "查无此任务");
+
+        var root = JsonNode.Parse(result.Output)!.AsObject();
+
+        Assert.Equal("error", root["outcome"]!.GetValue<string>());
+        Assert.Equal(ExitCodes.ConfigurationInvalid, root["exitCode"]!.GetValue<int>());
+        Assert.Equal("configuration_invalid", root["error"]!["code"]!.GetValue<string>());
+    }
+
+    // ---------------------------------------------------------------- 端到端
+
+    [Fact]
+    public async Task 端到端_预览_执行_再执行零差异()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_rootA, "hello.txt"), "你好，FileSync");
+
+        var add = Run(
+            "task", "add",
+            "--task-id", "e2e",
+            "--name", "端到端",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        // 1. 预览：看到要复制 1 个文件，但不写任何东西。
+        var preview = Run("--json", "sync", "--task-id", "e2e", "--preview");
+        Assert.Equal(ExitCodes.Success, preview.Code);
+        Assert.Contains("\"copyCount\": 1", preview.Output, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(_rootB, "hello.txt")), "预览不得写任何文件");
+
+        // 2. 执行：文件被复制过去。
+        var run = Run("--json", "sync", "--task-id", "e2e", "--run");
+        Assert.Equal(ExitCodes.Success, run.Code);
+        Assert.True(File.Exists(Path.Combine(_rootB, "hello.txt")));
+
+        // 3. 再执行一次：零差异（幂等）。
+        var again = Run("--json", "sync", "--task-id", "e2e", "--run");
+        Assert.Equal(ExitCodes.Success, again.Code);
+        Assert.Contains("\"copyCount\": 0", again.Output, StringComparison.Ordinal);
+
+        // 4. status：基线已建立。
+        var status = Run("--json", "status", "--task-id", "e2e");
+        Assert.Equal(ExitCodes.Success, status.Code);
+        Assert.Contains("\"baseExists\": true", status.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 预览与执行必须二选一()
+    {
+        Run(
+            "task", "add",
+            "--task-id", "mode",
+            "--name", "模式",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.UsageError, Run("sync", "--task-id", "mode").Code);
+        Assert.Equal(ExitCodes.UsageError, Run("sync", "--task-id", "mode", "--preview", "--run").Code);
+    }
+
+    // ---------------------------------------------------------------- 辅助
+
+    private (int Code, string Output, string Error) Run(params string[] args) =>
+        RunWithDataRoot(_dataRoot, args);
+
+    private (int Code, string Output, string Error) RunWithDataRoot(string dataRoot, params string[] args)
+    {
+        var output = new StringWriter();
+        var error = new StringWriter();
+
+        var full = new List<string> { "--data-root", dataRoot };
+        full.AddRange(args);
+
+        var code = CommandLine.Run([.. full], output, error);
+
+        return (code, output.ToString(), error.ToString());
+    }
+
+    /// <summary>去掉 diagnostics（易变内容）后的 JSON，用于稳定字段的逐字节比较。</summary>
+    private static string StableJson(string json)
+    {
+        var root = JsonNode.Parse(json)!.AsObject();
+        root.Remove("diagnostics");
+
+        return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+}

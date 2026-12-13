@@ -1,0 +1,112 @@
+using FileSync.Abstractions.Paths;
+
+namespace FileSync.Host;
+
+/// <summary>任务配置不合法（退出码 3）。</summary>
+public sealed class TaskConfigurationException : Exception
+{
+    public TaskConfigurationException(string message)
+        : base(message)
+    {
+    }
+}
+
+/// <summary>
+/// 任务配置校验。
+///
+/// 校验点与理由：
+/// <list type="number">
+/// <item>root 必须存在且是目录 —— 不存在就是配置写错了，早失败比跑到一半失败好；</item>
+/// <item>两侧 root 不能互相重叠 —— 重叠会让「A 同步到 B」变成把目录复制进自己；</item>
+/// <item>任务数据目录不能落在任一同步 root 内（F15）—— 否则扫描器把自己的状态当用户文件同步出去；</item>
+/// <item>Exclude 必须为空 —— 排除规则过滤尚未实现（T4.5），非空就意味着「配置了但不生效」，属数据事故级坑；</item>
+/// <item>并发上限至少为 1。</item>
+/// </list>
+/// </summary>
+public static class TaskValidation
+{
+    /// <summary>校验一个任务定义。</summary>
+    /// <param name="definition">任务定义。</param>
+    /// <param name="stateRoot">该任务的数据目录（要检查它与同步 root 不重叠）。</param>
+    /// <exception cref="TaskConfigurationException">配置不合法。</exception>
+    public static void Validate(TaskDefinition definition, string stateRoot)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        ArgumentException.ThrowIfNullOrEmpty(stateRoot);
+
+        if (string.IsNullOrWhiteSpace(definition.TaskId))
+        {
+            throw new TaskConfigurationException("任务 id 不能为空。");
+        }
+
+        if (string.IsNullOrWhiteSpace(definition.Name))
+        {
+            throw new TaskConfigurationException("任务名不能为空。");
+        }
+
+        if (definition.MaxTransferConcurrency < 1)
+        {
+            throw new TaskConfigurationException($"传输并发上限必须 ≥ 1（当前是 {definition.MaxTransferConcurrency}）。");
+        }
+
+        if (definition.Exclude.Count > 0)
+        {
+            throw new TaskConfigurationException(
+                "该任务配置了排除规则，但排除规则过滤尚未实现（见任务计划 T4.5），拒绝运行。");
+        }
+
+        var rootA = NormalizeRoot(definition.RootA, "A");
+        var rootB = NormalizeRoot(definition.RootB, "B");
+
+        if (StateRootGuard.IsOverlapping(rootA, rootB))
+        {
+            throw new TaskConfigurationException(
+                $"两侧同步 root 互相重叠（A={rootA}，B={rootB}），拒绝配置。");
+        }
+
+        // F15：任务数据目录与任一同步 root 重叠必须拒绝运行。
+        foreach (var root in new[] { rootA, rootB })
+        {
+            if (StateRootGuard.IsOverlapping(stateRoot, root))
+            {
+                throw new TaskConfigurationException(
+                    $"任务数据目录「{Path.GetFullPath(stateRoot)}」与同步 root「{root}」重叠，拒绝运行（F15）。");
+            }
+        }
+    }
+
+    private static string NormalizeRoot(string root, string side)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            throw new TaskConfigurationException($"{side} 端同步 root 不能为空。");
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(root);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new TaskConfigurationException($"{side} 端同步 root 非法：「{root}」（{ex.Message}）。");
+        }
+
+        if (!Directory.Exists(full))
+        {
+            // UNC（NAS）路径不在这里判「不存在」：共享掉线与共享名写错在文件系统层分不开，
+            // 而两者都不是「配置写错」这么简单。UNC 路径交给探测层判定，
+            // 探测失败按「端点不可用」（退出码 6）报，而不是配置错误（退出码 3）。
+            if (!IsUnc(full))
+            {
+                throw new TaskConfigurationException($"{side} 端同步 root 不存在或不是目录：「{full}」。");
+            }
+        }
+
+        return full;
+    }
+
+    /// <summary>是否是 UNC 路径（\\server\share\…）。</summary>
+    private static bool IsUnc(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal);
+}

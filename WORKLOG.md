@@ -10,15 +10,15 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 ## 1. 当前状态（2026-12-13 持续开发）
 
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
-- 阶段 1 **进行中**：1-1 ~ 1-12 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收）；
-  剩 T1.13 Host CLI → G1 门禁。
+- 阶段 1 **进行中**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、T1.13 Host CLI 完整化）；
+  下一步 G1 阶段 1 出口门禁。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
 - 最新本地门禁：Build 0 warning / 0 error；Test **501 项**（494 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：T1.12 已收口（差距经产品负责人签署接受），下一步 T1.13（Host CLI 完整化）
+## 2. 断点：T1.12 / T1.13 已收口，下一步 G1 阶段 1 出口门禁
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -46,7 +46,11 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
     数字：稳态 WS 70.3 MB / Private Bytes 36.4 MB，普通同步峰值 WS 69.4 MB / Private Bytes 35.0 MB，
     存活托管堆 1.1–1.9 MB；目标稳态 < 40 MB、普通同步峰值 < 50 MB **不达标**。
     详见 `docs/experiments/09-t1.12-low-memory-acceptance.md` §8 与 WORKLOG §24.8。
-11. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
+11. **T1.13 ✅（Host CLI 完整化）**：`task add/list/remove`、`sync --preview/--run`、`status`、`recover`、
+    `doctor` 全部可用；`--json` 输出稳定（易变内容在 `diagnostics`）；退出码 0/2/3/4/5/6 成文
+    （`ExitCodes.cs` + help + WORKLOG §26.2）；排除规则未实现 → `--exclude` 直接拒绝（退出码 2），
+    过滤待 T4.5。详见 WORKLOG §26。
+12. **回收区/隔离区界面（查看/定位/还原）属阶段 4。**
 
 最新本地门禁：**501 项测试**，494 passed、7 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
@@ -1085,3 +1089,77 @@ UI 的 4–7 MB 另计，不并入引擎预算。
 
 **后续写内存数字的规矩**：一律**同时给 Working Set 与 Private Bytes**，并标明**判据是 Working Set**；
 不许只拿看起来达标的 Private Bytes 说话。
+
+## 26. 2026-12-13：T1.13 Host CLI 完整化
+
+### 26.1 做了什么
+
+Host CLI 从「只有 version / doctor / help」扩到任务卡要求的全套命令：
+
+| 命令 | 行为 | 关键约束 |
+|---|---|---|
+| `task add` | 写一条任务定义 | 校验 root 存在、两侧不重叠、数据目录不落在 root 内（F15）；**`--exclude` 直接拒绝** |
+| `task list` | 列全部任务 | 只读任务清单，不碰端点 |
+| `task remove` | 删一条任务 | 任务不存在 → 退出码 3 |
+| `sync --preview` | 只算计划，不写任何东西 | 走引擎的 `PreviewOnly` |
+| `sync --run` | 执行一轮同步 | 失败项 / 扫描不完整 → 4；删除熔断 → 5；端点不可用 → 6 |
+| `status` | 只读状态（基线 / 计划数 / 失败台账） | **不探测端点**：NAS 掉线时 status 仍然可用 |
+| `recover` | 启动恢复 | 恢复未收敛 → 5 |
+| `doctor` | 环境自检 | 目标框架改为**运行时读**（迁移后一直是 net8.0，就是硬编码漏改的） |
+
+新增文件全在 `src/FileSync.Host/`：`ExitCodes` / `TaskDefinition` / `TaskStore` / `TaskValidation` /
+`CliOptions` / `JsonEnvelope` / `CliContext` / `SyncExitPolicy` / `Commands/*`。
+**引擎与存储层一行没改**（§25.2 的计划就是这么定的）。
+
+### 26.2 退出码表（对外契约）
+
+| 码 | 名称 | 触发条件 | 调用方该怎么做 |
+|---:|---|---|---|
+| 0 | 成功 | 命令正常完成 | 进入下一步 |
+| 2 | 用法错误 | 未知命令 / 未知选项 / 缺必填选项 / 互斥选项同时给出 / **传了尚未实现的输入**（`--exclude`） | 改命令再跑，**不要原样重试** |
+| 3 | 配置校验失败 | 任务不存在 / 任务 id 重复 / 同步 root 不存在或不是目录 / 两侧 root 重叠 / 数据目录落在同步 root 内（F15）/ 配置里有尚未实现的字段 | 让用户改配置，**不要自动重试** |
+| 4 | 同步执行失败 | 有失败项；或扫描不完整（不允许删除、也没推进基线） | 可以重试；失败路径见 `result.execution.failedPaths` |
+| 5 | 需人工处理 | 恢复未收敛（journal 损坏 / 有需人工恢复的操作）/ 删除熔断（整份计划一项未执行）/ 失败项降级为人工处理 | 提示用户人工处理后**再跑**；重试没有意义（系统故意没动） |
+| 6 | 端点或环境不可用 | 端点探测失败 / 端点不可达（NAS 掉线、权限不足）/ 数据目录不可用 | 等环境恢复后重试；**不要**当成配置问题改配置 |
+
+落点：`ExitCodes.cs` 常量 + XML 注释（触发条件与调用方动作）、`help` 输出末尾的表格、WORKLOG 本表。
+`docs/` 只读，**没有**改规范正文。
+
+### 26.3 `--json` 输出契约
+
+- 顶层固定字段：`schemaVersion` / `command` / `outcome` / `exitCode` / `result` / `error` / `diagnostics`；
+- `result` 只放**稳定字段**：同输入跑两次**逐字节一致**（golden 断言保证）；
+- 时间戳、耗时、计划文件绝对路径这类易变内容一律进 `diagnostics`（golden 断言忽略）；
+- 枚举写字符串，字段名 camelCase，中文不转义。
+
+### 26.4 排除规则：只拒绝，不静默记录（监督者裁决）
+
+`task add --exclude` 直接返回**退出码 2**，提示「排除规则过滤尚未实现，见 T4.5」。
+`TaskDefinition.Exclude` 字段保留（配合 `schemaVersion` 好扩展），但 **CLI 不接受写入**；
+读到非空 Exclude 的任务一律按配置校验失败（3）拒绝运行。
+
+理由（项目硬约束「任何无实测支撑的能力按最保守处理」）：静默存下一条不生效的 exclude，
+用户会以为 `node_modules` 已经被排掉、实际全量同步 —— 这是数据事故级的坑。
+
+**遗留债**：排除规则过滤待 **T4.5**（设置与排除规则）。
+
+### 26.5 实施中发现的一个引擎健壮性缺口（已上报，未在本任务修）
+
+用 ACL 拒绝访问某个子目录时，**启动清理**（`TemporaryFileCleaner.WalkAsync`）枚举到该目录会抛
+`EndpointException(AccessDenied)`，而它没有兜底 → 整轮同步被带崩（CLI 侧表现为退出码 6）。
+
+对比之下，**扫描器**是有兜底的：子目录读不到会记 `OnDirectoryFailure` → 整轮扫描标记为
+`IsComplete=false`（`ScannerTests.Scan_Marks_Incomplete_When_Subdirectory_Fails` 已钉住这个契约）。
+也就是说：**扫描器按契约降级，清理器没有**，两边不一致。
+
+修它要动 `src/FileSync.Engine/Cleanup/TemporaryFileCleaner.cs`（引擎层），超出 T1.13 的范围
+（§25.2 明确「不改引擎」），已连同现象一起报给监督者，留作单独任务。
+
+### 26.6 门禁数字
+
+- Build 0 warning / 0 error；
+- Test **522 项 = 515 通过 / 7 SMB 跳过 / 0 失败**（上一轮 501 项 + 21 项新增 `HostCliTests`）；
+- 新增 `tests/FileSync.Tests/HostCliTests.cs` 21 项：退出码 0/2/3/4/5/6 每个码都有断言
+  （4 由纯函数 `SyncExitPolicy` 的组合断言覆盖 —— 真实跑出「扫描不完整」要造现场，代价大且脆弱；
+  0/2/3/5/6 都是端到端跑出来的）；
+- 随机模型 40 种子全绿；`dotnet format --verify-no-changes` 干净；Architecture Gate 全通过。

@@ -1,0 +1,76 @@
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
+using FileSync.Platform.Windows.Endpoints;
+
+namespace FileSync.Host;
+
+/// <summary>CLI 运行的上下文（输出目标、是否 JSON、全局数据根目录）。</summary>
+public sealed class CliContext
+{
+    public CliContext(TextWriter output, TextWriter error, bool json, string dataRoot)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
+        ArgumentException.ThrowIfNullOrEmpty(dataRoot);
+
+        Output = output;
+        Error = error;
+        Json = json;
+        DataRoot = Path.GetFullPath(dataRoot);
+        Store = new TaskStore(DataRoot);
+    }
+
+    /// <summary>标准输出。</summary>
+    public TextWriter Output { get; }
+
+    /// <summary>标准错误。</summary>
+    public TextWriter Error { get; }
+
+    /// <summary>是否输出 JSON。</summary>
+    public bool Json { get; }
+
+    /// <summary>全局数据根目录（任务清单与各任务状态都落在这里）。</summary>
+    public string DataRoot { get; }
+
+    /// <summary>任务清单仓库。</summary>
+    public TaskStore Store { get; }
+
+    /// <summary>某个任务的状态目录（任务数据目录）。</summary>
+    public string TaskStateRoot(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(taskId);
+        return Path.Combine(DataRoot, "tasks", taskId);
+    }
+}
+
+/// <summary>把配置里的路径变成可用的端点。</summary>
+public static class EndpointFactory
+{
+    /// <summary>
+    /// 探测并构造端点。
+    ///
+    /// 注意：能力探测会**在 root 内创建并删除临时文件**（探测原子替换、文件锁等能力必须写权限才能测），
+    /// 所以只在真正要跑任务时才探测；<c>task add</c> 只校验路径，不探测、不写用户目录。
+    /// </summary>
+    /// <exception cref="EndpointException">端点不可用（路径不可达、权限不足等）。</exception>
+    public static IFileSystemEndpoint Create(string root, string stateRoot)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(root);
+        ArgumentException.ThrowIfNullOrEmpty(stateRoot);
+
+        try
+        {
+            return WindowsFileSystemEndpoint.CreateProbed(root, resolveFileIds: false, stateRootPath: stateRoot);
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or DirectoryNotFoundException
+                                      or System.Security.SecurityException)
+        {
+            throw new EndpointException(
+                EndpointErrorKind.EndpointUnavailable,
+                $"端点不可用：{root}（{ex.Message}）",
+                RelativePath.Root);
+        }
+    }
+}

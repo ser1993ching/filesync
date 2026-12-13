@@ -1,0 +1,371 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+using FileSync.Abstractions.Tasks;
+
+namespace FileSync.Host.Commands;
+
+/// <summary>
+/// 任务管理命令：<c>task add</c> / <c>task list</c> / <c>task remove</c>。
+///
+/// 这一层只管**配置**：写任务定义、读任务定义、删任务定义。
+/// 跑同步是 <c>sync</c> 的事。
+/// </summary>
+public static class TaskCommands
+{
+    private static readonly CommandSpec AddSpec = new(
+        "task add",
+        ["name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude"],
+        ["no-recycle"]);
+
+    private static readonly CommandSpec ListSpec = new("task list", [], []);
+
+    private static readonly CommandSpec RemoveSpec = new("task remove", ["task-id"], []);
+
+    /// <summary>分派 <c>task</c> 子命令。</summary>
+    public static int Run(CliContext context, string[] tokens)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(tokens);
+
+        if (tokens.Length == 0)
+        {
+            return CommandOutput.Fail(
+                context,
+                "task",
+                ExitCodes.UsageError,
+                "task 需要子命令：add / list / remove。");
+        }
+
+        var subcommand = tokens[0];
+        var rest = tokens[1..];
+
+        return subcommand switch
+        {
+            "add" => Add(context, rest),
+            "list" => List(context, rest),
+            "remove" => Remove(context, rest),
+            _ => CommandOutput.Fail(
+                context,
+                "task",
+                ExitCodes.UsageError,
+                $"未知的 task 子命令 '{subcommand}'（可用：add / list / remove）。"),
+        };
+    }
+
+    private static int Add(CliContext context, string[] tokens)
+    {
+        var parsed = CliOptions.Parse(tokens, AddSpec);
+        if (!parsed.Ok)
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, parsed.Error!);
+        }
+
+        // 排除规则过滤尚未实现（T4.5）：直接拒绝，不静默存一条不生效的规则。
+        if (parsed.Value("exclude") is not null)
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "排除规则过滤尚未实现，见 T4.5：--exclude 不接受写入（存下来不生效比报错更危险）。");
+        }
+
+        var name = parsed.Value("name");
+        var rootA = parsed.Value("root-a");
+        var rootB = parsed.Value("root-b");
+
+        if (name is null || rootA is null || rootB is null)
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "必填选项缺失：--name、--root-a、--root-b。");
+        }
+
+        if (!TryParseDirection(parsed.Value("direction"), out var direction))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                $"--direction 取值非法（可用：two-way / one-way-to-b / one-way-to-a）。");
+        }
+
+        if (!TryParseConflictPolicy(parsed.Value("conflict"), out var conflictPolicy))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "--conflict 取值非法（可用：keep-both / prefer-newer / prefer-older / manual）。");
+        }
+
+        var concurrency = 1;
+        if (parsed.Value("concurrency") is { } concurrencyText)
+        {
+            if (!int.TryParse(concurrencyText, NumberStyles.Integer, CultureInfo.InvariantCulture, out concurrency))
+            {
+                return CommandOutput.Fail(
+                    context,
+                    "task.add",
+                    ExitCodes.UsageError,
+                    "--concurrency 必须是正整数。");
+            }
+        }
+
+        var taskId = parsed.Value("task-id") ?? GenerateTaskId(name);
+
+        var definition = new TaskDefinition
+        {
+            TaskId = taskId,
+            Name = name,
+            RootA = Path.GetFullPath(rootA),
+            RootB = Path.GetFullPath(rootB),
+            Direction = direction,
+            ConflictPolicy = conflictPolicy,
+            UseRecycleBin = !parsed.Has("no-recycle"),
+            MaxTransferConcurrency = concurrency,
+        };
+
+        var stateRoot = context.TaskStateRoot(definition.TaskId);
+
+        try
+        {
+            TaskValidation.Validate(definition, stateRoot);
+        }
+        catch (TaskConfigurationException ex)
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.ConfigurationInvalid, ex.Message);
+        }
+        catch (ArgumentException ex)
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.ConfigurationInvalid, ex.Message);
+        }
+
+        try
+        {
+            context.Store.Add(definition);
+        }
+        catch (TaskStoreException ex)
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.ConfigurationInvalid, ex.Message);
+        }
+        catch (IOException ex)
+        {
+            // 数据目录不可写 / 不是目录：环境问题，不是配置写错。
+            return CommandOutput.Fail(context, "task.add", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+
+        var result = new JsonObject
+        {
+            ["taskId"] = definition.TaskId,
+            ["name"] = definition.Name,
+            ["rootA"] = definition.RootA,
+            ["rootB"] = definition.RootB,
+            ["direction"] = definition.Direction.ToString(),
+            ["conflictPolicy"] = definition.ConflictPolicy.ToString(),
+            ["useRecycleBin"] = definition.UseRecycleBin,
+            ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
+        };
+
+        return CommandOutput.Succeed(
+            context,
+            "task.add",
+            result,
+            diagnostics: new JsonObject { ["stateRoot"] = stateRoot },
+            lines:
+            [
+                $"已添加任务 {definition.TaskId}（{definition.Name}）",
+                $"  A: {definition.RootA}",
+                $"  B: {definition.RootB}",
+            ]);
+    }
+
+    private static int List(CliContext context, string[] tokens)
+    {
+        var parsed = CliOptions.Parse(tokens, ListSpec);
+        if (!parsed.Ok)
+        {
+            return CommandOutput.Fail(context, "task.list", ExitCodes.UsageError, parsed.Error!);
+        }
+
+        IReadOnlyList<TaskDefinition> tasks;
+        try
+        {
+            tasks = context.Store.Load();
+        }
+        catch (TaskStoreException ex)
+        {
+            return CommandOutput.Fail(context, "task.list", ExitCodes.ConfigurationInvalid, ex.Message);
+        }
+        catch (IOException ex)
+        {
+            return CommandOutput.Fail(context, "task.list", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+
+        var array = new JsonArray();
+        foreach (var task in tasks.OrderBy(task => task.TaskId, StringComparer.Ordinal))
+        {
+            array.Add(new JsonObject
+            {
+                ["taskId"] = task.TaskId,
+                ["name"] = task.Name,
+                ["rootA"] = task.RootA,
+                ["rootB"] = task.RootB,
+                ["direction"] = task.Direction.ToString(),
+                ["conflictPolicy"] = task.ConflictPolicy.ToString(),
+                ["useRecycleBin"] = task.UseRecycleBin,
+                ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
+            });
+        }
+
+        var result = new JsonObject { ["tasks"] = array };
+
+        var lines = new List<string>();
+        if (tasks.Count == 0)
+        {
+            lines.Add("（还没有任务）");
+        }
+        else
+        {
+            foreach (var task in tasks.OrderBy(task => task.TaskId, StringComparer.Ordinal))
+            {
+                lines.Add($"{task.TaskId}\t{task.Name}\t{task.Direction}\t{task.ConflictPolicy}\t{task.RootA}\t{task.RootB}");
+            }
+        }
+
+        return CommandOutput.Succeed(context, "task.list", result, lines: lines);
+    }
+
+    private static int Remove(CliContext context, string[] tokens)
+    {
+        var parsed = CliOptions.Parse(tokens, RemoveSpec);
+        if (!parsed.Ok)
+        {
+            return CommandOutput.Fail(context, "task.remove", ExitCodes.UsageError, parsed.Error!);
+        }
+
+        var taskId = parsed.Value("task-id");
+        if (taskId is null)
+        {
+            return CommandOutput.Fail(context, "task.remove", ExitCodes.UsageError, "必填选项缺失：--task-id。");
+        }
+
+        bool removed;
+        try
+        {
+            removed = context.Store.Remove(taskId);
+        }
+        catch (TaskStoreException ex)
+        {
+            return CommandOutput.Fail(context, "task.remove", ExitCodes.ConfigurationInvalid, ex.Message);
+        }
+        catch (IOException ex)
+        {
+            return CommandOutput.Fail(context, "task.remove", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+
+        if (!removed)
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.remove",
+                ExitCodes.ConfigurationInvalid,
+                $"任务不存在：{taskId}");
+        }
+
+        var result = new JsonObject { ["taskId"] = taskId, ["removed"] = true };
+
+        return CommandOutput.Succeed(
+            context,
+            "task.remove",
+            result,
+            lines: [$"已删除任务 {taskId}"]);
+    }
+
+    private static bool TryParseDirection(string? text, out SyncDirection direction)
+    {
+        direction = SyncDirection.TwoWay;
+
+        if (text is null)
+        {
+            return true;
+        }
+
+        switch (text)
+        {
+            case "two-way":
+                direction = SyncDirection.TwoWay;
+                return true;
+            case "one-way-to-b":
+                direction = SyncDirection.OneWayToB;
+                return true;
+            case "one-way-to-a":
+                direction = SyncDirection.OneWayToA;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryParseConflictPolicy(string? text, out ConflictPolicy policy)
+    {
+        policy = ConflictPolicy.KeepBoth;
+
+        if (text is null)
+        {
+            return true;
+        }
+
+        switch (text)
+        {
+            case "keep-both":
+                policy = ConflictPolicy.KeepBoth;
+                return true;
+            case "prefer-newer":
+                policy = ConflictPolicy.PreferNewer;
+                return true;
+            case "prefer-older":
+                policy = ConflictPolicy.PreferOlder;
+                return true;
+            case "manual":
+                policy = ConflictPolicy.Manual;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// 生成任务 id：名字的可读前缀 + 随机后缀。
+    ///
+    /// 为什么不直接用名字：任务 id 必须唯一，重名时加后缀比报错更省事，
+    /// 但仍要保证不同任务不会撞 id（后缀就是干这个的）。
+    /// </summary>
+    private static string GenerateTaskId(string name)
+    {
+        var slug = new string(name
+            .Trim()
+            .Select(ch => char.IsLetterOrDigit(ch) ? char.ToLowerInvariant(ch) : '-')
+            .ToArray())
+            .Trim('-');
+
+        while (slug.Contains("--", StringComparison.Ordinal))
+        {
+            slug = slug.Replace("--", "-", StringComparison.Ordinal);
+        }
+
+        if (slug.Length == 0)
+        {
+            slug = "task";
+        }
+
+        if (slug.Length > 32)
+        {
+            slug = slug[..32];
+        }
+
+        return $"{slug}-{Guid.NewGuid().ToString("N")[..8]}";
+    }
+}
