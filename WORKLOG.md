@@ -978,3 +978,77 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - ⬜ T1.4–T1.13 全部 ✅（T1.12 口径待拍板、T1.13 未做）；
 - ⬜ 数据安全不变量（测试策略 §5 六条）有自动化核对 —— 六条是否逐条有自动化用例，本轮**未逐条核过**，不擅自勾选；
 - ⬜ 低内存报告达标或产品负责人签署差距接受 —— 等口径拍板。
+
+## 25. 2026-12-13：T1.13（Host CLI 完整化）实施计划 —— **待监督者确认后再动手**
+
+> 本节只是计划，**没有改任何代码**。等确认后再开工。
+
+### 25.1 现状盘点（决定要补什么）
+
+- `src/FileSync.Host/CommandLine.cs` 目前只有 `version` / `doctor` / `help` 三个命令（约 80 行），
+  连 `doctor` 里的「目标框架」还写着 `net8.0`（迁移遗留，顺手改）。
+- **任务没有持久化**：`FileSync.Engine/Model/SyncTask.cs` 里 `SyncTask` 直接持有两个
+  `IFileSystemEndpoint` 实例，**不可序列化** → `task add/list/remove` 必须先补一个可序列化的
+  任务定义 + 任务仓库，这是本任务的主要新增量。
+- 引擎侧能力已经齐了，不用改引擎：
+  `SyncEngine.RunAsync` 已支持预览（`SyncEngineOptions.PreviewOnly`）、
+  `StartupSequence`/`StartupRecovery` 可做 `recover`、`TaskWorkspace.Create` 已内建 F15 重叠校验、
+  `WindowsFileSystemEndpoint.CreateProbed` 负责能力探测。
+- **排除规则目前引擎里没有实现**（`ScanOptions`/`Planner` 里没有 exclude 概念），
+  DoD 里的「排除规则」到底是「只校验配置」还是「要真实现过滤」，需要拍板。
+
+### 25.2 计划改动清单
+
+**新增（都在 `src/FileSync.Host/`，不污染引擎与分层门禁）**
+
+| 文件 | 职责 |
+|---|---|
+| `TaskDefinition.cs` | 可序列化的任务定义：TaskId / Name / 两侧 root 路径 / Direction / ConflictPolicy / UseRecycleBin / MaxTransferConcurrency / DataRoot / Exclude 规则 |
+| `TaskStore.cs` | 任务定义持久化：原子写（临时文件 + 替换）、按 TaskId 索引、读时校验 schema 版本 |
+| `CliOptions.cs` | 手写参数解析（不引第三方库）：全局 `--data-root` / `--json`，子命令各自参数 |
+| `ExitCodes.cs` | 退出码/错误码表（成文，进 `docs/` 之外先落 `Host` 内常量 + `help` 输出） |
+| `JsonOutput.cs` | 稳定 JSON 契约：固定字段名 + `schemaVersion`，**不含时间戳等易变字段** |
+| `Commands/TaskCommands.cs` | `task add/list/remove` |
+| `Commands/SyncCommand.cs` | `sync --preview` / `sync --run` |
+| `Commands/StatusCommand.cs` | `status`：基线/计划/journal/失败台账摘要 |
+| `Commands/RecoverCommand.cs` | `recover`：调 `StartupSequence`/`StartupRecovery` 输出恢复判定 |
+| `EndpointFactory.cs` | 路径 → 探测 → `WindowsFileSystemEndpoint`（本地 UNC 走同一入口） |
+
+**修改**
+
+- `src/FileSync.Host/CommandLine.cs`：派发到子命令；保留 `doctor`/`version`/`help`；
+  `doctor` 的「目标框架」改成 `net11.0`；未知参数 → 退出码 2。
+- `src/FileSync.Host/FileSync.Host.csproj`：如需 `System.Text.Json` 之外的依赖再动（默认不引）。
+
+**不改**：`src/FileSync.Engine/**`、`src/FileSync.Storage/**`、`src/FileSync.Platform.Windows/**`
+（除非实施中发现引擎确实缺能力，再单独提）。
+
+### 25.3 配置校验清单（DoD 要求的）
+
+1. 数据目录不在同步 root 内 → 复用 `StateRootGuard.EnsureNotOverlapping`（F15，**硬拒绝**）；
+2. 两侧 root 互相重叠 → 同一把守卫（把 A、B 都当 root 查）；
+3. 路径本身合法 → 复用 `PathValidator`（保留设备名、非法字符）；
+4. 排除规则 → 语法校验 + 规范化（是否要真过滤，待拍板）。
+
+### 25.4 验证方式
+
+- **新增 `tests/FileSync.Tests/HostCliTests.cs`**：
+  - 每个命令的**退出码**断言（0 / 2 / 3 / 4 …，与 `ExitCodes` 表一一对应）；
+  - `--json` 输出**稳定性**：同一输入跑两次，JSON 字节一致（golden 断言）；
+  - 配置校验用例：数据目录落在同步 root 内 → 拒绝且退出码明确（**不许运行**）；
+  - `task add → list → remove` 往返；
+- **端到端**：临时目录里 `task add` → `sync --preview`（应为空计划或明确计划）→
+  `sync --run` → 二次 `sync --run`（应零差异）→ `status` → `task remove`；
+  参照 T1.9 的 `SyncEngineEndToEndTests` 写法。
+- **门禁**：`dotnet build` 0 错 0 警、`dotnet test` 全绿（基线 501 项）、`dotnet format --verify-no-changes` 干净、
+  `ArchitectureTests` 分层门禁不反向（Host → Engine 的依赖方向已在 csproj 里确认过）。
+- **人工**：`filesync help` / `doctor` / 各命令 `--json` 实际跑一遍，输出贴进 WORKLOG。
+
+### 25.5 风险与待拍板项
+
+1. **退出码语义**：DoD 要求「错误码与退出码成文」，但仓库里没有既有约定；
+   建议 0=成功、2=用法错误、3=配置校验失败、4=同步执行失败（有失败项）、5=需要人工处理（恢复阻塞）、
+   6=端点/环境不可用。**这属于对外契约，需要拍板后再定稿。**
+2. **排除规则**是否要真实现过滤（引擎现在没有）。
+3. **`--json` 是否允许含易变字段**（时间戳、耗时）：建议分「稳定字段（可断言）」与「诊断字段（易变）」。
+4. `docs/UI方案-自绘低内存.md` 里提到的**退出码 8 是 UI 进程内提交契约**，不要和 CLI 退出码混用。
