@@ -681,3 +681,23 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - 注入方式统一成三类，全部在测试侧：跨进程强杀（标记文件 + 父进程强杀）、进程内端点装饰器、文件系统事实注入。
 - 复核过一条硬约束：`src/**` 里没有任何 `Environment.GetEnvironmentVariable` / `FailFast` 之类的测试分支，
   生产代码确实没有测试专用钩子（报告 §6.3 把这条写成了可核对的断言）。
+
+### 22.2 F01：复制 1% / 50% / 99% 时杀进程（子项 T1.11-2）
+
+- **注入点扩展**：`FileSync.CrashWorker` 新增 `CopyProgress` 注入点与 `--progress <1..100>` 参数。
+  临时文件的写流被换成"写到字节预算就停住"的流（`ProgressTripStream`）。
+- **踩坑（值得记住）**：复制循环一次写 128 KiB（`ContentDigest.BufferSize`），
+  "复制到 1%"如果按"写完一个缓冲区就停"实现，实际已经写了 6.25%，注入点等于"复制刚开始"，
+  根本测不出中途崩溃。必须精确到字节：只写预算内的部分（`buffer[..remaining]`），写满即停。
+- **另一个坑**：停住前必须 Flush。父进程强杀等价于"进程被杀"而不是"机器断电"，
+  数据还在操作系统页缓存里；但不 Flush 的话文件长度可能还没更新，断言会飘。
+  另外父进程要等标记文件**内容可读**再强杀 —— 标记文件本身也是一次写。
+- **断言口径**（四步，别只写"没崩"）：
+  1. 崩溃瞬间正式路径上是**完整的旧版本**（不是复制了一半的新内容）；
+  2. 半截内容只在临时文件里，且字节数正好是 P%（证明注入点真的在"复制到 P%"）；
+  3. 重启恢复判 `DiscardTemporaryRetryable`，临时文件被删，正式目标不动，Base 不推进；
+  4. 再跑一轮目标收敛到新内容，**旧版本进了回收区**（不得静默丢失）。
+- **顺手统一了注入基础设施**：把崩溃工作区、启动/强杀工作进程、启动恢复抽到
+  `tests/FileSync.Tests/CrashInjectionSupport.cs`（`CrashTestWorkspace` / `CrashWorkerRunner` / `CrashRecovery`），
+  恢复器用例（T1.6）与故障注入用例（T1.11）共用同一套现场与同一条强杀路径，不再各写一份。
+- 门禁：Build 0 warning / 0 error；Test **469 项**（462 通过 / 7 SMB 跳过 / 0 失败）。

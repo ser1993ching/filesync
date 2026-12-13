@@ -15,6 +15,9 @@ namespace FileSync.CrashWorker;
 /// <summary>崩溃注入点。</summary>
 internal enum CrashPoint
 {
+    /// <summary>不注入：正常执行计划（用于"重启后能否恢复"的对照轮）。</summary>
+    None = 0,
+
     /// <summary>临时文件刚创建（内容还没复制）。</summary>
     AfterTempCreated,
 
@@ -26,6 +29,12 @@ internal enum CrashPoint
 
     /// <summary>新版本已改名到正式路径，但 TargetCommitted 还没落 journal。</summary>
     AfterTargetCommitted,
+
+    /// <summary>
+    /// 复制进行到指定百分比时被杀（写入了 P% 的字节后停住）。
+    /// 用于 F01：正式目标不允许出现半成品。
+    /// </summary>
+    CopyProgress,
 }
 
 /// <summary>
@@ -45,7 +54,8 @@ internal static class Program
         {
             Console.Error.WriteLine(
                 "用法: FileSync.CrashWorker --source <目录> --target <目录> --state <目录> "
-                + "--journal <文件> --base <文件> --plan <文件> --crash-at <注入点> --marker <文件>");
+                + "--journal <文件> --base <文件> --plan <文件> --crash-at <注入点> --marker <文件> "
+                + "[--progress <1..100>]");
 
             return 2;
         }
@@ -54,7 +64,8 @@ internal static class Program
         var target = new CrashInjectingEndpoint(
             WindowsFileSystemEndpoint.CreateProbed(options.TargetRoot, resolveFileIds: false, stateRootPath: options.StateRoot),
             options.MarkerPath,
-            options.CrashPoint);
+            options.CrashPoint,
+            options.ProgressPercent);
 
         var task = new SyncTask
         {
@@ -69,6 +80,9 @@ internal static class Program
         // 源端与目标端的完整指纹（真实内容，不猜）。
         var sourceHash = await HashAsync(source, relative).ConfigureAwait(false);
         var sourceMeta = await source.GetMetadataAsync(relative, CancellationToken.None).ConfigureAwait(false);
+
+        // 复制进度注入点需要知道文件总长度，才能把"复制了百分之多少"换算成字节数。
+        target.TotalLength = sourceMeta?.Length ?? 0;
         var targetMeta = await target.GetMetadataAsync(relative, CancellationToken.None).ConfigureAwait(false);
         var targetHash = targetMeta is null ? null : await HashAsync(target, relative).ConfigureAwait(false);
 
@@ -135,6 +149,17 @@ internal static class Program
             values[args[index].TrimStart('-')] = args[index + 1];
         }
 
+        var progress = 0;
+        if (values.TryGetValue("progress", out var rawProgress))
+        {
+            progress = int.TryParse(rawProgress, out var parsed) ? parsed : -1;
+
+            if (progress is < 1 or > 100)
+            {
+                return false;
+            }
+        }
+
         if (!values.TryGetValue("source", out var source)
             || !values.TryGetValue("target", out var target)
             || !values.TryGetValue("state", out var state)
@@ -162,6 +187,7 @@ internal static class Program
             PlanPath = plan,
             MarkerPath = marker,
             CrashPoint = point,
+            ProgressPercent = progress,
         };
 
         return true;
@@ -185,6 +211,9 @@ internal static class Program
         public required string MarkerPath { get; init; }
 
         public required CrashPoint CrashPoint { get; init; }
+
+        /// <summary>复制进度注入点：复制到这个百分比时停住（0 表示不注入）。</summary>
+        public int ProgressPercent { get; init; }
     }
 }
 
@@ -196,15 +225,24 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
     private readonly IFileSystemEndpoint _inner;
     private readonly string _markerPath;
     private readonly CrashPoint _crashPoint;
+    private readonly int _progressPercent;
 
     private int _tripped;
 
-    public CrashInjectingEndpoint(IFileSystemEndpoint inner, string markerPath, CrashPoint crashPoint)
+    public CrashInjectingEndpoint(
+        IFileSystemEndpoint inner,
+        string markerPath,
+        CrashPoint crashPoint,
+        int progressPercent = 0)
     {
         _inner = inner;
         _markerPath = markerPath;
         _crashPoint = crashPoint;
+        _progressPercent = progressPercent;
     }
+
+    /// <summary>被复制文件的总长度（复制进度注入点需要它换算字节预算）。</summary>
+    public long TotalLength { get; set; }
 
     public EndpointDescriptor Descriptor => _inner.Descriptor;
 
@@ -274,7 +312,15 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
             Trip();
         }
 
-        return temporary;
+        if (_crashPoint != CrashPoint.CopyProgress || _progressPercent <= 0)
+        {
+            return temporary;
+        }
+
+        // 复制进度注入：把临时文件的写流换成"写到 P% 就停住"的流。
+        // 停住之前先把已写入的字节刷到磁盘，父进程强杀后临时文件里的字节数才是确定的。
+        var budget = TotalLength * _progressPercent / 100;
+        return new TemporaryFile(temporary.Path, new ProgressTripStream(temporary.Content, budget, Trip));
     }
 
     public ValueTask FlushFileAsync(RelativePath path, CancellationToken ct) => _inner.FlushFileAsync(path, ct);
@@ -320,5 +366,97 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
 
         // 停在这里等父进程强杀：不执行 finally、不刷盘。
         Thread.Sleep(Timeout.Infinite);
+    }
+}
+
+/// <summary>
+/// 复制进度注入流：写到字节预算就停住（并等父进程强杀）。
+///
+/// 为什么要自己实现而不是直接包一层：复制循环一次写一个缓冲区（128 KiB），
+/// 「复制到 1%」这种小比例必须精确到字节，否则写完一整个缓冲区就已经超过 1%，
+/// 注入点就和「复制刚开始」没区别了。
+///
+/// 停住前会先 Flush：父进程强杀等价于进程被杀（不是机器断电），
+/// 操作系统页缓存里的数据仍然在，临时文件里的字节数因此是确定的、可断言的。
+/// </summary>
+internal sealed class ProgressTripStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly long _budget;
+    private readonly Action _trip;
+
+    private long _written;
+
+    public ProgressTripStream(Stream inner, long budget, Action trip)
+    {
+        _inner = inner;
+        _budget = budget;
+        _trip = trip;
+    }
+
+    public override bool CanRead => false;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => true;
+
+    public override long Length => _inner.Length;
+
+    public override long Position
+    {
+        get => _written;
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() => _inner.Flush();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) =>
+        WriteAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var remaining = _budget - _written;
+
+        if (remaining <= 0)
+        {
+            await StopAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (buffer.Length <= remaining)
+        {
+            await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            _written += buffer.Length;
+            return;
+        }
+
+        // 只写预算内的部分，写满就停住：临时文件里正好是 P% 的内容。
+        await _inner.WriteAsync(buffer[..(int)remaining], cancellationToken).ConfigureAwait(false);
+        _written = _budget;
+        await StopAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await _inner.FlushAsync(cancellationToken).ConfigureAwait(false);
+        _trip();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _inner.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }

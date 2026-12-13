@@ -33,11 +33,11 @@ public sealed class RecoveryCrashTests
     [Fact]
     public async Task 崩溃注入_临时文件刚创建_恢复判行3并删除临时文件()
     {
-        using var workspace = new CrashWorkspace();
+        using var workspace = new CrashTestWorkspace();
         workspace.WriteSource(NewContent);
         workspace.WriteTarget(OldContent);
 
-        await RunWorkerAndKillAsync(workspace, "AfterTempCreated");
+        await CrashWorkerRunner.RunAndKillAsync(workspace, "AfterTempCreated");
 
         var (report, target) = await RecoverAsync(workspace);
 
@@ -54,11 +54,11 @@ public sealed class RecoveryCrashTests
     [Fact]
     public async Task 崩溃注入_提交意图已落journal_恢复判行2并重放提交阶段()
     {
-        using var workspace = new CrashWorkspace();
+        using var workspace = new CrashTestWorkspace();
         workspace.WriteSource(NewContent);
         workspace.WriteTarget(OldContent);
 
-        await RunWorkerAndKillAsync(workspace, "AfterCommitIntent");
+        await CrashWorkerRunner.RunAndKillAsync(workspace, "AfterCommitIntent");
 
         var (report, target) = await RecoverAsync(workspace);
 
@@ -75,11 +75,11 @@ public sealed class RecoveryCrashTests
     [Fact]
     public async Task 崩溃注入_旧目标已入回收区_恢复判行5并校验回收版本后继续提交()
     {
-        using var workspace = new CrashWorkspace();
+        using var workspace = new CrashTestWorkspace();
         workspace.WriteSource(NewContent);
         workspace.WriteTarget(OldContent);
 
-        await RunWorkerAndKillAsync(workspace, "AfterOldMoved");
+        await CrashWorkerRunner.RunAndKillAsync(workspace, "AfterOldMoved");
 
         var (report, target) = await RecoverAsync(workspace);
 
@@ -96,11 +96,11 @@ public sealed class RecoveryCrashTests
     [Fact]
     public async Task 崩溃注入_新版本已就位但未记TargetCommitted_恢复判行1并补记推进Base()
     {
-        using var workspace = new CrashWorkspace();
+        using var workspace = new CrashTestWorkspace();
         workspace.WriteSource(NewContent);
         workspace.WriteTarget(OldContent);
 
-        await RunWorkerAndKillAsync(workspace, "AfterTargetCommitted");
+        await CrashWorkerRunner.RunAndKillAsync(workspace, "AfterTargetCommitted");
 
         var (report, target) = await RecoverAsync(workspace);
 
@@ -119,11 +119,11 @@ public sealed class RecoveryCrashTests
     [Fact]
     public async Task 崩溃注入_恢复可重复执行_第二次启动无动作且不重复写Base()
     {
-        using var workspace = new CrashWorkspace();
+        using var workspace = new CrashTestWorkspace();
         workspace.WriteSource(NewContent);
         workspace.WriteTarget(OldContent);
 
-        await RunWorkerAndKillAsync(workspace, "AfterOldMoved");
+        await CrashWorkerRunner.RunAndKillAsync(workspace, "AfterOldMoved");
 
         var source = WindowsFileSystemEndpoint.CreateProbed(workspace.SourceRoot, resolveFileIds: false);
         var target = WindowsFileSystemEndpoint.CreateProbed(workspace.TargetRoot, resolveFileIds: false, stateRootPath: workspace.StateRoot);
@@ -156,108 +156,8 @@ public sealed class RecoveryCrashTests
 
     // ---------------------------------------------------------------- 辅助
 
-    private static async Task<(RecoveryReport Report, WindowsFileSystemEndpoint Target)> RecoverAsync(CrashWorkspace workspace)
-    {
-        var source = WindowsFileSystemEndpoint.CreateProbed(workspace.SourceRoot, resolveFileIds: false);
-        var target = WindowsFileSystemEndpoint.CreateProbed(workspace.TargetRoot, resolveFileIds: false, stateRootPath: workspace.StateRoot);
-
-        var task = new SyncTask
-        {
-            TaskId = "crash-recovery",
-            Name = "crash-recovery",
-            EndpointA = source,
-            EndpointB = target,
-        };
-
-        using var journal = new JournalStateStore(workspace.JournalPath);
-        var report = await new StartupRecovery().RecoverAsync(task, journal, new BaseStore(workspace.BasePath), CancellationToken.None);
-
-        return (report, target);
-    }
-
-    /// <summary>
-    /// 启动工作进程，等到标记文件出现后由父进程强杀。
-    /// </summary>
-    private static async Task RunWorkerAndKillAsync(CrashWorkspace workspace, string crashPoint)
-    {
-        var worker = WorkerAssemblyPath();
-
-        var startInfo = new ProcessStartInfo("dotnet")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            WorkingDirectory = workspace.Root,
-            CreateNoWindow = true,
-        };
-
-        startInfo.ArgumentList.Add(worker);
-        startInfo.ArgumentList.Add("--source");
-        startInfo.ArgumentList.Add(workspace.SourceRoot);
-        startInfo.ArgumentList.Add("--target");
-        startInfo.ArgumentList.Add(workspace.TargetRoot);
-        startInfo.ArgumentList.Add("--state");
-        startInfo.ArgumentList.Add(workspace.StateRoot);
-        startInfo.ArgumentList.Add("--journal");
-        startInfo.ArgumentList.Add(workspace.JournalPath);
-        startInfo.ArgumentList.Add("--base");
-        startInfo.ArgumentList.Add(workspace.BasePath);
-        startInfo.ArgumentList.Add("--plan");
-        startInfo.ArgumentList.Add(workspace.PlanPath);
-        startInfo.ArgumentList.Add("--crash-at");
-        startInfo.ArgumentList.Add(crashPoint);
-        startInfo.ArgumentList.Add("--marker");
-        startInfo.ArgumentList.Add(workspace.MarkerPath);
-
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("无法启动崩溃注入工作进程。");
-
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-
-        var deadline = DateTime.UtcNow.AddSeconds(120);
-        while (!File.Exists(workspace.MarkerPath))
-        {
-            if (process.HasExited)
-            {
-                throw new InvalidOperationException(
-                    $"崩溃注入工作进程提前退出（码 {process.ExitCode}）。输出：{output.GetAwaiter().GetResult()} 错误：{error.GetAwaiter().GetResult()}");
-            }
-
-            if (DateTime.UtcNow > deadline)
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                {
-                }
-
-                throw new TimeoutException($"崩溃注入工作进程未在注入点 {crashPoint} 停下。");
-            }
-
-            await Task.Delay(50);
-        }
-
-        // 父进程强杀：与实验八一致（不执行 finally、不刷盘）。
-        process.Kill(entireProcessTree: true);
-        await process.WaitForExitAsync();
-    }
-
-    private static string WorkerAssemblyPath()
-    {
-        var attribute = typeof(RecoveryCrashTests).Assembly
-            .GetCustomAttributes<AssemblyMetadataAttribute>()
-            .FirstOrDefault(candidate => candidate.Key == "CrashWorkerAssembly");
-
-        Assert.NotNull(attribute);
-
-        var path = attribute!.Value ?? string.Empty;
-        Assert.True(File.Exists(path), $"未找到崩溃注入工作进程程序集：{path}");
-
-        return path;
-    }
+    private static async Task<(RecoveryReport Report, WindowsFileSystemEndpoint Target)> RecoverAsync(CrashTestWorkspace workspace) =>
+        await CrashRecovery.RecoverAsync(workspace).ConfigureAwait(false);
 
     private static async Task<int> CountJournalRecords(string journalPath)
     {
@@ -307,65 +207,5 @@ public sealed class RecoveryCrashTests
         }
 
         return entries;
-    }
-
-    /// <summary>崩溃注入工作区：源目录、目标目录、任务数据目录、journal 与基线。</summary>
-    private sealed class CrashWorkspace : IDisposable
-    {
-        public CrashWorkspace()
-        {
-            Root = Path.Combine(Path.GetTempPath(), $"filesync-crash-{Guid.NewGuid():N}");
-            SourceRoot = Path.Combine(Root, "source");
-            TargetRoot = Path.Combine(Root, "target");
-            StateRoot = Path.Combine(Root, "state");
-
-            Directory.CreateDirectory(SourceRoot);
-            Directory.CreateDirectory(TargetRoot);
-            Directory.CreateDirectory(StateRoot);
-
-            JournalPath = Path.Combine(Root, "journal.log");
-            BasePath = Path.Combine(Root, "base.idx");
-            PlanPath = Path.Combine(Root, "plan.bin");
-            MarkerPath = Path.Combine(Root, "crash.marker");
-        }
-
-        public string Root { get; }
-
-        public string SourceRoot { get; }
-
-        public string TargetRoot { get; }
-
-        public string StateRoot { get; }
-
-        public string JournalPath { get; }
-
-        public string BasePath { get; }
-
-        public string PlanPath { get; }
-
-        public string MarkerPath { get; }
-
-        public void WriteSource(string content) =>
-            File.WriteAllText(Path.Combine(SourceRoot, "file.txt"), content, Utf8NoBom);
-
-        public void WriteTarget(string content) =>
-            File.WriteAllText(Path.Combine(TargetRoot, "file.txt"), content, Utf8NoBom);
-
-        /// <summary>无 BOM 的 UTF-8（否则文件字节与内容不一致，摘要就对不上）。</summary>
-        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-
-        public void Dispose()
-        {
-            try
-            {
-                Directory.Delete(Root, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
     }
 }
