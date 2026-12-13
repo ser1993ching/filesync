@@ -278,7 +278,7 @@ public sealed class ScanIndexWriter : IDisposable
             _stream.Position = _stream.Length;
         }
 
-        var footer = new byte[ScanIndexFormat.CompleteFooterLength];        BinaryPrimitives.WriteInt64LittleEndian(footer, _entryCount);
+        var footer = new byte[ScanIndexFormat.CompleteFooterLength]; BinaryPrimitives.WriteInt64LittleEndian(footer, _entryCount);
         BinaryPrimitives.WriteUInt32LittleEndian(footer.AsSpan(sizeof(long)), _crc.GetCurrentHashAsUInt32());
         ScanIndexFormat.EndMagic.CopyTo(footer.AsSpan(sizeof(long) + sizeof(uint)));
 

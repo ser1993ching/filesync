@@ -86,13 +86,13 @@ public sealed class ScanCheckpointTests : IDisposable
         int checkpointEvery = 64,
         int maxInMemory = 1024,
         int maxOpenRuns = 16) => new()
-    {
-        IndexDirectory = indexDirectory,
-        SpillDirectory = Path.Combine(indexDirectory, "spill"),
-        MaxEntriesInMemory = maxInMemory,
-        MaxOpenRuns = maxOpenRuns,
-        CheckpointEveryDirectories = checkpointEvery,
-    };
+        {
+            IndexDirectory = indexDirectory,
+            SpillDirectory = Path.Combine(indexDirectory, "spill"),
+            MaxEntriesInMemory = maxInMemory,
+            MaxOpenRuns = maxOpenRuns,
+            CheckpointEveryDirectories = checkpointEvery,
+        };
 
     /// <summary>checkpoint 路径是契约的一部分：<c>Path.Combine(IndexDirectory, "scan.ckpt")</c>。</summary>
     private static string CheckpointPath(string indexDirectory) =>

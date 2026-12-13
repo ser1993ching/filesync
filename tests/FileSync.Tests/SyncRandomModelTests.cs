@@ -552,155 +552,155 @@ public sealed class SyncRandomModelTests : IDisposable
         switch (op)
         {
             case UserOp.Create:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var path = NewPath(random, "d" + random.Next(3));
-                var content = NextContent(round, index);
-
-                var absolute = Path.Combine(side, path);
-                if (File.Exists(absolute))
                 {
-                    // 撞到已有文件 = 覆盖写入，语义等同 modify。
-                    var replaced = ReadFile(side, path);
-                    _mustSurvive.Remove(replaced);
-                    _userReplaced.Add(replaced);
-                    _conflicts.RemoveAll(c => c.Path == path);
-                }
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var path = NewPath(random, "d" + random.Next(3));
+                    var content = NextContent(round, index);
 
-                WriteFile(side, path, content);
-                _log.Add($"r{round}.{index}: create {(side == rootA ? "A" : "B")}/{path} = {content}");
-                break;
-            }
+                    var absolute = Path.Combine(side, path);
+                    if (File.Exists(absolute))
+                    {
+                        // 撞到已有文件 = 覆盖写入，语义等同 modify。
+                        var replaced = ReadFile(side, path);
+                        _mustSurvive.Remove(replaced);
+                        _userReplaced.Add(replaced);
+                        _conflicts.RemoveAll(c => c.Path == path);
+                    }
+
+                    WriteFile(side, path, content);
+                    _log.Add($"r{round}.{index}: create {(side == rootA ? "A" : "B")}/{path} = {content}");
+                    break;
+                }
 
             case UserOp.Modify:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var existing = PickFile(side, random);
-                if (existing is null)
                 {
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var existing = PickFile(side, random);
+                    if (existing is null)
+                    {
+                        break;
+                    }
+
+                    var content = NextContent(round, index);
+
+                    // 用户改写这一格：旧内容被用户自己替换掉了，不再要求"必须可恢复"；
+                    // 该路径上的冲突记录也作废（用户已经用新内容替它表态了）。
+                    var replaced = ReadFile(side, existing);
+                    _mustSurvive.Remove(replaced);
+                    _userReplaced.Add(replaced);
+                    _conflicts.RemoveAll(c => c.Path == existing);
+
+                    WriteFile(side, existing, content);
+                    _log.Add($"r{round}.{index}: modify {(side == rootA ? "A" : "B")}/{existing} = {content}");
                     break;
                 }
-
-                var content = NextContent(round, index);
-
-                // 用户改写这一格：旧内容被用户自己替换掉了，不再要求"必须可恢复"；
-                // 该路径上的冲突记录也作废（用户已经用新内容替它表态了）。
-                var replaced = ReadFile(side, existing);
-                _mustSurvive.Remove(replaced);
-                _userReplaced.Add(replaced);
-                _conflicts.RemoveAll(c => c.Path == existing);
-
-                WriteFile(side, existing, content);
-                _log.Add($"r{round}.{index}: modify {(side == rootA ? "A" : "B")}/{existing} = {content}");
-                break;
-            }
 
             case UserOp.Delete:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var existing = PickFile(side, random);
-                if (existing is null)
                 {
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var existing = PickFile(side, random);
+                    if (existing is null)
+                    {
+                        break;
+                    }
+
+                    // 用户显式删除：这份内容不再要求"必须可恢复"（同步把它删掉是正确行为）。
+                    // 同时作废该路径上的冲突记录：用户选择删掉它，就谈不上"两个版本都要保住"。
+                    var removed = ReadFile(side, existing);
+                    _mustSurvive.Remove(removed);
+                    _userReplaced.Add(removed);
+
+                    foreach (var conflict in _conflicts.Where(c => c.Path == existing).ToArray())
+                    {
+                        _conflicts.Remove(conflict);
+                    }
+                    File.Delete(Path.Combine(side, existing));
+                    _log.Add($"r{round}.{index}: delete {existing}");
                     break;
                 }
-
-                // 用户显式删除：这份内容不再要求"必须可恢复"（同步把它删掉是正确行为）。
-                // 同时作废该路径上的冲突记录：用户选择删掉它，就谈不上"两个版本都要保住"。
-                var removed = ReadFile(side, existing);
-                _mustSurvive.Remove(removed);
-                _userReplaced.Add(removed);
-
-                foreach (var conflict in _conflicts.Where(c => c.Path == existing).ToArray())
-                {
-                    _conflicts.Remove(conflict);
-                }
-                File.Delete(Path.Combine(side, existing));
-                _log.Add($"r{round}.{index}: delete {existing}");
-                break;
-            }
 
             case UserOp.Rename:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var existing = PickFile(side, random);
-                if (existing is null)
                 {
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var existing = PickFile(side, random);
+                    if (existing is null)
+                    {
+                        break;
+                    }
+
+                    var content = ReadFile(side, existing);
+
+                    var target = NewPath(random, "d" + random.Next(3));
+
+                    // 改名不改变"这份内容必须可恢复"：冲突记录跟着路径走，
+                    // 否则后面用户删掉新路径时，模型会一直要求旧路径上的版本必须存在（误报丢失）。
+                    for (var i = 0; i < _conflicts.Count; i++)
+                    {
+                        if (_conflicts[i].Path == existing)
+                        {
+                            _conflicts[i] = (target, _conflicts[i].Left, _conflicts[i].Right);
+                        }
+                    }
+                    var absolute = Path.Combine(side, target);
+                    Directory.CreateDirectory(Path.GetDirectoryName(absolute)!);
+                    File.Move(Path.Combine(side, existing), absolute, overwrite: false);
+                    _log.Add($"r{round}.{index}: rename {(side == rootA ? "A" : "B")}/{existing} -> {target} ({content})");
                     break;
                 }
-
-                var content = ReadFile(side, existing);
-
-                var target = NewPath(random, "d" + random.Next(3));
-
-                // 改名不改变"这份内容必须可恢复"：冲突记录跟着路径走，
-                // 否则后面用户删掉新路径时，模型会一直要求旧路径上的版本必须存在（误报丢失）。
-                for (var i = 0; i < _conflicts.Count; i++)
-                {
-                    if (_conflicts[i].Path == existing)
-                    {
-                        _conflicts[i] = (target, _conflicts[i].Left, _conflicts[i].Right);
-                    }
-                }
-                var absolute = Path.Combine(side, target);
-                Directory.CreateDirectory(Path.GetDirectoryName(absolute)!);
-                File.Move(Path.Combine(side, existing), absolute, overwrite: false);
-                _log.Add($"r{round}.{index}: rename {(side == rootA ? "A" : "B")}/{existing} -> {target} ({content})");
-                break;
-            }
 
             case UserOp.ConcurrentModify:
-            {
-                var existing = PickFile(rootA, random);
-                if (existing is null)
                 {
+                    var existing = PickFile(rootA, random);
+                    if (existing is null)
+                    {
+                        break;
+                    }
+
+                    var left = NextContent(round, index) + "-a";
+                    var right = NextContent(round, index) + "-b";
+
+                    // 两侧各自用新内容覆盖：旧的 A/B 版本都被用户替换，不再要求可恢复。
+                    foreach (var oldContent in new[] { ReadFile(rootA, existing), ReadFile(rootB, existing) })
+                    {
+                        _mustSurvive.Remove(oldContent);
+                        _userReplaced.Add(oldContent);
+                    }
+
+                    _conflicts.RemoveAll(c => c.Path == existing);
+
+                    WriteFile(rootA, existing, left);
+                    WriteFile(rootB, existing, right);
+                    _conflicts.Add((existing, left, right));
+                    _log.Add($"r{round}.{index}: concurrent-modify {existing} A={left} B={right}");
                     break;
                 }
-
-                var left = NextContent(round, index) + "-a";
-                var right = NextContent(round, index) + "-b";
-
-                // 两侧各自用新内容覆盖：旧的 A/B 版本都被用户替换，不再要求可恢复。
-                foreach (var oldContent in new[] { ReadFile(rootA, existing), ReadFile(rootB, existing) })
-                {
-                    _mustSurvive.Remove(oldContent);
-                    _userReplaced.Add(oldContent);
-                }
-
-                _conflicts.RemoveAll(c => c.Path == existing);
-
-                WriteFile(rootA, existing, left);
-                WriteFile(rootB, existing, right);
-                _conflicts.Add((existing, left, right));
-                _log.Add($"r{round}.{index}: concurrent-modify {existing} A={left} B={right}");
-                break;
-            }
 
             case UserOp.CreateEmptyDirectory:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var path = "e" + random.Next(3) + "/n" + random.Next(3);
-                Directory.CreateDirectory(Path.Combine(side, path));
-                _log.Add($"r{round}.{index}: mkdir {(side == rootA ? "A" : "B")}/{path}");
-                break;
-            }
-
-            case UserOp.DeleteEmptyDirectory:
-            {
-                var side = random.Next(2) == 0 ? rootA : rootB;
-                var candidate = Directory.EnumerateDirectories(side, "*", SearchOption.AllDirectories)
-                    .Where(d => !Directory.EnumerateFileSystemEntries(d).Any())
-                    .OrderBy(d => d, StringComparer.Ordinal)
-                    .FirstOrDefault();
-
-                if (candidate is null)
                 {
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var path = "e" + random.Next(3) + "/n" + random.Next(3);
+                    Directory.CreateDirectory(Path.Combine(side, path));
+                    _log.Add($"r{round}.{index}: mkdir {(side == rootA ? "A" : "B")}/{path}");
                     break;
                 }
 
-                Directory.Delete(candidate);
-                _log.Add($"r{round}.{index}: rmdir {Path.GetRelativePath(side, candidate)}");
-                break;
-            }
+            case UserOp.DeleteEmptyDirectory:
+                {
+                    var side = random.Next(2) == 0 ? rootA : rootB;
+                    var candidate = Directory.EnumerateDirectories(side, "*", SearchOption.AllDirectories)
+                        .Where(d => !Directory.EnumerateFileSystemEntries(d).Any())
+                        .OrderBy(d => d, StringComparer.Ordinal)
+                        .FirstOrDefault();
+
+                    if (candidate is null)
+                    {
+                        break;
+                    }
+
+                    Directory.Delete(candidate);
+                    _log.Add($"r{round}.{index}: rmdir {Path.GetRelativePath(side, candidate)}");
+                    break;
+                }
         }
     }
 
