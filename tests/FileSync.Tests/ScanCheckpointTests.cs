@@ -637,7 +637,9 @@ public sealed class ScanCheckpointTests : IDisposable
             Assert.Equal(ObservationConfidence.Incomplete, result.Confidence);
         }
 
-        Assert.Equal(6, endpoint.TotalDirectoriesEnumerated);
+        // 第 4 个目录枚举时失败 → 本次扫描恰好枚举了 4 个目录（根、a、a/b、a/b/c）。
+        // 不可能是 6：异常是在第 4 次枚举时同步抛出的，之后的目录根本没被碰过。
+        Assert.Equal(4, endpoint.TotalDirectoriesEnumerated);
 
         endpoint.FailEnumerationAtDirectory = null;
         endpoint.ResetEnumerationCounts();
@@ -664,10 +666,26 @@ public sealed class ScanCheckpointTests : IDisposable
             Assert.True(endpoint.EnumerationCountOf(later) >= 1, $"中断点之后的目录「{later}」没有补扫。");
         }
 
-        // 中断前已完成的目录一次都不能重来。
-        foreach (var earlier in order.Take(3).Where(p => p.Length > 0))
+        // 本场景（第 4 个目录就断了）没有任何可复用的完整子树：
+        // a/b2 虽然目录项已由 a 的枚举写入旧索引，但它自己的子项一条都没写过，
+        // 复用它就等于宣布「里面是空的」—— 那正是「未观察到 ≠ 不存在」的反面。
+        // 所以它的枚举次数必须 >= 1。
+        Assert.True(
+            endpoint.EnumerationCountOf("a/b2") >= 1,
+            "a/b2 的子树上一轮没走完，必须重新枚举（不得当成空目录复用）。");
+
+        // 被打断目录的**祖先**（a、a/b）也必须重新枚举。
+        //
+        // 它们的「枚举」上一轮确实完成了，但它们的子树没走完。而续扫往往发生在很多秒之后，
+        // 这期间端点完全可能多出新内容（另一个用例 Resume_Across_Epochs_With_New_Directories
+        // 就要求 a 下新增的 a/fresh 能被发现）。复用祖先的旧枚举结果等于宣布「旧子项集合
+        // 就是全部」，那正是「未观察到 ≠ 不存在」的反面 —— 会漏掉新建文件。
+        // 能安全跳过的只有整棵已完成子树，不是「某一层枚举过」。
+        foreach (var ancestor in new[] { "a", "a/b" })
         {
-            Assert.Equal(0, endpoint.EnumerationCountOf(earlier));
+            Assert.True(
+                endpoint.EnumerationCountOf(ancestor) >= 1,
+                $"被打断目录的祖先「{ancestor}」必须重新枚举（否则续扫期间新增的子项会漏掉）。");
         }
 
         Assert.True(resuming.LastResumeInfo.ReusedDirectoryCount >= 3);
@@ -687,7 +705,10 @@ public sealed class ScanCheckpointTests : IDisposable
         var endpoint = BuildTree();
         var indexDirectory = NewIndexDirectory();
 
-        endpoint.FailEnumerationAtDirectory = 4;
+        // 中断点选在第 6 个目录（d）：前面 5 个目录已枚举完，其中 a/b、a/b/c、a/b2 的子树也已完整。
+        // 这才是「复用能真的省下枚举」的场景：只中断在第 4 个时（a/b/c 刚开始枚举），
+        // 后面所有目录的子树都还没走过，根本没有可以整棵跳过的子树。
+        endpoint.FailEnumerationAtDirectory = 6;
 
         var first = new Scanner(Options(indexDirectory, checkpointEvery: 1));
         await TryScanAsync(first, endpoint, CancellationToken.None);
@@ -704,6 +725,12 @@ public sealed class ScanCheckpointTests : IDisposable
         Assert.True(info!.UsedCheckpoint);
         Assert.True(info.ReusedDirectoryCount >= 2, $"复用目录数 {info.ReusedDirectoryCount}，少于 2 个已完成的目录。");
         Assert.True(info.RewalkedDirectoryCount >= 1, "中断目录必须被重走。");
+
+        // 已完成的深层子树（a/b、a/b/c、a/b2）一次都不能重来。
+        foreach (var reused in new[] { "a/b", "a/b/c", "a/b2" })
+        {
+            Assert.Equal(0, endpoint.EnumerationCountOf(reused));
+        }
 
         // 总重走数严格小于目录总数（真的省掉了工作，不是「重走一遍然后谎报复用」）。
         Assert.True(
@@ -1250,7 +1277,15 @@ public sealed class ScanCheckpointTests : IDisposable
 
         Assert.True(result.IsComplete);
         var entries = await ReadIndexAsync(result.IndexPath!, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(46, entries.Count);
+
+        // 断点续扫的结果必须与「同一棵树一次扫完」逐条相同：
+        // 直接拿干净全扫当基准，省得手写常量（手写常量曾把 6 个目录漏成 1 个，测试自己先错）。
+        // 树里共 45 个文件 + wide/z0..z4 共 6 个目录 = 51 条。
+        var clean = await new Scanner(Options(NewIndexDirectory(), checkpointEvery: 1, maxInMemory: 4, maxOpenRuns: 2))
+            .ScanAsync(endpoint, CancellationToken.None);
+        var expectedEntries = await ReadIndexAsync(clean.IndexPath!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(51, entries.Count);
+        Assert.Equal(PathsOf(expectedEntries), PathsOf(entries));
 
         // 宽目录内的顺序必须是名称序（不能因为分段归并而错位）。
         var wideFiles = PathsOf(entries).Where(p => p.StartsWith("wide/f", StringComparison.Ordinal)).ToArray();

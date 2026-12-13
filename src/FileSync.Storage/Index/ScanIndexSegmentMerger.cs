@@ -311,12 +311,23 @@ public static class ScanIndexSegmentMerger
         private readonly byte[] _lengthBuffer = new byte[sizeof(int)];
         private readonly long _dataOffset;
 
+        /// <summary>
+        /// 这个段带不带文件头。
+        ///
+        /// 外部排序产出的**裸记录段**（<c>ScanRunFile</c>）没有任何头尾：
+        /// 整个文件就是「长度前缀 + 记录」的串联，最后一条记录后面什么也没有。
+        /// 因此要拿长度去探测「结束尾」的规则对它根本不适用。
+        /// 不加这个区分，短小的裸段（例如只含 a、a/b 两条目录记录，总长不足 20 字节）
+        /// 会被整段当成「完成尾」丢掉 —— 归并结果会静默少掉整段的内容。
+        /// </summary>
+        private readonly bool _hasHeader;
+
         public SegmentCursor(string path)
         {
             _stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
 
             // 段可能是 v2 可续扫格式（带可续扫头）：记录区从头之后开始，必须跳过头部。
-            _dataOffset = ReadHeaderLength(_stream);
+            _dataOffset = ReadHeaderLength(_stream, out _hasHeader);
             _stream.Position = _dataOffset;
         }
 
@@ -332,8 +343,9 @@ public static class ScanIndexSegmentMerger
         /// 因此按魔数探测即可区分，不需要额外的格式标志。</item>
         /// </list>
         /// </summary>
-        private static long ReadHeaderLength(FileStream stream)
+        private static long ReadHeaderLength(FileStream stream, out bool hasHeader)
         {
+            hasHeader = false;
             var fixedPartLength = ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int);
 
             // 短于固定头的文件不可能是带头的索引：当作裸记录段（空段也是合法输入）。
@@ -350,6 +362,8 @@ public static class ScanIndexSegmentMerger
                 // 没有文件头：裸记录段从偏移 0 开始。
                 return 0;
             }
+
+            hasHeader = true;
 
             var version = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(ScanIndexFormat.FileMagic.Length));
             var endpointLength = BinaryPrimitives.ReadInt32LittleEndian(
@@ -446,7 +460,18 @@ public static class ScanIndexSegmentMerger
                 return;
             }
 
-            if (remaining <= ScanIndexFormat.CompleteFooterLength)
+            // 裸记录段没有尾巴：整个文件都是记录，读完就是读完。
+            // 对它做「剩余不足 20 字节就当作尾」的探测会把末尾的短小记录（甚至整段）吞掉。
+            if (!_hasHeader)
+            {
+                var bareRemaining = _stream.Length - _stream.Position;
+                if (bareRemaining <= 0 || bareRemaining < sizeof(int))
+                {
+                    return;
+                }
+            }
+
+            if (_hasHeader && remaining <= ScanIndexFormat.CompleteFooterLength)
             {
                 var tail = await ReadTailAsync((int)remaining, ct).ConfigureAwait(false);
 
@@ -466,7 +491,14 @@ public static class ScanIndexSegmentMerger
             }
 
             // 读到结束尾之前停：记录区之后是尾巴，不能解码成记录。
-            if (_stream.Position + payloadLength > _stream.Length - ScanIndexFormat.PartialFooterLength)
+            //
+            // 裸记录段没有尾巴：上界就是文件末尾。留出尾巴的余量会把最后一条记录（甚至末尾整段）
+            // 当成「尾巴的前半部分」直接丢弃 —— 归并结果会静默少掉内容。
+            var limit = _hasHeader
+                ? _stream.Length - ScanIndexFormat.PartialFooterLength
+                : _stream.Length;
+
+            if (_stream.Position + payloadLength > limit)
             {
                 Current = null;
                 return;

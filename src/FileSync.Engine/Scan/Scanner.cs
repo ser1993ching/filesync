@@ -367,9 +367,15 @@ public sealed class Scanner
 
         // 可整体复用的子树：前缀里「子树已经走完」的那些目录。
         //
-        // 前缀是按前序遍历序连续追加的，因此一个目录的子树是否走完，等价于
-        // 它的**后一个前缀项**已经跳出它的子树（不再是它的子孙）。
-        // 末项永远不算：中断恰恰发生在它这一层，它自己的子项只可能写了一部分。
+        // 前缀是按前序遍历序连续追加的，所以「D 的子树走完了」等价于：
+        // **前缀的最后一项已经跳出了 D 的子树**（不再是 D 自身或它的子孙）。
+        //
+        // 不能只看「D 的后一项」：D 可能有多个子项（D/x、D/y），后一项很可能还在 D 里面，
+        // 而 D 真正的最后一个子项早已越过。只看后一项会漏掉 a/b 这种「有兄弟子目录」的路径。
+        //
+        // 也不能「末项永不算」：被打断的目录根本不在前缀里，前缀末项往往是它前面
+        // 那个已经完全枚举成功的兄弟分支（如 a/b2）——把它排除掉就等于白丢一段完成的工作。
+        // 真正的「不完整」由下面的 interruptedChain / retryDirectories 过滤负责。
         var subtreeRoots = new List<RelativePath>();
         var parsedPrefix = new List<RelativePath>(prefix.Count);
         foreach (var item in prefix)
@@ -382,13 +388,15 @@ public sealed class Scanner
             parsedPrefix.Add(directory);
         }
 
-        for (var i = 0; i + 1 < parsedPrefix.Count; i++)
+        for (var i = 0; i < parsedPrefix.Count; i++)
         {
             var candidate = parsedPrefix[i];
-            var next = parsedPrefix[i + 1];
+            var last = parsedPrefix[^1];
 
             // 根目录永远是祖先，不能整棵跳过（那样等于什么都不扫）。
-            if (candidate.IsRoot || next == candidate || next.IsUnder(candidate))
+            // 末项落在 candidate 子树内部（且不是它自己）→ 子树没走完，不能复用。
+            // last == candidate 说明它是叶子或者最后一个子目录没跑完，但它自己的子项集合已经定完了，可以复用。
+            if (candidate.IsRoot || last.IsUnder(candidate))
             {
                 continue;
             }
@@ -460,6 +468,21 @@ public sealed class Scanner
             }
         }
 
+        // 上一轮枚举失败的目录必须全部重走。
+        //
+        // 它们的记录可能「看起来完整」（目录项已写入、只是子树没读到），光看旧索引是分不出
+        // 「里面真的是空的」还是「里面根本没读到」的 —— 后者一旦被当成真实观察，
+        // 就会把整棵子树判成删除候选。未观察到 ≠ 不存在，这类目录一律不得复用。
+        foreach (var failed in data.FailedDirectories)
+        {
+            if (!ScanCheckpoint.TryParseDirectory(failed, out var failedDirectory) || failedDirectory.IsRoot)
+            {
+                return null;
+            }
+
+            retryDirectories.Add(failedDirectory);
+        }
+
         // 只保留真正可以整体跳过的子树：
         // 被打断的目录链（本轮要重走）与失败目录（本轮要补扫）都不能复用，
         // 否则会出现「复用了上一轮没看全的子树」这种漏项。
@@ -487,9 +510,39 @@ public sealed class Scanner
             boundary = interruptedChain[^1];
         }
 
+        // 第二批复用候选：旧索引里「整棵子树都落在边界之前」的目录。
+        //
+        // 这些目录自己还没轮到枚举（上一轮在它之前就被打断了），不在已完成的目录前缀里，
+        // 但它们的名字与全部内容都已经由父目录的枚举写进了旧索引 —— 跳过去既省枚举又不会漏项。
+        // 判据完全来自磁盘上的旧索引，不依赖任何内存中的树：只要它的最后一条子孙记录
+        // 仍严格早于边界，整棵子树就是完整的。
+        if (boundary is { } mergeBoundary && File.Exists(partialIndexPath))
+        {
+            foreach (var extra in await FindCompleteSubtreesBeforeAsync(
+                partialIndexPath, mergeBoundary, ct).ConfigureAwait(false))
+            {
+                if (IsOnChain(extra, interruptedChain) || IsUnderAny(extra, retryDirectories))
+                {
+                    continue;
+                }
+
+                if (!IsUnderAny(extra, reusable) && !IsUnderAny(extra.Parent, reusable))
+                {
+                    reusable.Add(extra);
+                }
+            }
+
+            // IsReusableSubtree 的判定与顺序无关，但保持前序序便于调试与诊断。
+            reusable.Sort((left, right) => PathOrder.Compare(left, right, _options.NameComparison));
+        }
+
         // checkpoint 记录的是「端点枚举真正返回过的最后一个目录」。
-        // 它与推导出的边界必须一致：不一致说明 checkpoint 里的帧与索引进度不同源，
-        // 这份 checkpoint 不可信 —— 宁可整轮重扫，也不要用错位的边界去拼索引。
+        // 它用来交叉校验 checkpoint 里的帧与索引进度是否同源：
+        // 最后枚举成功的目录必须排在归并边界**之前**（前序序），
+        // 因为边界及之后的内容是本轮要重写的、上一轮不可能已经枚举完整。
+        //
+        // 注意不能用相等去卡：被打断的是 d，而最后枚举成功的是它前面的兄弟分支 a/b2，
+        // 二者并不相等。要求相等会把合法的 checkpoint 全部判为不可信（续扫直接失效）。
         if (!string.IsNullOrEmpty(data.LastEnumeratedDirectory))
         {
             if (!ScanCheckpoint.TryParseDirectory(data.LastEnumeratedDirectory, out var enumerated))
@@ -499,8 +552,8 @@ public sealed class Scanner
 
             if (boundary is { } expected
                 && enumerated != expected
-                && !enumerated.IsUnder(expected)
-                && !expected.IsUnder(enumerated))
+                && !expected.IsUnder(enumerated)
+                && PathOrder.Compare(enumerated, expected, _options.NameComparison) > 0)
             {
                 return null;
             }
@@ -558,6 +611,63 @@ public sealed class Scanner
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 从旧部分索引里找出「整棵子树都严格早于 <paramref name="boundary"/>」的目录。
+    ///
+    /// 旧索引是按前序遍历序写的，所以一个目录的子树完不完整，完全看磁盘上的事实：
+    /// 它的所有子孙记录都连续排在它后面。这里用一个小栈做前序扫描，
+    /// 只在「新记录不再是当前候选的后代」时才结算候选 —— 栈深 = 目录深度，不随条目数增长。
+    /// </summary>
+    private static async Task<List<RelativePath>> FindCompleteSubtreesBeforeAsync(
+        string indexPath,
+        RelativePath boundary,
+        CancellationToken ct)
+    {
+        var complete = new List<RelativePath>();
+
+        // 待结算的候选（自下而上的前序栈）。
+        var pending = new Stack<RelativePath>();
+
+        try
+        {
+            using var reader = ScanIndexReader.Open(indexPath, requireOrdered: true);
+
+            await foreach (var entry in reader.ReadEntriesAsync(ct).ConfigureAwait(false))
+            {
+                if (PathOrder.Compare(entry.Path, boundary, StringComparison.Ordinal) >= 0)
+                {
+                    break;
+                }
+
+                if (!entry.IsDirectory)
+                {
+                    continue;
+                }
+
+                // 新记录已跳出栈顶候选的子树 → 栈顶候选的子树完整结束了。
+                while (pending.Count > 0 && !entry.Path.IsUnder(pending.Peek()))
+                {
+                    complete.Add(pending.Pop());
+                }
+
+                pending.Push(entry.Path);
+            }
+
+            // 扫描结束时仍在栈上的候选也一样完整（它们的子孙都已经落盘到边界之前）。
+            while (pending.Count > 0)
+            {
+                complete.Add(pending.Pop());
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException)
+        {
+            // 旧索引读不动：不复用任何子树（退化成重走），绝不拿半份数据去省枚举。
+            return [];
+        }
+
+        return complete;
     }
 
     /// <summary>
@@ -746,7 +856,7 @@ public sealed class Scanner
 
             // 根目录的失败要当端点级错误抛出，因此它的枚举留在第一次访问时同步完成：
             // WalkAsync 里没有 try 兜住 BuildFrameAsync，异常会直接冒到 RunAsync。
-            _stack.Push(new Frame(RelativePath.Root, _scanner._options, _scanner._entryComparer));
+            _stack.Push(new Frame(RelativePath.Root));
 
             try
             {
@@ -820,7 +930,7 @@ public sealed class Scanner
                         continue;
                     }
 
-                    var child = new Frame(entry.Path, _scanner._options, _scanner._entryComparer);
+                    var child = new Frame(entry.Path);
                     _frameParents[entry.Path.Value] = frame.Directory.Value;
                     _stack.Push(child);
                 }
@@ -1005,6 +1115,7 @@ public sealed class Scanner
                 PartialIndexFileName = Path.GetFileName(_indexPath),
                 ObservedEntryCount = _state.ObservedEntryCount,
                 LastCompletedDirectory = _lastCompletedDirectory,
+                LastEnumeratedDirectory = _lastCompletedDirectory,
                 CompletedDirectoryCount = _state.CompletedCount,
                 CompletedDirectoryPrefix = prefix,
                 Interrupted = true,
@@ -1157,6 +1268,9 @@ public sealed class Scanner
 
             var sorter = new DirectoryChildSorter(_scanner._options, _scanner._entryComparer);
 
+            // 先挂到帧上：后面任何一条退出路径（成功/取消/失败）都由帧统一收尾，段文件不会漏删。
+            frame.Sorter = sorter;
+
             try
             {
                 await foreach (var raw in endpoint.EnumerateAsync(directory, ct).ConfigureAwait(false))
@@ -1199,11 +1313,13 @@ public sealed class Scanner
             }
             catch (OperationCanceledException)
             {
+                frame.Sorter = null;
                 sorter.Dispose();
                 throw;
             }
             catch (Exception ex)
             {
+                frame.Sorter = null;
                 sorter.Dispose();
 
                 var wrapped = EndpointErrors.Wrap(ex, directory);
@@ -1298,16 +1414,23 @@ public sealed class Scanner
     /// <summary>一个目录帧：已排序的子项流 + 对外部排序段的持有。</summary>
     private sealed class Frame : IAsyncDisposable
     {
-        private readonly DirectoryChildSorter _sorter;
         private IAsyncEnumerator<ScanEntry>? _enumerator;
 
-        public Frame(RelativePath directory, ScanOptions options, IComparer<ScanEntry> entryComparer)
+        public Frame(RelativePath directory)
         {
             Directory = directory;
-            _sorter = new DirectoryChildSorter(options, entryComparer);
         }
 
         public RelativePath Directory { get; }
+
+        /// <summary>
+        /// 本目录的排序器（含它写出的排序段文件）。
+        ///
+        /// 必须挂在这个帧上：枚举成功时它的「有序条目流」会交给 <see cref="Children"/>，
+        /// 而段文件要等这棵树遍历完才允许删。放在 BuildFrameAsync 的局部变量里就没人收尾，
+        /// 段文件会永久留在 spill 目录（低内存场景下每个宽目录都会漏一批）。
+        /// </summary>
+        public DirectoryChildSorter? Sorter { get; set; }
 
         /// <summary>枚举完成之后的子项流（未完成或失败时为 null）。</summary>
         public IAsyncEnumerable<ScanEntry>? Children { get; set; }
@@ -1338,7 +1461,8 @@ public sealed class Scanner
                 _enumerator = null;
             }
 
-            _sorter.Dispose();
+            Sorter?.Dispose();
+            Sorter = null;
         }
 
         private static async IAsyncEnumerable<ScanEntry> Empty()

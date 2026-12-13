@@ -15,6 +15,18 @@ internal sealed class DirectoryChildSorter : IDisposable
     private readonly List<ScanEntry> _buffer = [];
     private readonly List<string> _runFiles = [];
 
+    /// <summary>
+    /// 本次排序实例的唯一序号。
+    ///
+    /// 只用「线程 id + 计数器」会撞名：续扫时同一个线程会再建一个 sorter，
+    /// 计数器又从头开始，于是第二轮的 run-&lt;tid&gt;-000000.tmp 正好撞上上一轮留下的同名段文件，
+    /// 而上一轮的段可能还被归并游标打开着 —— 在 Windows 上就是「文件被另一进程占用」。
+    /// 进程内递增的序号足以区分，且不引入随机性（便于复现）。
+    /// </summary>
+    private static int _instanceCounter;
+
+    private readonly int _instance = Interlocked.Increment(ref _instanceCounter);
+
     private int _runCounter;
     private bool _disposed;
 
@@ -78,7 +90,7 @@ internal sealed class DirectoryChildSorter : IDisposable
 
     private string NextRunPath()
     {
-        var name = $"run-{Environment.CurrentManagedThreadId:x}-{_runCounter:D6}.tmp";
+        var name = $"run-{Environment.CurrentManagedThreadId:x}-{_instance:x}-{_runCounter:D6}.tmp";
         _runCounter++;
         return Path.Combine(_options.SpillDirectory, name);
     }

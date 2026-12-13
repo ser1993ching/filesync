@@ -69,7 +69,9 @@ internal sealed class ScanStreamMerge
             return false;
         }
 
-        return PathOrder.Compare(before.Current!.Path, next.Current!.Path, comparison) < 0;
+        // 旧段的首条记录必须不晚于新段的首条：两段可以以同一条记录开头
+        // （续扫时根目录、被打断目录的祖先都在两段里各有一份），那是正常重叠，不是错位。
+        return PathOrder.Compare(before.Current!.Path, next.Current!.Path, comparison) <= 0;
     }
 
     /// <summary>
@@ -97,6 +99,7 @@ internal sealed class ScanStreamMerge
         for (var index = 0; index < candidatePrefixes.Count; index++)
         {
             await using var cursor = new StreamCursor(candidatePrefixes[index], _comparison);
+            var hitBoundary = false;
 
             while (await cursor.AdvanceAsync(ct).ConfigureAwait(false))
             {
@@ -113,14 +116,32 @@ internal sealed class ScanStreamMerge
                 {
                     // 到分界线为止：从这里起的旧记录都在本轮的重写范围内（被打断目录及其之后），
                     // 交给本轮段。旧段严格有序，因此可以直接停手。
-                    yield break;
+                    //
+                    // 必须用 break 而不是 yield break：后者会结束整个迭代器，
+                    // 本轮段就再也不会被追加（续扫结果会凭空丢掉被打断目录及其后的全部内容）。
+                    hitBoundary = true;
+                    break;
                 }
 
                 yield return existing;
             }
+
+            if (hitBoundary)
+            {
+                break;
+            }
         }
 
-        // 旧段已经用尽或停手：本轮段整段追加（它的第一段在本轮之前，见类型注释）。
+        // 旧段已经用尽或停手：本轮段从分界线（含）开始追加。
+        //
+        // 不能「整段追加」：本轮段是从根重新走一遍写出来的，它开头必然包含旧段已经产出的
+        // 那些记录（根、被打断目录的祖先、以及复用的目录项），整段拼上来会造成重复且破坏前序。
+        // 所以从第一条 >= boundary 的记录开始接。
+        while (hasNext && PathOrder.Compare(next.Current!.Path, boundary, _comparison) < 0)
+        {
+            hasNext = await next.AdvanceAsync(ct).ConfigureAwait(false);
+        }
+
         if (!hasNext)
         {
             yield break;
