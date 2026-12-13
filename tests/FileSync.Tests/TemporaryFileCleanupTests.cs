@@ -423,6 +423,77 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         Assert.Equal(3, report.Actions.Count);
     }
 
+    // ---------------------------------------------------------------- 枚举失败降级（缺陷修复）
+
+    [Fact]
+    public async Task 子目录枚举失败_只降级_其余目录照常清理_子树内一个都不动()
+    {
+        var endpoint = NewEndpoint();
+        endpoint.AddFile("ok/file.txt", Encoding("正式文件"));
+        var cleanable = AddTemporaryFile(endpoint, "ok", OperationId);
+        var invisible = AddTemporaryFile(endpoint, "blocked/deep", "op-hidden-0001");
+
+        // 拒绝枚举 blocked 子树：真实场景是 ACL 拒绝、目录被拔盘、SMB 断线。
+        endpoint.EnumerationFailureFor = path => path.Value.StartsWith("blocked", StringComparison.Ordinal)
+            ? new EndpointException(EndpointErrorKind.AccessDenied, "拒绝访问", path)
+            : null;
+
+        var journal = new InMemoryStateStore();
+        await AppendAsync(journal, StateRecordType.OperationPrepared, OperationId);
+        await AppendAsync(journal, StateRecordType.OperationTempCreated, OperationId);
+        await AppendAsync(journal, StateRecordType.OperationCompleted, OperationId);
+
+        // 这个调用以前会直接抛 EndpointException，把整轮启动序列（进而整轮同步）带崩。
+        var report = await new TemporaryFileCleaner().CleanupAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
+
+        // 1. 没崩：能看到的孤儿照常清理。
+        Assert.Equal(1, report.DeletedCount);
+        Assert.Equal(0, report.QuarantinedCount);
+        Assert.False(endpoint.FileExists(cleanable));
+
+        // 2. 看不见的子树要**如实计入报告**，不许静默跳过。
+        Assert.False(report.IsScanComplete);
+        Assert.Equal(1, report.UnreadableDirectoryCount);
+        Assert.Contains("b:blocked", report.UnreadableDirectories);
+        Assert.Contains(report.Diagnostics, d => d.Contains("未能枚举", StringComparison.Ordinal));
+
+        // 3. 看不见的子树里一个都不许动 —— 看不见 ≠ 已消失，也 ≠ 不归属。
+        Assert.True(endpoint.FileExists(invisible));
+    }
+
+    [Fact]
+    public async Task 根目录枚举失败_按端点不可用抛出_不降级成部分观察()
+    {
+        var endpoint = NewEndpoint();
+        endpoint.AddFile("file.txt", Encoding("内容"));
+        endpoint.EnumerationFailureFor = path => path.IsRoot
+            ? new EndpointException(EndpointErrorKind.EndpointUnavailable, "端点不可用", path)
+            : null;
+
+        // 根目录读不到 = 端点不可用：跟扫描器同一口径，不能降级成「部分观察」继续跑，
+        // 否则启动流程会拿一个空扫描结果当“没事”推进下去。
+        var ex = await Assert.ThrowsAsync<EndpointException>(() =>
+            new TemporaryFileCleaner().CleanupAsync(
+                CreateTask(NewEndpoint(), endpoint), new InMemoryStateStore(), CancellationToken.None));
+
+        Assert.Equal(EndpointErrorKind.EndpointUnavailable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task 全部可读_报告标记扫描完整()
+    {
+        var endpoint = NewEndpoint();
+        endpoint.AddFile("dir/file.txt", Encoding("内容"));
+
+        var report = await new TemporaryFileCleaner().CleanupAsync(
+            CreateTask(NewEndpoint(), endpoint), new InMemoryStateStore(), CancellationToken.None);
+
+        Assert.True(report.IsScanComplete);
+        Assert.Equal(0, report.UnreadableDirectoryCount);
+        Assert.Empty(report.UnreadableDirectories);
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     private static byte[] Encoding(string text) => System.Text.Encoding.UTF8.GetBytes(text);

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
@@ -96,9 +97,12 @@ public sealed class TemporaryFileCleaner
         var scannedFiles = 0;
         var notTemporaryFiles = 0;
 
+        // 枚举失败的目录收集在这里（T1.14 缺陷修复）：单个子目录读不到只降级，不带崩整轮清理。
+        var walk = new WalkState();
+
         foreach (var (side, endpoint) in sides)
         {
-            await foreach (var file in ScanAsync(endpoint, ct).ConfigureAwait(false))
+            await foreach (var file in ScanAsync(side, endpoint, walk, ct).ConfigureAwait(false))
             {
                 scannedFiles++;
 
@@ -137,7 +141,7 @@ public sealed class TemporaryFileCleaner
 
         if (candidates.Count == 0)
         {
-            return Empty(scannedFiles, notTemporaryFiles);
+            return Empty(scannedFiles, notTemporaryFiles, walk);
         }
 
         // 2. 重放一次 journal，只保留候选文件涉及的 OperationId 的归属状态。
@@ -187,6 +191,14 @@ public sealed class TemporaryFileCleaner
             diagnostics.Add($"候选临时文件数达到上限 {_options.MaxEntriesPerRun}，本次只处理前一部分，其余留待下次启动。");
         }
 
+        if (walk.UnreadableCount > 0)
+        {
+            diagnostics.Add(
+                $"有 {walk.UnreadableCount} 个目录未能枚举（{walk.DescribeKinds()}），"
+                + "其子树内的文件本轮完全没有被观察，因此既没有删除也没有隔离任何东西"
+                + $"（路径见 UnreadableDirectories，最多列 {MaxReportedPaths} 条）。");
+        }
+
         return new TemporaryFileCleanupReport
         {
             ScannedCount = scannedFiles,
@@ -200,6 +212,8 @@ public sealed class TemporaryFileCleaner
             ReasonCounts = reasonCounts,
             Actions = actions,
             Diagnostics = diagnostics,
+            UnreadableDirectoryCount = walk.UnreadableCount,
+            UnreadableDirectories = walk.UnreadablePaths,
         };
     }
 
@@ -239,50 +253,173 @@ public sealed class TemporaryFileCleaner
     /// 广度是流式的：任何时刻只持有当前目录的枚举器。
     /// </summary>
     private async IAsyncEnumerable<ScannedFile> ScanAsync(
+        string side,
         IFileSystemEndpoint endpoint,
+        WalkState walk,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        await foreach (var file in WalkAsync(endpoint, RelativePath.Root, 0, ct).ConfigureAwait(false))
+        await foreach (var file in WalkAsync(side, endpoint, RelativePath.Root, 0, walk, ct).ConfigureAwait(false))
         {
             yield return file;
         }
     }
 
+    /// <summary>
+    /// 递归扫描一个目录。
+    ///
+    /// **单个子目录枚举失败不抛出**（T1.14 缺陷修复）：只放弃这棵子树并在
+    /// <paramref name="walk"/> 里记一笔，其余目录照常扫完。
+    /// 这与扫描器（<c>Scanner</c>）的口径一致 —— 扫描器把目录枚举失败降级为
+    /// <c>IsComplete = false</c>，清理器没有任何理由把整轮同步带崩。
+    ///
+    /// 保守语义：看不见的子树**一律不动**（既不可能被清理，也不可能被隔离）。
+    /// 「看不见」不等于「已消失」或「已不归属」，这一点与规范 §6 五条件同源。
+    ///
+    /// 根目录例外：根枚举失败属**端点不可用**（与 <c>Scanner</c> 相同口径），直接抛给调用方。
+    /// </summary>
     private async IAsyncEnumerable<ScannedFile> WalkAsync(
+        string side,
         IFileSystemEndpoint endpoint,
         RelativePath directory,
         int depth,
+        WalkState walk,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        await foreach (var entry in endpoint.EnumerateAsync(directory, ct).ConfigureAwait(false))
-        {
-            ct.ThrowIfCancellationRequested();
+        // C# 不允许在带 catch 的 try 里 yield，所以「MoveNextAsync 会抛」不能靠包住整个循环解决：
+        // 显式持有枚举器，把可能抛的调用单独圈出来，异常写在 catch 里、yield break 写在外面。
+        IAsyncEnumerator<DirectoryEntry>? enumerator = null;
+        var enumerationFailed = false;
 
-            if (entry.Kind == EntryKind.Directory)
+        try
+        {
+            enumerator = endpoint.EnumerateAsync(directory, ct).GetAsyncEnumerator(ct);
+        }
+        catch (EndpointException ex)
+        {
+            // 根目录失败：端点不可用，直接抛（不会走到下面的 yield break）。
+            walk.OnFailure(side, directory, ex);
+            enumerationFailed = true;
+        }
+
+        if (enumerationFailed)
+        {
+            yield break;
+        }
+
+        try
+        {
+            while (true)
             {
-                if (depth < _options.MaxDepth)
+                ct.ThrowIfCancellationRequested();
+
+                bool moved;
+                var failed = false;
+                try
                 {
-                    await foreach (var nested in WalkAsync(endpoint, entry.Path, depth + 1, ct).ConfigureAwait(false))
-                    {
-                        yield return nested;
-                    }
+                    moved = await enumerator!.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (EndpointException ex)
+                {
+                    // 枚举中途失败：只放弃这棵子树，其余部分继续。
+                    walk.OnFailure(side, directory, ex);
+                    moved = false;
+                    failed = true;
                 }
 
-                continue;
+                if (failed)
+                {
+                    yield break;
+                }
+
+                if (!moved)
+                {
+                    break;
+                }
+
+                var entry = enumerator!.Current;
+
+                if (entry.Kind == EntryKind.Directory)
+                {
+                    if (depth < _options.MaxDepth)
+                    {
+                        await foreach (var nested in WalkAsync(side, endpoint, entry.Path, depth + 1, walk, ct).ConfigureAwait(false))
+                        {
+                            yield return nested;
+                        }
+                    }
+
+                    continue;
+                }
+
+                // 条件 1：文件名能解析出 OperationId。解析不出来 → 不是本工具的临时文件，完全不动。
+                var isTemporary = TemporaryFileNaming.TryParse(entry.Path.Name, out var targetName, out var operationId);
+
+                yield return new ScannedFile
+                {
+                    Path = entry.Path,
+                    IsTemporary = isTemporary,
+                    TargetName = isTemporary ? targetName : string.Empty,
+                    OperationId = isTemporary ? operationId : string.Empty,
+                    Length = entry.Length,
+                };
+            }
+        }
+        finally
+        {
+            if (enumerator is not null)
+            {
+                await enumerator.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 扫描过程中的降级记账：哪些目录没能枚举、失败类别是什么。
+    ///
+    /// 单独抽成一个类是因为它要穿过递归的 <see cref="WalkAsync"/>（异步迭代器里
+    /// 带 catch 的 try 不能 yield，局部变量不方便一路传）。
+    /// </summary>
+    private sealed class WalkState
+    {
+        private readonly List<string> _paths = [];
+
+        private readonly Dictionary<EndpointErrorKind, int> _kinds = [];
+
+        /// <summary>未能枚举的目录总数（可能大于已记录的路径条数）。</summary>
+        public int UnreadableCount { get; private set; }
+
+        /// <summary>已记录的路径（有界）。</summary>
+        public IReadOnlyList<string> UnreadablePaths => _paths;
+
+        /// <summary>
+        /// 记录一次枚举失败。
+        /// </summary>
+        /// <exception cref="EndpointException">
+        /// 根目录失败时原样重抛：根读不到 = 端点不可用，不能降级成「部分观察」，
+        /// 否则启动流程会拿一个空扫描结果当“没事”继续跑。
+        /// </exception>
+        public void OnFailure(string side, RelativePath directory, EndpointException ex)
+        {
+            if (directory.IsRoot)
+            {
+                ExceptionDispatchInfo.Capture(ex).Throw();
+                return;
             }
 
-            // 条件 1：文件名能解析出 OperationId。解析不出来 → 不是本工具的临时文件，完全不动。
-            var isTemporary = TemporaryFileNaming.TryParse(entry.Path.Name, out var targetName, out var operationId);
+            UnreadableCount++;
+            _kinds[ex.Kind] = _kinds.GetValueOrDefault(ex.Kind) + 1;
 
-            yield return new ScannedFile
+            if (_paths.Count < MaxReportedPaths)
             {
-                Path = entry.Path,
-                IsTemporary = isTemporary,
-                TargetName = isTemporary ? targetName : string.Empty,
-                OperationId = isTemporary ? operationId : string.Empty,
-                Length = entry.Length,
-            };
+                _paths.Add($"{side}:{directory.Value}");
+            }
         }
+
+        /// <summary>把失败类别拼成诊断用的摘要。</summary>
+        public string DescribeKinds() =>
+            _kinds.Count == 0
+                ? "未记录原因"
+                : string.Join("，", _kinds.OrderByDescending(p => p.Value).Select(p => $"{p.Key} × {p.Value}"));
     }
 
     // ---------------------------------------------------------------- journal
@@ -667,7 +804,10 @@ public sealed class TemporaryFileCleaner
         await journal.AppendAsync(type, "cleanup", bytes, ct).ConfigureAwait(false);
     }
 
-    private static TemporaryFileCleanupReport Empty(int scannedFiles = 0, int notTemporaryFiles = 0)
+    private static TemporaryFileCleanupReport Empty(
+        int scannedFiles = 0,
+        int notTemporaryFiles = 0,
+        WalkState? walk = null)
     {
         var reasonCounts = new Dictionary<CleanupReason, int>();
         if (notTemporaryFiles > 0)
@@ -687,6 +827,8 @@ public sealed class TemporaryFileCleaner
             Truncated = false,
             ReasonCounts = reasonCounts,
             Actions = [],
+            UnreadableDirectoryCount = walk?.UnreadableCount ?? 0,
+            UnreadableDirectories = walk?.UnreadablePaths ?? [],
         };
     }
 }

@@ -24,6 +24,9 @@ public sealed class HostCliTests : IDisposable
 
     private readonly string _rootB;
 
+    /// <summary>被 ACL 拒绝过的目录（用例失败时也要在 Dispose 里恢复，否则临时目录删不掉）。</summary>
+    private readonly List<string> _denied = [];
+
     public HostCliTests()
     {
         _root = Path.Combine(Path.GetTempPath(), $"filesync-cli-{Guid.NewGuid():N}"[..24]);
@@ -38,6 +41,11 @@ public sealed class HostCliTests : IDisposable
 
     public void Dispose()
     {
+        foreach (var denied in _denied.ToList())
+        {
+            AllowRead(denied);
+        }
+
         try
         {
             if (Directory.Exists(_root))
@@ -48,6 +56,10 @@ public sealed class HostCliTests : IDisposable
         catch (IOException)
         {
             // 清理失败不影响测试结论。
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // ACL 未能恢复时同上。
         }
     }
 
@@ -387,6 +399,52 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public async Task 扫描不完整_返回4_且零破坏性动作_基线未推进()
+    {
+        // 这是「真实跑出退出码 4」的现场：A 侧一个子目录被 ACL 拒绝读 →
+        // 扫描器按契约降级为 IsComplete = false → 本轮不允许任何破坏性动作。
+        await File.WriteAllTextAsync(Path.Combine(_rootA, "top.txt"), "正常文件");
+
+        var blocked = Path.Combine(_rootA, "blocked");
+        Directory.CreateDirectory(blocked);
+        await File.WriteAllTextAsync(Path.Combine(blocked, "inner.txt"), "看不见的文件");
+
+        var add = Run(
+            "task", "add",
+            "--task-id", "partial",
+            "--name", "部分可读",
+            "--root-a", _rootA,
+            "--root-b", _rootB);
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        // 第一轮全可读：先把基线建立起来（基线在，后续任何推进都是可断言的事实）。
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "partial", "--run").Code);
+
+        DenyRead(blocked);
+
+        try
+        {
+            var run = Run("--json", "sync", "--task-id", "partial", "--run");
+
+            // 4 而不是 6：这不是端点挂了，而是「扫描不完整，本轮不算收敛」。
+            Assert.Equal(ExitCodes.SyncFailed, run.Code);
+            Assert.Equal(4, run.Code);
+
+            var root = JsonNode.Parse(run.Output)!.AsObject();
+            Assert.False(root["result"]!["destructiveAllowed"]!.GetValue<bool>(), "扫描不完整不得允许破坏性动作");
+            Assert.False(root["result"]!["baseAdvanced"]!.GetValue<bool>(), "扫描不完整不得推进基线");
+            Assert.Equal(0, root["result"]!["plan"]!["deleteCount"]!.GetValue<int>());
+
+            // B 侧文件一个都没被删（不完整扫描绝不产生删除结论）。
+            Assert.True(File.Exists(Path.Combine(_rootB, "top.txt")));
+        }
+        finally
+        {
+            AllowRead(blocked);
+        }
+    }
+
+    [Fact]
     public void 预览与执行必须二选一()
     {
         Run(
@@ -401,6 +459,56 @@ public sealed class HostCliTests : IDisposable
     }
 
     // ---------------------------------------------------------------- 辅助
+
+    /// <summary>
+    /// 用 <c>icacls</c> 拒绝当前用户枚举这个目录（真实 ACL，不提权、不需要管理员）。
+    ///
+    /// 拒绝后**立即验证前条件**：如果仍然能枚举，说明这个环境下造不出「读不到」的现场
+    /// （比如带备份语义的特权账户），用例必须直接红 —— 不允许在造不出场景时静默通过。
+    /// </summary>
+    private void DenyRead(string path)
+    {
+        var result = RunIcacls(path, "/deny", $"{Environment.UserName}:(RD)");
+        Assert.True(result == 0, $"icacls /deny 失败（退出码 {result}），无法造出 ACL 拒绝场景。");
+
+        _denied.Add(path);
+
+        Assert.ThrowsAny<UnauthorizedAccessException>(() => Directory.EnumerateFileSystemEntries(path).ToList());
+    }
+
+    private void AllowRead(string path)
+    {
+        if (RunIcacls(path, "/remove:d", Environment.UserName) != 0)
+        {
+            return;
+        }
+
+        _denied.Remove(path);
+    }
+
+    private static int RunIcacls(string path, params string[] arguments)
+    {
+        var startInfo = new System.Diagnostics.ProcessStartInfo("icacls")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+
+        startInfo.ArgumentList.Add(path);
+
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = System.Diagnostics.Process.Start(startInfo)!;
+        process.StandardOutput.ReadToEnd();
+        process.StandardError.ReadToEnd();
+        process.WaitForExit();
+
+        return process.ExitCode;
+    }
 
     private (int Code, string Output, string Error) Run(params string[] args) =>
         RunWithDataRoot(_dataRoot, args);

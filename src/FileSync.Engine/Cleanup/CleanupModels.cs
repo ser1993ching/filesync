@@ -124,6 +124,28 @@ public sealed record TemporaryFileCleanupReport
     /// <summary>诊断信息。</summary>
     public IReadOnlyList<string> Diagnostics { get; init; } = [];
 
+    /// <summary>
+    /// 本轮未能枚举的目录数（权限拒绝、目录消失、端点抖动等）。
+    ///
+    /// 只统计**子目录**：根目录枚举失败按端点不可用处理（直接抛出），不会走到这里。
+    /// </summary>
+    public int UnreadableDirectoryCount { get; init; }
+
+    /// <summary>
+    /// 未能枚举的目录路径（有界，`a:` / `b:` 前缀标明端点）。
+    ///
+    /// 这些子树里的文件本轮**完全没被观察**，因此绝不会成为删除或隔离的依据 ——
+    /// 看不见不等于已消失，与规范 §6 五条件同源。
+    /// </summary>
+    public IReadOnlyList<string> UnreadableDirectories { get; init; } = [];
+
+    /// <summary>
+    /// 两个端点根是否都被完整枚举过。
+    ///
+    /// false 表示报告是**部分观察**的结果：统计口径只覆盖能看到的子树。
+    /// </summary>
+    public bool IsScanComplete => UnreadableDirectoryCount == 0;
+
     /// <summary>是否没有任何动作（清理本身可重复执行：第二次跑必然无动作）。</summary>
     public bool IsNoop => DeletedCount == 0 && QuarantinedCount == 0;
 }
