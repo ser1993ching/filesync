@@ -56,6 +56,23 @@ internal static class TaskLoader
     }
 
     /// <summary>
+    /// 解析某侧的端点数据目录并确保它存在。
+    ///
+    /// 只在真正要跑任务时创建（<c>task add</c> 不写用户目录，与能力探测同一原则）。
+    /// </summary>
+    private static string ResolveEndpointStateRoot(string? configured, string taskStateRoot)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return taskStateRoot;
+        }
+
+        var full = Path.GetFullPath(configured);
+        Directory.CreateDirectory(full);
+        return full;
+    }
+
+    /// <summary>
     /// 装配运行时任务：校验配置 → 探测端点 → 组装 <see cref="SyncTask"/>。
     /// </summary>
     /// <returns>成功返回 0；失败返回要用的退出码（并已写过错误输出）。</returns>
@@ -86,8 +103,14 @@ internal static class TaskLoader
         IFileSystemEndpoint endpointB;
         try
         {
-            endpointA = EndpointFactory.Create(definition.RootA, stateRoot);
-            endpointB = EndpointFactory.Create(definition.RootB, stateRoot);
+            // 端点数据目录（回收区/隔离区落点）逐侧解析：
+            // 未配置时回落到任务数据目录（本地），配置了就用该侧自己的 —— NAS 侧回收区
+            // 必须落在同一个共享里，否则「移入回收区」是跨卷复制 + 删除（WORKLOG §34）。
+            var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot);
+            var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot);
+
+            endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA);
+            endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB);
         }
         catch (EndpointException ex)
         {

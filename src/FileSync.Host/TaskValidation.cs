@@ -1,3 +1,4 @@
+using FileSync.Storage.Layout;
 using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
 
@@ -83,6 +84,12 @@ public static class TaskValidation
                 $"两侧同步 root 互相重叠（A={rootA}，B={rootB}），拒绝配置。");
         }
 
+        // 逐侧端点数据目录（回收区落点）：不重叠 + 该侧走回收区时同卷。
+        // 未配置时回落到任务数据目录 —— 它通常在本机盘上，因此「远端 + 回收区 + 未配置」
+        // 会被判成跨卷并拒绝：这正是要求用户显式指定该侧数据目录的地方。
+        ValidateSideStateRoot(definition.StateRootA ?? stateRoot, rootA, definition.DeleteModeA, "A");
+        ValidateSideStateRoot(definition.StateRootB ?? stateRoot, rootB, definition.DeleteModeB, "B");
+
         // F15：任务数据目录与任一同步 root 重叠必须拒绝运行。
         foreach (var root in new[] { rootA, rootB })
         {
@@ -91,6 +98,49 @@ public static class TaskValidation
                 throw new TaskConfigurationException(
                     $"任务数据目录「{Path.GetFullPath(stateRoot)}」与同步 root「{root}」重叠，拒绝运行（F15）。");
             }
+        }
+    }
+
+    /// <summary>
+    /// 校验某一侧的端点数据目录。
+    ///
+    /// 三条规则：
+    /// <list type="number">
+    /// <item>不得与同步 root 重叠（F15：扫描器会把索引当用户文件同步出去）；</item>
+    /// <item>必须是绝对路径；</item>
+    /// <item>该侧删除走回收区时，**必须与同步 root 同卷** —— 跨卷回收等于「复制 + 删除」，
+    /// 中途失败可能两头都不完整，这不是可恢复的删除事务。</item>
+    /// </list>
+    /// 该侧是 permanent 时不要求同卷：它不产生回收对象。
+    /// </summary>
+    private static void ValidateSideStateRoot(string? stateRoot, string syncRoot, DeleteMode mode, string side)
+    {
+        if (string.IsNullOrWhiteSpace(stateRoot))
+        {
+            return;
+        }
+
+        if (!Path.IsPathRooted(stateRoot))
+        {
+            throw new TaskConfigurationException($"--state-root-{side.ToLowerInvariant()} 必须是绝对路径：{stateRoot}");
+        }
+
+        if (StateRootGuard.IsOverlapping(stateRoot, syncRoot))
+        {
+            throw new TaskConfigurationException(
+                $"{side} 侧端点数据目录「{stateRoot}」与同步 root「{syncRoot}」重叠，拒绝运行（F15）。"
+                + "请放到同步 root 之外（同一卷内的兄弟目录即可）。");
+        }
+
+        if (mode == DeleteMode.Recycle && !VolumeIdentity.SameVolume(stateRoot, syncRoot))
+        {
+            throw new TaskConfigurationException(
+                $"{side} 侧删除走回收区，但该侧数据目录「{stateRoot}」（卷 {VolumeIdentity.Describe(stateRoot)}）"
+                + $"与同步 root「{syncRoot}」（卷 {VolumeIdentity.Describe(syncRoot)}）不在同一卷："
+                + "跨卷回收会退化成复制 + 删除（非原子、中途失败两头都不完整）。"
+                + $"请用 --state-root-{side.ToLowerInvariant()} 把该侧数据目录放到同一卷/共享内"
+                + @"（例如 NAS 上的 \\nas\share\.filesync-state），"
+                + "或把该侧删除改成 --recycle-b permanent。");
         }
     }
 

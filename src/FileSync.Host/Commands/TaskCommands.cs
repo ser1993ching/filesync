@@ -16,7 +16,7 @@ public static class TaskCommands
         "task add",
         [
             "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
-            "recycle-a", "recycle-b",
+            "recycle-a", "recycle-b", "state-root-a", "state-root-b",
         ],
         ["no-recycle", "i-accept-unrecoverable-deletes"]);
 
@@ -147,6 +147,8 @@ public static class TaskCommands
             RootB = Path.GetFullPath(rootB),
             Direction = direction,
             ConflictPolicy = conflictPolicy,
+            StateRootA = NormalizeOptionalPath(parsed.Value("state-root-a")),
+            StateRootB = NormalizeOptionalPath(parsed.Value("state-root-b")),
             DeleteModeA = deleteModeA,
             DeleteModeB = deleteModeB,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
@@ -191,6 +193,11 @@ public static class TaskCommands
             ["direction"] = definition.Direction.ToString(),
             ["conflictPolicy"] = definition.ConflictPolicy.ToString(),
             ["deleteMode"] = DeleteModeJson(definition),
+            ["stateRoots"] = new JsonObject
+            {
+                ["a"] = definition.StateRootA,
+                ["b"] = definition.StateRootB,
+            },
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
         };
 
@@ -372,6 +379,10 @@ public static class TaskCommands
     /// 为什么不直接用名字：任务 id 必须唯一，重名时加后缀比报错更省事，
     /// 但仍要保证不同任务不会撞 id（后缀就是干这个的）。
     /// </summary>
+    /// <summary>可选的绝对路径：未给出返回 null，给出则规范化成完整路径。</summary>
+    private static string? NormalizeOptionalPath(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+
     private static JsonObject DeleteModeJson(TaskDefinition definition) => new()
     {
         ["a"] = definition.DeleteModeA.ToString(),

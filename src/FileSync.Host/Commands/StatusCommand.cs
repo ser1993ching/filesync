@@ -66,6 +66,11 @@ public static class StatusCommand
                 ["b"] = definition.DeleteModeB.ToString(),
             },
             ["acknowledgeUnrecoverableDeletes"] = definition.AcknowledgeUnrecoverableDeletes,
+            ["stateRoots"] = new JsonObject
+            {
+                ["a"] = definition.StateRootA,
+                ["b"] = definition.StateRootB,
+            },
             ["baseExists"] = baseExists,
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,

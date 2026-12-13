@@ -19,7 +19,7 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **592 项**（585 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **609 项**（602 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
 - 真实 NAS 已接入（`\192.168.1.101ilesync`，见 §34 与 `docs/experiments/10-*.md`）；真实断联标定仍缺一次管理员会话。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
@@ -1669,4 +1669,62 @@ net use \192.168.1.101\filesync /delete → 2250（凭据管理器模式下没�
 
 - Build 0 warning / 0 error；
 - Test **592 项 = 585 通过 / 7 SMB 跳过 / 0 失败**（+3：空侧保护 3 条 e2e）；SMB 7 项在真机真跑；
+- `dotnet format --verify-no-changes` 干净。
+
+## 35. 2026-12-13：端点级数据目录 —— 让回收区与它服务的 root 同卷
+
+### 35.1 为什么
+
+§34 在真 NAS 上观察到：配置只有一份本地任务数据目录时，NAS 侧删除的回收副本落在**本机盘**上。
+而 `File.Move` 的契约写得很清楚：「同卷时这是一次改名；跨卷会退化成复制 + 删除」。
+也就是说那条删除**不是可恢复的事务动作** —— 中途崩溃可能两头都不完整。
+
+### 35.2 做法
+
+1. 新配置：`--state-root-a` / `--state-root-b`，为空时回落到任务数据目录。
+2. 配置期硬校验（退出码 3）：
+   - 该侧数据目录不得与同步 root 重叠（F15）；
+   - **该侧删除走回收区时，必须与同步 root 同卷**；跨卷直接拒绝，并明确给出
+     「用 --state-root-b 放到同一共享 / 或改成 permanent」两条出路。
+3. 侧别语义：`--recycle-b permanent` 时不再要求同卷（不产生回收对象）。
+4. `VolumeIdentity`（Storage/Layout）：UNC 按 `\server\share` 判同卷，本地按卷根判；
+   UNC 与本地一律不同卷。判错方向的代价不对称 —— 多要一次配置 vs 非原子删除，
+   所以口径取保守。
+5. 数据目录只在**真正跑任务**时创建（`task add` 不写用户目录，与能力探测同一原则）。
+
+### 35.3 真 NAS 验证（`\192.168.1.101\filesync`）
+
+```
+task add --root-b \…\filesync\statedemo --state-root-b \…\filesync\.filesync-state
+sync --run（复制）→ sync --run（删除 A 侧 old.txt）
+```
+
+| 检查 | 结果 |
+|---|---|
+| NAS 侧 `.filesync-state\recycle\<日期>\<op>\old.txt` | 存在，内容逐字节一致 |
+| NAS 同步 root | 已清空 |
+| 本地任务数据目录的 `recycle` | **空**（不再跨卷搬运） |
+| 不配 `--state-root-b` 直接建任务 | 退出码 3，明确指出两个卷并给出两条出路 |
+
+### 35.4 用例（+16）
+
+- `VolumeIdentityTests`（10）：UNC 同共享/不同共享/不同主机/大小写/本地/混合/尾斜杠/Describe/IsUnc；
+- `PerEndpointStateRootTests`（3）：回收区根目录落在该侧数据目录；真实 `MoveToRecycleAsync`
+  的副本落在该侧、任务数据目录里不出现；
+- `HostCliTests`（3）：远端 + 默认回收区 → 退出码 3 且指出 `--state-root-b`；
+  配置同共享数据目录 → 建成且 `status` 可见；远端 + permanent → 不要求同卷；
+  该侧数据目录与同步 root 重叠 → 退出码 3（F15）。
+
+### 35.5 观察到的偶发失败（已记录，未改断言）
+
+全量跑时 `ScanCheckpointTests.Checkpoint_Size_Is_Bounded_And_Sublinear_In_Directory_Count`
+偶发红一次（单独跑连跑两次全绿，随后全量再跑也绿）。该用例比较 checkpoint 字节数
+（`large <= small * 2 + 1024`），在整机负载高时可能受影响。
+**没有放宽断言**，先记成待查项（§6 债务）：若再复现，要查的是 checkpoint 落盘时机是否受
+`checkpointEvery` 之外的时序影响。
+
+### 35.6 门禁
+
+- Build 0 warning / 0 error；
+- Test **609 项 = 602 通过 / 7 SMB 跳过 / 0 失败**（+16）；
 - `dotnet format --verify-no-changes` 干净。

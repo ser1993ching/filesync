@@ -371,6 +371,7 @@ public static class CommandLine
         writer.WriteLine("              [--conflict keep-both|prefer-newer|prefer-older|manual]");
         writer.WriteLine("              [--recycle-a recycle|permanent] [--recycle-b recycle|permanent]");
         writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
+        writer.WriteLine("              [--state-root-a <目录>] [--state-root-b <目录>]  该侧数据目录（回收区落点，须与 root 同卷）");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
         writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");

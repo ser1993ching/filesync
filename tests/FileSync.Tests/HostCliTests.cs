@@ -180,6 +180,73 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void 远端root_默认回收区_因跨卷被拒绝并指出配置项()
+    {
+        // NAS（UNC）侧删除默认走回收区，但未配置该侧数据目录时回落成本机任务数据目录
+        // —— 跨卷回收 = 复制 + 删除，不是可恢复的删除事务，必须在配置期拒绝。
+        var result = Run(
+            "task", "add",
+            "--name", "NAS跨卷",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share\data");
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Contains("--state-root-b", result.Error, StringComparison.Ordinal);
+        Assert.Contains("同一卷", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 远端root_配置同共享数据目录_可以建任务且状态里可见()
+    {
+        var add = Run(
+            "--json",
+            "task", "add",
+            "--name", "NAS同卷",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share\data",
+            "--task-id", "nas-same-volume",
+            "--state-root-b", @"\\nas\share\.filesync-state");
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var status = Run("--json", "status", "--task-id", "nas-same-volume");
+        Assert.Equal(ExitCodes.Success, status.Code);
+        Assert.Contains("stateRoots", status.Output, StringComparison.Ordinal);
+        Assert.Contains(".filesync-state", status.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 远端root_永久删除_不要求同卷()
+    {
+        // permanent 不产生回收对象，跨卷没有额外风险。
+        var result = Run(
+            "--json",
+            "task", "add",
+            "--name", "NAS永久删",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share\data",
+            "--task-id", "nas-perm-volume",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+    }
+
+    [Fact]
+    public void 该侧数据目录与同步root重叠_返回3()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "重叠",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--state-root-b", Path.Combine(_rootB, "state"));
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Contains("F15", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 任务不存在_返回3()
     {
         var result = Run("status", "--task-id", "根本没有这个任务");

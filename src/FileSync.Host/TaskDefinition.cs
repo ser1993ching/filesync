@@ -46,6 +46,19 @@ public sealed record TaskDefinition
     public bool AcknowledgeUnrecoverableDeletes { get; init; }
 
     /// <summary>
+    /// A 侧端点数据目录（回收区 / 隔离区所在）；为空时回落到任务数据目录。
+    ///
+    /// 为什么要逐侧配置：回收区的「移入」是 <c>File.Move</c>，
+    /// **同卷才是原子改名**，跨卷会退化成复制 + 删除。NAS 一侧的回收区必须落在
+    /// 该 NAS 的同一个共享里，否则删除就不是可恢复的事务动作（真实 NAS 实测，WORKLOG §34）。
+    /// 同时它不得与同步 root 重叠（F15）。
+    /// </summary>
+    public string? StateRootA { get; init; }
+
+    /// <summary>B 侧端点数据目录；语义同 <see cref="StateRootA"/>。</summary>
+    public string? StateRootB { get; init; }
+
+    /// <summary>
     /// 旧版字段（保留只为识别与拒绝）。
     ///
     /// 历史上 <c>--no-recycle</c> 会写 <c>false</c>，但引擎从未读过它 ——
