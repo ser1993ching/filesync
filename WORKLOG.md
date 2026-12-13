@@ -701,3 +701,21 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
   `tests/FileSync.Tests/CrashInjectionSupport.cs`（`CrashTestWorkspace` / `CrashWorkerRunner` / `CrashRecovery`），
   恢复器用例（T1.6）与故障注入用例（T1.11）共用同一套现场与同一条强杀路径，不再各写一份。
 - 门禁：Build 0 warning / 0 error；Test **469 项**（462 通过 / 7 SMB 跳过 / 0 失败）。
+
+### 22.3 F07 / F08 / F09 / F12：内容类与写失败场景（子项 T1.11-3）
+
+- 四条都是**真实 NTFS 双目录 + 真实端点 + 真实引擎**的端到端用例（`FaultInjectionTests`）：
+  - **F07**（一侧删、一侧改）：判定为「删除/修改冲突」后引擎停手 —— 修改版一字不差仍在原处，
+    删除侧**不被凭空造回来**（引擎不得猜），且该路径必须出现在 `Plan.AttentionPaths` 里（不许"静默"）。
+  - **F08**（size/mtime 不变、内容变）：用例先把长度与 mtime **还原成原值**再跑同步，
+    对端仍被更新 —— 证明判定走的是完整指纹，不是长度或时间戳。
+  - **F09**（目录 mtime / 条目数不变、子文件内容变）：用例先把子文件与**目录**的 mtime 都还原、
+    再断言目录条目数仍为 1，然后跑同步 —— 子文件的变化仍然被发现。
+    （扫描器当前根本没有"按目录 mtime 跳过"的逻辑，这条用例把该性质钉死，
+    将来谁想加这个优化就会先红在这里。）
+  - **F12**（磁盘满）：给目标端套 `DiskFullEndpoint` 装饰器（临时文件写一半抛 `PermanentIo`）——
+    旧版本仍在正式路径上、Base **不推进**（摘要仍是旧内容的）、journal 里有可追溯的恢复记录、
+    且后续启动恢复能把它收敛为"可重试"而不是"要人工恢复"。
+- **踩坑**：给**目录**设置 mtime 不能用 `File.SetLastWriteTimeUtc`（它按文件打开目录，
+  Windows 直接 `UnauthorizedAccessException`），要用 `Directory.SetLastWriteTimeUtc`。
+- 门禁：Build 0 warning / 0 error；Test **473 项**（466 通过 / 7 SMB 跳过 / 0 失败）。
