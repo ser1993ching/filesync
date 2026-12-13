@@ -27,10 +27,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8
+      # 迁移期同时安装 8 / 11 两个 SDK：global.json 钉 11.0.101，
+      # 保留 8.0.x 以便回退 net8.0 的发布分支仍可构建。
+      - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            11.0.1xx
 
       - name: Restore
         run: dotnet restore FileSync.sln
@@ -61,10 +65,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8
+      # 迁移期同时安装 8 / 11 两个 SDK：global.json 钉 11.0.101，
+      # 保留 8.0.x 以便回退 net8.0 的发布分支仍可构建。
+      - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            11.0.1xx
 
       - name: Restore test project
         run: dotnet restore tests/FileSync.Tests/FileSync.Tests.csproj
