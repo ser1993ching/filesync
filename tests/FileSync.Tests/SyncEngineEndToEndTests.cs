@@ -90,6 +90,87 @@ public sealed class SyncEngineEndToEndTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    // ---------------------------------------------------------------- 对侧「完整但空」保护（WORKLOG §34）
+
+    [Fact]
+    public async Task 远端被清空_不得据此删除本地文件_必须拒绝并要求确认()
+    {
+        WriteFile(_rootA, "a.txt", "alpha");
+        WriteFile(_rootA, "b.txt", "beta");
+
+        // B 侧声明为远端：该保护只对「远端枚举成功但为空」成立
+        // （本地卷看不见数据时枚举会失败，不会伪装成空目录）。
+        var remoteTask = _task with { EndpointB = new RemoteKindEndpoint(_task.EndpointB) };
+
+        // 第一轮：正常同步，建立基线。
+        await new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
+            .RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.True(FileExistsB("a.txt"));
+
+        // 模拟真实 NAS 上的现场：B 侧目标目录「枚举成功但为空」
+        // （共享没挂上、子目录被移走、权限配错都长这个样子）。
+        File.Delete(PathB("a.txt"));
+        File.Delete(PathB("b.txt"));
+
+        var engine = new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false));
+
+        var error = await Assert.ThrowsAsync<EmptySideGuardException>(
+            () => engine.RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None));
+
+        Assert.Contains("confirm-empty-side", error.Message, StringComparison.Ordinal);
+
+        // 最关键的一条：A 侧文件一个都不许少。
+        Assert.True(FileExistsA("a.txt"), "远端被清空时删掉了本地文件 —— 数据破坏。");
+        Assert.True(FileExistsA("b.txt"), "远端被清空时删掉了本地文件 —— 数据破坏。");
+    }
+
+    [Fact]
+    public async Task 远端被清空_显式确认后才允许删除传播()
+    {
+        WriteFile(_rootA, "a.txt", "alpha");
+        WriteFile(_rootA, "b.txt", "beta");
+
+        var remoteTask = _task with { EndpointB = new RemoteKindEndpoint(_task.EndpointB) };
+
+        await new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
+            .RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        File.Delete(PathB("a.txt"));
+        File.Delete(PathB("b.txt"));
+
+        var result = await new SyncEngine(
+                _workspace.BuildEngineOptions(runStartupSequence: false, confirmEmptySide: true))
+            .RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.Equal(2, result.Plan.DeleteCount);
+        Assert.Equal(0, result.Plan.SuspendedDeleteCount);
+        Assert.False(FileExistsA("a.txt"));
+    }
+
+    [Fact]
+    public async Task 正常删除_不受空侧保护影响()
+    {
+        // 保护只在「一侧完整但 0 条目」时触发；普通的部分删除必须照常传播。
+        WriteFile(_rootA, "a.txt", "alpha");
+        WriteFile(_rootA, "b.txt", "beta");
+
+        var remoteTask = _task with { EndpointB = new RemoteKindEndpoint(_task.EndpointB) };
+
+        await new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
+            .RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        File.Delete(PathB("a.txt"));
+
+        var result = await new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
+            .RunAsync(remoteTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.Equal(1, result.Plan.DeleteCount);
+        Assert.Equal(0, result.Plan.SuspendedDeleteCount);
+        Assert.False(FileExistsA("a.txt"));
+        Assert.True(FileExistsA("b.txt"));
+    }
+
     // ---------------------------------------------------------------- 夹具
 
     private static void WriteFile(string root, string relative, string content)

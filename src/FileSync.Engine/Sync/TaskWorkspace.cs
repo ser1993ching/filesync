@@ -108,12 +108,14 @@ public sealed class TaskWorkspace : IDisposable
         bool previewOnly = false,
         bool runStartupSequence = true,
         ExecutionOptions? executor = null,
-        RetryBackoffOptions? retry = null)
+        RetryBackoffOptions? retry = null,
+        bool confirmEmptySide = false)
     {
         var comparison = Comparison;
 
         return new SyncEngineOptions
         {
+            ConfirmEmptySide = confirmEmptySide,
             Scan = new ScanOptions
             {
                 IndexDirectory = Layout.ScanDirectory,

@@ -31,6 +31,16 @@ public sealed record PlannerOptions
     /// 「数据可能还没全回来」的时刻上 —— 这一轮宁可什么都不删。
     /// </summary>
     public bool SuppressDeletions { get; init; }
+
+    /// <summary>
+    /// 暂停**某一侧**的删除动作（"a" / "b"；null 表示不暂停）。
+    ///
+    /// 用途：对侧扫描「完整但一个条目都没有」时，删除判定建立在「远端看起来是空的」上，
+    /// 而这恰恰是共享未挂载、子目录被移走、权限配错时最常见的形态
+    /// （真实 NAS 实测：把 B 侧目标目录改名后再跑，引擎把 A 侧文件删了 —— WORKLOG §34）。
+    /// 这一侧的删除必须停下来等人工确认，而不是照着「对端空了」批量删。
+    /// </summary>
+    public string? SuppressDeletionsOnSide { get; init; }
 }
 
 /// <summary>计划生成结果。</summary>
@@ -47,6 +57,12 @@ public sealed record PlanSummary
     public required IReadOnlyList<string> AttentionPaths { get; init; }
 
     public required int DeleteCount { get; init; }
+
+    /// <summary>
+    /// 被安全门禁暂停的删除项数（补偿对账窗口 / 对侧「完整但空」）。
+    /// 大于 0 时调用方必须把它当作「本轮没删任何东西」的显式信号，不能静默忽略。
+    /// </summary>
+    public required int SuspendedDeleteCount { get; init; }
 
     /// <summary>
     /// 其中**不可恢复**的删除项数（该侧配置为 <see cref="DeleteMode.Permanent"/>）。
@@ -127,6 +143,7 @@ public sealed class Planner
 
         var segmentPath = planPath + ".dir-delete";
         var permanentDeleteCount = 0;
+        var suspendedDeletes = 0;
         DirectoryDeleteSegment? segment = null;
 
         try
@@ -143,8 +160,15 @@ public sealed class Planner
                 {
                     skipped++;
 
-                    // 补偿对账窗口内被暂停的删除必须明确报出来（否则「没删」看起来和「不需要删」一样）。
-                    var suppressedDelete = _options.SuppressDeletions && IsDeleteDecision(decision.Result.Decision);
+                    // 被暂停的删除必须明确报出来（否则「没删」看起来和「不需要删」一样）：
+                    // 补偿对账窗口（SuppressDeletions）与「对侧完整但空」（SuppressDeletionsOnSide）。
+                    var suppressedDelete = IsDeleteDecision(decision.Result.Decision)
+                        && (_options.SuppressDeletions || _options.SuppressDeletionsOnSide is { Length: > 0 });
+
+                    if (suppressedDelete)
+                    {
+                        suspendedDeletes++;
+                    }
 
                     if (decision.NeedsAttention || suppressedDelete)
                     {
@@ -240,6 +264,7 @@ public sealed class Planner
                 AttentionPaths = attention,
                 DeleteCount = deleteCount,
                 PermanentDeleteCount = permanentDeleteCount,
+                SuspendedDeleteCount = suspendedDeletes,
                 CopyCount = copyCount,
                 DirectoryDeleteCount = directoryDeleteCount,
             };
@@ -263,6 +288,14 @@ public sealed class Planner
             attention.Add(path.Value);
         }
     }
+
+    /// <summary>计划方向对应的侧别（"a" / "b"；None 返回空串）。</summary>
+    private static string SideOf(PlanDirection direction) => direction switch
+    {
+        PlanDirection.ToA => "a",
+        PlanDirection.ToB => "b",
+        _ => string.Empty,
+    };
 
     /// <summary>是否属于删除类动作（回收、永久删除、目录两种删除）。</summary>
     private static bool IsDeleteAction(SyncAction action) => action
@@ -346,6 +379,14 @@ public sealed class Planner
         // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
         // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
         if (IsDeleteAction(action) && (!decision.CanDelete || _options.SuppressDeletions))
+        {
+            return null;
+        }
+
+        // 对侧「完整但空」：该侧删除一律暂停（见 SuppressDeletionsOnSide 的说明）。
+        if (IsDeleteAction(action)
+            && _options.SuppressDeletionsOnSide is { Length: > 0 } guarded
+            && string.Equals(guarded, SideOf(direction), StringComparison.Ordinal))
         {
             return null;
         }

@@ -14,7 +14,10 @@ namespace FileSync.Host.Commands;
 /// </summary>
 public static class SyncCommand
 {
-    private static readonly CommandSpec Spec = new("sync", ["task-id"], ["preview", "run"]);
+    private static readonly CommandSpec Spec = new(
+        "sync",
+        ["task-id"],
+        ["preview", "run", "confirm-empty-side"]);
 
     /// <summary>执行 <c>sync</c>。</summary>
     public static async Task<int> RunAsync(CliContext context, string[] tokens, CancellationToken ct)
@@ -69,7 +72,9 @@ public static class SyncCommand
         {
             await workspace.InitializeAsync(ct).ConfigureAwait(false);
 
-            var options = workspace.BuildEngineOptions(previewOnly: preview);
+            var options = workspace.BuildEngineOptions(
+                previewOnly: preview,
+                confirmEmptySide: parsed.Has("confirm-empty-side"));
             var engine = new SyncEngine(options);
 
             var stopwatch = Stopwatch.StartNew();
@@ -79,6 +84,16 @@ public static class SyncCommand
                 result = await engine.RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
                     .ConfigureAwait(false);
             }
+            catch (EmptySideGuardException ex)
+            {
+                // 端点「可用但为空」不是可重试的故障：必须人工确认这是不是真实意图。
+                return CommandOutput.Fail(
+                    context,
+                    "sync",
+                    ExitCodes.ManualInterventionRequired,
+                    ex.Message);
+            }
+
             catch (RecoveryBlockedException ex)
             {
                 return CommandOutput.Fail(

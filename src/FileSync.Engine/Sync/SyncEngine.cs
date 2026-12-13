@@ -75,6 +75,32 @@ public sealed record SyncEngineOptions
 
     /// <summary>等待注入（测试用；默认 <see cref="Task.Delay(TimeSpan, CancellationToken)"/>）。</summary>
     public Func<TimeSpan, CancellationToken, Task>? DelayStrategy { get; init; }
+
+    /// <summary>
+    /// 是否确认「某一侧被清空」是用户真实意图。
+    ///
+    /// 默认 false：当一侧扫描**完整但一个条目都没有**、而另一侧还有内容时，
+    /// 引擎拒绝执行该轮（<see cref="EmptySideGuardException"/>）。
+    /// 理由（真实 NAS 实测，WORKLOG §34）：把 B 侧目标目录改名后重跑，
+    /// B 侧枚举「成功但为空」，引擎据此把 A 侧文件全删了 ——
+    /// 共享没挂上、子目录被移走、权限配错都长这个样子，而后果是批量删真实数据。
+    /// 用户确实要清空远端时显式传 <c>--confirm-empty-side</c>。
+    /// </summary>
+    public bool ConfirmEmptySide { get; init; }
+}
+
+/// <summary>
+/// 「一侧完整但为空」保护触发（退出码 5：需人工处理）。
+///
+/// 与端点不可用区分开：这里端点是**可用**的，只是返回了一个空目录，
+/// 因此不能自动重试（重试一万次也是空），必须人工确认这是不是真实意图。
+/// </summary>
+public sealed class EmptySideGuardException : Exception
+{
+    public EmptySideGuardException(string message)
+        : base(message)
+    {
+    }
 }
 
 /// <summary>
@@ -344,6 +370,17 @@ public sealed class SyncEngine
         //    因此每侧一个 Scanner，共享同一套有界参数。
         var (scanA, scanB) = await ScanBothAsync(task, context.ForceFullScan, ct).ConfigureAwait(false);
 
+        // 「一侧完整但空」保护（WORKLOG §34）：真实 NAS 上把 B 侧目标目录改名后，
+        // 枚举「成功但为空」被当成「用户在 B 删了所有文件」，于是把 A 侧文件全删了。
+        // 空侧可能是共享没挂上/子目录被移走/权限配错 —— 一律先停下来等人工确认。
+        var emptySide = DetectEmptySide(scanA, scanB, task, _options.ConfirmEmptySide);
+        var protectedSide = emptySide switch
+        {
+            "a" => "b",
+            "b" => "a",
+            _ => null,
+        };
+
         // 3. 三方判定 → 计划。
         var comparison = _options.Scan.NameComparison;
         var baseIndexPath = baseStore is not null && File.Exists(baseStore.BasePath)
@@ -367,6 +404,7 @@ public sealed class SyncEngine
         {
             SuppressedKeys = suppressed,
             SuppressDeletions = context.CompensationPending,
+            SuppressDeletionsOnSide = protectedSide,
         });
 
         var plan = await planner.PlanAsync(
@@ -401,6 +439,15 @@ public sealed class SyncEngine
             PermanentFailureLedgerPath =
                 _options.PermanentFailureLedgerPath ?? _options.Executor.PermanentFailureLedgerPath,
         });
+        // 「一侧完整但空 / 对侧仍有内容」时必须停下来：本轮被拦下的删除就是证据。
+        if (protectedSide is not null && plan.SuspendedDeleteCount > 0)
+        {
+            throw new EmptySideGuardException(
+                $"{emptySide!.ToUpperInvariant()} 侧扫描完整但观察到 0 个条目，而本轮计划原本要删除 "
+                + $"{plan.SuspendedDeleteCount} 项 —— 疑似共享未挂载、目标目录被移走或权限配错，"
+                + "已拒绝执行（本轮不做任何删除）。若确认是远端被清空，请加 --confirm-empty-side 重跑。");
+        }
+
         var destructiveAllowed = IsDestructiveAllowed(scanA, scanB, context);
         var baseStoreForRun = destructiveAllowed ? baseStore : null;
 
@@ -481,6 +528,40 @@ public sealed class SyncEngine
     /// <summary>
     /// 两侧扫描。每侧独立索引目录，避免 checkpoint 互相覆盖。
     /// </summary>
+    /// <summary>
+    /// 找出「完整但一个条目都没有」的远端侧；两侧都空、都不完整或都不远端时返回 null。
+    ///
+    /// 为什么只保护远端（SmbUnc）：
+    /// <list type="bullet">
+    /// <item>本地卷「枚举成功且为空」是可信的 —— 看不见数据时枚举会**失败**（会抛端点错误），
+    /// 不会伪装成空目录；</item>
+    /// <item>远端不是：共享没挂上、子目录被移走、权限配错、重定向器缓存，
+    /// 都可能表现为「枚举成功但为空」（真实 NAS 实测，WORKLOG §34）。</item>
+    /// </list>
+    /// 只在一侧为空、另一侧有内容时才成立 —— 两侧都空是正常的「全删」，不需要保护。
+    /// </summary>
+    private static string? DetectEmptySide(ScanResult scanA, ScanResult scanB, SyncTask task, bool confirmEmptySide)
+    {
+        if (confirmEmptySide)
+        {
+            return null;
+        }
+
+        var aEmpty = IsRemote(task.EndpointA) && scanA.IsComplete && scanA.ObservedEntryCount == 0;
+        var bEmpty = IsRemote(task.EndpointB) && scanB.IsComplete && scanB.ObservedEntryCount == 0;
+
+        if (aEmpty && !bEmpty && scanB.ObservedEntryCount > 0)
+        {
+            return "a";
+        }
+
+        return bEmpty && !aEmpty && scanA.ObservedEntryCount > 0 ? "b" : null;
+    }
+
+    /// <summary>该端点是否是「看不见数据时可能伪装成空」的远端端点。</summary>
+    private static bool IsRemote(IFileSystemEndpoint endpoint) =>
+        endpoint.Descriptor.Kind == EndpointKind.SmbUnc;
+
     private async Task<(ScanResult A, ScanResult B)> ScanBothAsync(
         SyncTask task,
         bool forceFullScan,

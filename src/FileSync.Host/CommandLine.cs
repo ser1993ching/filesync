@@ -373,7 +373,7 @@ public static class CommandLine
         writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
-        writer.WriteLine("  sync        --task-id <id> --preview | --run");
+        writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");
         writer.WriteLine("  status      --task-id <id>");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  doctor      [--probe <目录>]  环境自检；带 --probe 时额外输出「能力 → 允许/降级/拒绝」表");
