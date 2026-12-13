@@ -58,6 +58,9 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// <summary>回收区条目（与端点根不同命名空间）。</summary>
     private readonly Dictionary<string, FakeRecycleEntry> _recycle = new(StringComparer.Ordinal);
 
+    /// <summary>隔离区条目（与端点根不同命名空间）。</summary>
+    private readonly Dictionary<string, FakeRecycleEntry> _quarantine = new(StringComparer.Ordinal);
+
     /// <summary>回收区条目。</summary>
     private sealed class FakeRecycleEntry
     {
@@ -150,6 +153,15 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
 
     /// <summary>回收区根目录（与端点同卷的任务数据目录）。</summary>
     public string RecycleRootPath { get; set; } = "/fake-state/recycle";
+
+    /// <summary>隔离区根目录（与端点同卷的任务数据目录）。</summary>
+    public string QuarantineRootPath { get; set; } = "/fake-state/quarantine";
+
+    /// <summary>文件占用状态（默认：未被占用）。</summary>
+    public FileUsageState UsageState { get; set; } = FileUsageState.NotInUse;
+
+    /// <summary>元数据查询是否模拟“端点不可达”（恢复阶段的暂时性失败）。</summary>
+    public bool MetadataUnavailable { get; set; }
 
     /// <summary>写入回收区时抛出的异常（模拟回收区满、权限拒绝等）。</summary>
     public Exception? RecycleFailure { get; set; }
@@ -332,6 +344,11 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
 
     public ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct)
     {
+        if (MetadataUnavailable)
+        {
+            throw new EndpointException(EndpointErrorKind.EndpointUnavailable, "端点不可达（注入）。", path);
+        }
+
         if (TryGet(path, out var file))
         {
             return ValueTask.FromResult<FileMetadata?>(new FileMetadata
@@ -635,6 +652,31 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (!TryGet(source, out var file))
+        {
+            throw new EndpointException(EndpointErrorKind.NotFound, $"文件不存在: {source}", source);
+        }
+
+        _quarantine[quarantinePath.Value] = new FakeRecycleEntry
+        {
+            Content = file.Content,
+            Kind = EntryKind.File,
+        };
+
+        _files.Remove(Key(source));
+        return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
+    }
+
+    public ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(UsageState);
+    }
+
     public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -708,4 +750,14 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
 
     /// <summary>回收区条目总数。</summary>
     public int RecycleCount => _recycle.Count;
+
+    /// <summary>隔离区里是否存在条目。</summary>
+    public bool QuarantineExists(QuarantinePath path) => _quarantine.ContainsKey(path.Value);
+
+    /// <summary>读取隔离区里的文件内容。</summary>
+    public byte[]? ReadQuarantineFile(QuarantinePath path) =>
+        _quarantine.TryGetValue(path.Value, out var entry) && entry.Kind == EntryKind.File ? entry.Content : null;
+
+    /// <summary>隔离区条目总数。</summary>
+    public int QuarantineCount => _quarantine.Count;
 }

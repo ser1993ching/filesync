@@ -40,6 +40,12 @@ public enum StateRecordType
     // RecoveryRequired：证据不足，必须人工恢复；恢复器禁止猜测。
     RecoveryResolved,
     RecoveryRequired,
+
+    // 临时文件清理（v3 文件操作事务与崩溃恢复 §6；docs/任务计划.md T1.7）。
+    // TemporaryFileDeleted：已证明是孤儿临时文件并删除。
+    // TemporaryFileQuarantined：归属存疑，移入隔离区等人工判断（绝不直接删除）。
+    TemporaryFileDeleted,
+    TemporaryFileQuarantined,
 }
 
 /// <summary>

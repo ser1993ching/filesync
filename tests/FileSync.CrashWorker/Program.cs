@@ -210,6 +210,8 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
 
     public string RecycleRootPath => _inner.RecycleRootPath;
 
+    public string QuarantineRootPath => _inner.QuarantineRootPath;
+
     public ValueTask<EndpointProbeResult> ProbeAsync(CancellationToken ct) => _inner.ProbeAsync(ct);
 
     public IAsyncEnumerable<DirectoryEntry> EnumerateAsync(RelativePath directory, CancellationToken ct) =>
@@ -251,6 +253,12 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
 
     public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct) =>
         _inner.DeleteRecycleEntryAsync(recyclePath, ct);
+
+    public ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct) =>
+        _inner.MoveToQuarantineAsync(source, quarantinePath, ct);
+
+    public ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct) =>
+        _inner.GetUsageStateAsync(path, ct);
 
     public IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct) =>
         _inner.EnumerateRecycleAsync(ct);

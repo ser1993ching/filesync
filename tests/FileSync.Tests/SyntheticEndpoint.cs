@@ -134,6 +134,14 @@ public sealed class SyntheticEndpoint : IFileSystemEndpoint
     public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct) =>
         throw new NotSupportedException();
 
+    public ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public string QuarantineRootPath => string.Empty;
+
     public IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct) =>
         throw new NotSupportedException();
 

@@ -30,6 +30,14 @@ public static class ReservedPaths
     /// </summary>
     public const string RecycleDirectoryName = "recycle";
 
+    /// <summary>
+    /// 隔离区目录名（位于**任务数据目录**下，不在端点根内）。
+    ///
+    /// 隔离区用于「不能确认归属、但又不能直接删除」的临时文件（规范 §6）：
+    /// 与回收区一样放在任务数据目录里，不会被同步到对端。
+    /// </summary>
+    public const string QuarantineDirectoryName = "quarantine";
+
     /// <summary>构造冲突副本的文件名。</summary>
     public static string ConflictFileName(string fileName, string side)
     {

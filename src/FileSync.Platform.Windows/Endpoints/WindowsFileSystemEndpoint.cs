@@ -563,6 +563,14 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         ? string.Empty
         : Path.Combine(Descriptor.StateRootPath, ReservedPaths.RecycleDirectoryName);
 
+    /// <summary>
+    /// 隔离区根目录（<c>&lt;state&gt;/quarantine</c>）。
+    /// 未配置任务数据目录时为空字符串：没有隔离区就不得移入，只能保留并报告。
+    /// </summary>
+    public string QuarantineRootPath => string.IsNullOrEmpty(Descriptor.StateRootPath)
+        ? string.Empty
+        : Path.Combine(Descriptor.StateRootPath, ReservedPaths.QuarantineDirectoryName);
+
     /// <summary>把回收区路径解析为系统绝对路径。</summary>
     private string ResolveRecycle(RecyclePath path)
     {
@@ -728,6 +736,85 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw Translate(ex, RelativePath.Root);
+        }
+    }
+
+    public async ValueTask<MoveResult> MoveToQuarantineAsync(
+        RelativePath source,
+        QuarantinePath quarantinePath,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrEmpty(QuarantineRootPath))
+        {
+            throw new EndpointException(
+                EndpointErrorKind.UnsupportedCapability,
+                "端点未配置隔离区（任务数据目录），不得移入隔离区。",
+                RelativePath.Root);
+        }
+
+        var sourceAbsolute = Resolve(source);
+        var quarantineAbsolute = Path.Combine(
+            QuarantineRootPath,
+            quarantinePath.Value.Replace(RelativePath.Separator, Path.DirectorySeparatorChar));
+
+        try
+        {
+            var directory = Path.GetDirectoryName(quarantineAbsolute);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            // 移动而不是删除：隔离区里的文件必须还能被人工找回。
+            File.Move(sourceAbsolute, quarantineAbsolute);
+            await Task.CompletedTask;
+            return new MoveResult { Succeeded = true, UsedAtomicReplace = false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Translate(ex, source);
+        }
+    }
+
+    public async ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var absolute = Resolve(path);
+
+        try
+        {
+            // 独占打开：成功即证明没有别的句柄占用。
+            using var handle = File.OpenHandle(
+                absolute,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                FileOptions.None);
+
+            await Task.CompletedTask;
+            return FileUsageState.NotInUse;
+        }
+        catch (FileNotFoundException)
+        {
+            return FileUsageState.NotInUse;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return FileUsageState.NotInUse;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var kind = WindowsErrorClassifier.Classify(ex);
+            if (kind == EndpointErrorKind.SharingViolation || kind == EndpointErrorKind.Locked)
+            {
+                return FileUsageState.InUse;
+            }
+
+            // 权限不足等：无法判断。
+            return FileUsageState.Unknown;
         }
     }
 

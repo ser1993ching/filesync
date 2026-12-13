@@ -35,6 +35,14 @@ public interface IFileSystemEndpoint
     string RecycleRootPath { get; }
 
     /// <summary>
+    /// 隔离区根目录（绝对路径）。
+    ///
+    /// 隔离区用于「归属存疑但不能删除」的临时文件（规范 §6）。
+    /// 与回收区一样位于**任务数据目录**内；未配置任务数据目录时为空字符串。
+    /// </summary>
+    string QuarantineRootPath { get; }
+
+    /// <summary>
     /// 把源文件移入回收区（同一卷改名，不是复制，也不是立即永久删除）。
     ///
     /// 回收路径在**回收区命名空间**内，与端点根下的相对路径不是一回事。
@@ -74,6 +82,22 @@ public interface IFileSystemEndpoint
     /// 删除回收区条目。只允许删除文件或**空**占位目录，绝不递归删除。
     /// </summary>
     ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct);
+
+    /// <summary>
+    /// 把临时文件移入隔离区（同一卷改名，不是删除）。
+    ///
+    /// 用于「不能确认归属、又不允许直接删除」的临时文件（规范 §6）。
+    /// 端点必须保证隔离根与端点根同卷；跨卷会退化成复制 + 删除。
+    /// </summary>
+    ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct);
+
+    /// <summary>
+    /// 判断文件是否仍被占用（临时文件清理的「没有有效句柄」条件）。
+    ///
+    /// 端点无法判断时必须返回 <see cref="FileUsageState.Unknown"/>；
+    /// 清理器遇到 Unknown 一律不删（「不知道」不等于「没被占用」）。
+    /// </summary>
+    ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct);
 
     /// <summary>流式枚举回收区条目（保留策略用；不得一次性物化全部条目）。</summary>
     IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct);
