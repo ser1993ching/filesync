@@ -1,0 +1,431 @@
+using System.Buffers.Binary;
+using System.IO.Hashing;
+using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.Scans;
+
+namespace FileSync.Storage.Index;
+
+/// <summary>
+/// 有序扫描索引段的 k 路归并（T1.8 扫描 checkpoint 续扫）。
+///
+/// 为什么需要它：续扫时「上一段已经写好（严格有序）」与「这一段重列后写出（也严格有序）」，
+/// 但两段之间可能有重叠（被中断的那个目录要整个重列）。直接拼接会让索引不再是前序遍历序，
+/// 而三方 merge-walk 严格依赖这一点（v3 同步引擎 §3.2）。所以用一次 k 路归并产出**一个**严格递增的索引：
+/// <list type="bullet">
+/// <item>同一路径出现多次时**后面的段胜出**（后写的观察更新）；</item>
+/// <item>内存只与「同时打开的段数 × 单条记录」有关，与文件数无关（v3 低内存存储与扫描架构 §1、§4）；</item>
+/// <item>段数超过 <c>maxOpenRuns</c> 时多轮归并，绝不一次打开全部文件。</item>
+/// </list>
+///
+/// 输入段必须已经按同一前序遍历序排好（扫描器的排序保证这一点，
+/// 读取时还会逐段做一次有序性校验：坏段不能被当成有序输入）。
+/// </summary>
+public static class ScanIndexSegmentMerger
+{
+    /// <summary>
+    /// 把若干有序段归并成一个索引文件（完成尾形态，可直接被 <see cref="ScanIndexReader"/> 校验）。
+    ///
+    /// </summary>
+    /// <param name="orderedSegmentPaths">按优先级排序的有序段路径（后面的段覆盖前面的同名路径）。</param>
+    /// <param name="outputPath">输出索引路径。</param>
+    /// <param name="epochId">输出索引记录的 ScanEpoch（续扫时是新的 epoch）。</param>
+    /// <param name="endpointId">端点标识。</param>
+    /// <param name="maxOpenRuns">归并时最多同时打开的段数（&lt; 2 视为 2）。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>输出索引路径。</returns>
+    public static async Task<string> MergeAsync(
+        IReadOnlyList<string> orderedSegmentPaths,
+        string outputPath,
+        Guid epochId,
+        string endpointId,
+        int maxOpenRuns,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(orderedSegmentPaths);
+        ArgumentException.ThrowIfNullOrEmpty(outputPath);
+        ArgumentNullException.ThrowIfNull(endpointId);
+
+        var fanIn = Math.Max(2, maxOpenRuns);
+
+        var outputFull = Path.GetFullPath(outputPath);
+        foreach (var segment in orderedSegmentPaths)
+        {
+            // 输入与输出不得是同一个文件：归并是「读旧段 → 写新段」，原地重叠会自读。
+            if (string.Equals(Path.GetFullPath(segment), outputFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("归并输出路径不能同时作为输入段。", nameof(orderedSegmentPaths));
+            }
+        }
+
+        if (orderedSegmentPaths.Count == 0)
+        {
+            throw new ArgumentException("归并至少需要一段输入。", nameof(orderedSegmentPaths));
+        }
+
+        var directory = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var nameComparison = StringComparison.OrdinalIgnoreCase;
+
+        // 单段：直接搬到输出位置（仍然要重写成带完成尾的索引，保留 epoch 语义）。
+        var segments = new List<string>(orderedSegmentPaths);
+        var round = 0;
+
+        while (segments.Count > fanIn)
+        {
+            var next = new List<string>((segments.Count + fanIn - 1) / fanIn);
+
+            for (var i = 0; i < segments.Count; i += fanIn)
+            {
+                var group = segments.GetRange(i, Math.Min(fanIn, segments.Count - i));
+                if (group.Count == 1)
+                {
+                    next.Add(group[0]);
+                    continue;
+                }
+
+                var intermediate = IntermediatePath(outputPath, round, next.Count);
+
+                await MergeGroupAsync(group, intermediate, epochId, endpointId, nameComparison, ct).ConfigureAwait(false);
+
+                next.Add(intermediate);
+            }
+
+            segments = next;
+            round++;
+        }
+
+        await MergeGroupAsync(segments, outputPath, epochId, endpointId, nameComparison, ct).ConfigureAwait(false);
+
+        // 输入段归调用方所有（它们可能是另一个扫描段，也可能被别处持有），本方法绝不删它们。
+        return outputPath;
+    }
+
+    /// <summary>归并一组段到目标路径（写临时文件 → 校验 → 原子发布）。</summary>
+    private static async Task MergeGroupAsync(
+        IReadOnlyList<string> group,
+        string outputPath,
+        Guid epochId,
+        string endpointId,
+        StringComparison nameComparison,
+        CancellationToken ct)
+    {
+        var tempPath = outputPath + ".merging-tmp";
+        var bufferSize = ScanIndexFormat.MaxRecordLength;
+        var scratch = new byte[bufferSize];
+        var crc = new Crc32();
+        long count = 0;
+
+        var readers = new List<SegmentCursor>(group.Count);
+
+        try
+        {
+            foreach (var path in group)
+            {
+                var cursor = new SegmentCursor(path);
+
+                // 预读第一条：归并循环从「当前条目」开始比较，不预读就永远选不出候选。
+                await cursor.AdvanceAsync(ct).ConfigureAwait(false);
+                readers.Add(cursor);
+            }
+
+            await using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+            {
+                var header = BuildHeader(epochId, endpointId);
+                crc.Append(header);
+                await stream.WriteAsync(header, ct).ConfigureAwait(false);
+
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    // 选取当前键最小的段：优先级 = 段序号（后面的段胜出），
+                    // 因此比较键相同时也取「段序号更大」的那一个。
+                    var bestValue = -1;
+                    for (var i = 0; i < readers.Count; i++)
+                    {
+                        var candidate = readers[i].Current;
+                        if (candidate is null)
+                        {
+                            continue;
+                        }
+
+                        if (bestValue < 0)
+                        {
+                            bestValue = i;
+                            continue;
+                        }
+
+                        var order = PathOrder.Compare(readers[bestValue].Current!.Path, candidate.Path, nameComparison);
+
+                        if (order > 0 || (order == 0 && i > bestValue))
+                        {
+                            bestValue = i;
+                        }
+                    }
+
+                    if (bestValue < 0)
+                    {
+                        break;
+                    }
+
+                    var entry = readers[bestValue].Current!;
+
+                    // 同一路径在多个段里出现时，段序号更大的（后写的）胜出；
+                    // 输掉的那几路也要推进，否则它的旧值会在下一轮又被选中。
+                    for (var i = 0; i < readers.Count; i++)
+                    {
+                        var candidate = readers[i].Current;
+                        if (candidate is null || i == bestValue)
+                        {
+                            continue;
+                        }
+
+                        if (PathOrder.Compare(candidate.Path, entry.Path, nameComparison) == 0)
+                        {
+                            await readers[i].AdvanceAsync(ct).ConfigureAwait(false);
+                        }
+                    }
+
+                    var size = ScanIndexFormat.Encode(entry, scratch);
+                    crc.Append(scratch.AsSpan(0, size));
+                    await stream.WriteAsync(scratch.AsMemory(0, size), ct).ConfigureAwait(false);
+                    count++;
+
+                    await readers[bestValue].AdvanceAsync(ct).ConfigureAwait(false);
+                }
+
+                var footer = new byte[ScanIndexFormat.CompleteFooterLength];
+                BinaryPrimitives.WriteInt64LittleEndian(footer, count);
+                BinaryPrimitives.WriteUInt32LittleEndian(footer.AsSpan(sizeof(long)), crc.GetCurrentHashAsUInt32());
+                ScanIndexFormat.EndMagic.CopyTo(footer.AsSpan(sizeof(long) + sizeof(uint)));
+
+                await stream.WriteAsync(footer, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+
+            // 重新读取验证：归并出来的索引同样不能只相信写入返回值。
+            var verified = await VerifyAsync(tempPath, count, nameComparison, ct).ConfigureAwait(false);
+            if (!verified)
+            {
+                throw new IOException($"归并出的扫描索引校验失败：{outputPath}（期望 {count} 条）。");
+            }
+
+            File.Move(tempPath, outputPath, overwrite: true);
+        }
+        finally
+        {
+            foreach (var reader in readers)
+            {
+                await reader.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static byte[] BuildHeader(Guid epochId, string endpointId)
+    {
+        var endpointBytes = System.Text.Encoding.UTF8.GetByteCount(endpointId);
+        var header = new byte[ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int) + endpointBytes];
+
+        var position = 0;
+        ScanIndexFormat.FileMagic.CopyTo(header.AsSpan(position));
+        position += ScanIndexFormat.FileMagic.Length;
+
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(position), ScanIndexFormat.CurrentVersion);
+        position += sizeof(int);
+
+        epochId.TryWriteBytes(header.AsSpan(position, 16));
+        position += 16;
+
+        BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(position), DateTimeOffset.UtcNow.UtcTicks);
+        position += sizeof(long);
+
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(position), endpointBytes);
+        position += sizeof(int);
+
+        System.Text.Encoding.UTF8.GetBytes(endpointId, header.AsSpan(position));
+
+        return header;
+    }
+
+    /// <summary>重新读取并校验（校验和 + 条目数 + 严格前序遍历序）。</summary>
+    private static async Task<bool> VerifyAsync(
+        string path,
+        long expectedCount,
+        StringComparison nameComparison,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var reader = ScanIndexReader.Open(path, requireOrdered: true, nameComparison: nameComparison);
+
+            var count = 0L;
+            await foreach (var _ in reader.ReadEntriesAsync(ct).ConfigureAwait(false))
+            {
+                count++;
+            }
+
+            return reader.IsVerified
+                && reader.FooterEntryCount == expectedCount
+                && count == expectedCount
+                && reader.Header.EpochId != Guid.Empty;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static string IntermediatePath(string outputPath, int round, int index) =>
+        $"{outputPath}.merge-r{round}-{index:D5}.tmp";
+
+    private static void SafeDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+            // 清理失败不影响正确性：残留段文件不会被当成有效索引。
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 归并游标：顺序读取一个有序段，只保留当前一条记录（内存与文件数无关）。
+    /// </summary>
+    private sealed class SegmentCursor : IAsyncDisposable
+    {
+        private readonly FileStream _stream;
+        private readonly byte[] _record = new byte[ScanIndexFormat.MaxRecordLength];
+        private readonly byte[] _lengthBuffer = new byte[sizeof(int)];
+        private readonly long _dataOffset;
+
+        public SegmentCursor(string path)
+        {
+            _stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
+
+            // 段可能是 v2 可续扫格式（带可续扫头）：记录区从头之后开始，必须跳过头部。
+            _dataOffset = ReadHeaderLength(_stream);
+            _stream.Position = _dataOffset;
+        }
+
+        /// <summary>
+        /// 返回记录区起始偏移。段文件与扫描索引同一格式，头部长度由端点标识长度决定；
+        /// 可续扫段还多一个可续扫头。
+        /// </summary>
+        private static long ReadHeaderLength(FileStream stream)
+        {
+            var header = new byte[ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int)];
+            stream.ReadExactly(header);
+
+            if (!header.AsSpan(0, ScanIndexFormat.FileMagic.Length).SequenceEqual(ScanIndexFormat.FileMagic))
+            {
+                throw new InvalidDataException("归并输入段不是扫描索引。");
+            }
+
+            var version = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(ScanIndexFormat.FileMagic.Length));
+            var endpointLength = BinaryPrimitives.ReadInt32LittleEndian(
+                header.AsSpan(ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long)));
+
+            if (endpointLength < 0 || endpointLength > 64 * 1024)
+            {
+                throw new InvalidDataException("归并输入段的端点标识长度非法。");
+            }
+
+            stream.Position += endpointLength;
+            var offset = stream.Position;
+
+            if (version < 2)
+            {
+                return offset;
+            }
+
+            // 探测可续扫头（魔数 + 固定部分）。
+            var probe = new byte[ScanIndexFormat.ResumableMagic.Length + sizeof(int) + sizeof(long) + sizeof(int)];
+            if (stream.Length - stream.Position < probe.Length)
+            {
+                return offset;
+            }
+
+            stream.ReadExactly(probe);
+
+            if (!probe.AsSpan(0, ScanIndexFormat.ResumableMagic.Length).SequenceEqual(ScanIndexFormat.ResumableMagic))
+            {
+                return offset;
+            }
+
+            var scannerLength = BinaryPrimitives.ReadInt32LittleEndian(
+                probe.AsSpan(ScanIndexFormat.ResumableMagic.Length + sizeof(int) + sizeof(long)));
+
+            if (scannerLength < 0 || scannerLength > 4096)
+            {
+                throw new InvalidDataException("归并输入段的可续扫头非法。");
+            }
+
+            stream.Position += scannerLength;
+
+            var comparisonLengthBuffer = new byte[sizeof(int)];
+            stream.ReadExactly(comparisonLengthBuffer);
+            var comparisonLength = BinaryPrimitives.ReadInt32LittleEndian(comparisonLengthBuffer);
+
+            if (comparisonLength < 0 || comparisonLength > 4096)
+            {
+                throw new InvalidDataException("归并输入段的可续扫头非法。");
+            }
+
+            stream.Position += comparisonLength;
+            return stream.Position;
+        }
+
+        public ScanEntry? Current { get; private set; }
+
+        public async Task AdvanceAsync(CancellationToken ct)
+        {
+            Current = null;
+
+            // 记录区结束于「结束尾」：完成尾或部分尾，两者都不能被当成记录。
+            var remaining = _stream.Length - _stream.Position;
+            if (remaining <= ScanIndexFormat.PartialFooterLength)
+            {
+                return;
+            }
+
+            await _stream.ReadExactlyAsync(_lengthBuffer, ct).ConfigureAwait(false);
+
+            var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(_lengthBuffer);
+            if (payloadLength < 0 || payloadLength > ScanIndexFormat.MaxRecordLength)
+            {
+                throw new InvalidDataException($"扫描索引段记录长度非法：{payloadLength}。");
+            }
+
+            // 读到结束尾之前停：记录区之后是尾巴，不能解码成记录。
+            if (_stream.Position + payloadLength > _stream.Length - ScanIndexFormat.PartialFooterLength)
+            {
+                Current = null;
+                return;
+            }
+
+            _lengthBuffer.CopyTo(_record, 0);
+            await _stream.ReadExactlyAsync(_record.AsMemory(sizeof(int), payloadLength), ct).ConfigureAwait(false);
+
+            ScanIndexFormat.Decode(_record.AsSpan(0, sizeof(int) + payloadLength), out var entry);
+            Current = entry;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}
