@@ -63,12 +63,31 @@ public sealed record ScanCheckpointData
     /// <summary>最后一个已完成目录（前序遍历序）。空串表示根目录本身从未完成过。</summary>
     public string LastCompletedDirectory { get; init; } = string.Empty;
 
+    /// <summary>
+    /// 被打断前最后一个**枚举结束**的目录（前序遍历序）。
+    ///
+    /// 它与 <see cref="LastCompletedDirectory"/> 不同：被打断目录的父目录枚举已经结束，
+    /// 但自己还没出栈（子树还没走完）。续扫靠它定位「旧记录与新记录的分界线」：
+    /// 分界线之前的旧记录原样保留，之后的内容由本轮重写。
+    /// </summary>
+    public string LastEnumeratedDirectory { get; init; } = string.Empty;
+
     /// <summary>已完成目录总数（可能大于前缀长度）。</summary>
     public int CompletedDirectoryCount { get; init; }
 
     /// <summary>已完成目录前缀（按前序遍历序）。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string> CompletedDirectoryPrefix { get; init; } = [];
+
+    /// <summary>
+    /// 这条 checkpoint 是不是「扫描被中断」（异常/取消）留下的。
+    ///
+    /// checkpoint 只在被打断时落盘，因此这个字段的真正用途是让读端把两种「有未完成目录」区分开：
+    /// <c>true</c> → <see cref="PendingFrames"/> 是活的 DFS 栈，栈顶就是被打断的地方；
+    /// <c>false</c> → 帧序列只是「需要补扫的目录」（未来用于「跑完但不完整」的增量续扫）。
+    /// 缺省为 true：旧版本写出的 checkpoint 都只可能是被打断的那一种。
+    /// </summary>
+    public bool Interrupted { get; init; } = true;
 
     /// <summary>中断时栈上的未完成目录（从根到栈顶）。</summary>
     public IReadOnlyList<ScanCheckpointFrame> PendingFrames { get; init; } = [];

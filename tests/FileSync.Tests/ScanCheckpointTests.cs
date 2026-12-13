@@ -261,7 +261,11 @@ public sealed class ScanCheckpointTests : IDisposable
         {
             if (directory == failing)
             {
-                throw new EndpointException(EndpointErrorKind.AccessDenied, "拒绝访问（注入）。", failing);
+                // 这里模拟的是「扫到一半崩溃/断线」，不是「某个目录没权限」。
+                // 端点级不可用会把本轮扫描中断、留下断点；而权限类错误按契约是路径局部的，
+                // 扫描会跳过该子树继续跑完并上报 Incomplete —— 那是另一条用例
+                // （Subdirectory_Failure_Is_Incomplete_And_Not_Promoted_By_Checkpoint）的语义。
+                throw new EndpointException(EndpointErrorKind.EndpointUnavailable, "远端不可达（注入）。", failing);
             }
 
             await foreach (var entry in inner.EnumerateAsync(directory, ct))

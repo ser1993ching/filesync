@@ -149,7 +149,7 @@ public sealed class Scanner
         ScanCheckpoint.Delete(checkpointPath);
         DeleteStaleTempIndexes(indexPath);
 
-        var state = new RunState(resumePlan, _options.MaxCompletedDirectoriesInCheckpoint)
+        var state = new RunState(resumePlan, _options.MaxCompletedDirectoriesInCheckpoint, _options.NameComparison)
         {
             RootIdentity = endpoint.Descriptor.RootIdentity,
         };
@@ -177,22 +177,24 @@ public sealed class Scanner
 
         LastResumeInfo = resumePlan is null ? null : state.BuildResumeInfo(run.DiscardedEntryCount);
 
-        // 收尾口径（T1.8 DoD「保留已完成目录与未完成目录清单」）：
+        // 能走到这里，说明这一轮**跑完了**（每个目录都被决策过：要么枚举成功，要么枚举失败）。
         //
-        // 「跑完但仍有失败目录」的扫描必须保留「已完成目录 + 待补扫目录」清单，
-        // 否则下一轮只能整棵重扫。因此 ExecuteAsync 在这种情况下封存成可续扫的部分索引
-        // （而不是发布完成索引），并写好与之一致的 checkpoint。
-        // 其余情形（完整扫描、或已关闭续扫）一律删掉 checkpoint，避免残留误导；
-        // 不完整本身已经被 ScanResult.IsComplete = false 如实报告，
-        // 删除结论依旧被阻断（v3 低内存存储与扫描架构 §3「未完成扫描不能证明删除」）。
-        if (!(!state.IsComplete && _options.ResumeEnabled && run.HasProgress))
-        {
-            ScanCheckpoint.Delete(checkpointPath);
-        }
+        // 三种结局必须严格区分（T1.8）：
+        // 1. 完整扫描：发布完成索引，删掉 checkpoint；
+        // 2. 中断（异常/取消）：在这里之前就抛出并封存了可续扫的部分索引 + checkpoint；
+        // 3. 跑完但仍有目录读不到：仍然发布完成索引（它如实包含「本轮观察到的内容」），
+        //    IsComplete = false 已经阻断一切删除结论 —— 未观察的子树里的路径根本不在索引里，
+        //    绝不可能变成删除候选。此时 checkpoint 必须删掉：它不是「已观察」的替代品，
+        //    留着只会让下一轮误以为还有半截工作要接着做（v3 低内存存储与扫描架构 §3）。
+        ScanCheckpoint.Delete(checkpointPath);
 
         return new ScanResult
         {
-            Epoch = epoch with { CompletedAtUtc = DateTimeOffset.UtcNow },
+            Epoch = epoch with
+            {
+                CompletedAtUtc = DateTimeOffset.UtcNow,
+                Confidence = state.IsComplete ? ObservationConfidence.Complete : ObservationConfidence.Incomplete,
+            },
             EndpointId = endpoint.Descriptor.EndpointId,
             RootIdentity = endpoint.Descriptor.RootIdentity,
             Capabilities = endpoint.Descriptor.Capabilities,
@@ -363,8 +365,13 @@ public sealed class Scanner
             }
         }
 
-        // 已完成前缀覆盖的顶层子树：前缀里每一项向上走到根，收集根目录下的那一层。
+        // 可整体复用的子树：前缀里「子树已经走完」的那些目录。
+        //
+        // 前缀是按前序遍历序连续追加的，因此一个目录的子树是否走完，等价于
+        // 它的**后一个前缀项**已经跳出它的子树（不再是它的子孙）。
+        // 末项永远不算：中断恰恰发生在它这一层，它自己的子项只可能写了一部分。
         var subtreeRoots = new List<RelativePath>();
+        var parsedPrefix = new List<RelativePath>(prefix.Count);
         foreach (var item in prefix)
         {
             if (!ScanCheckpoint.TryParseDirectory(item, out var directory))
@@ -372,61 +379,130 @@ public sealed class Scanner
                 return null;
             }
 
-            var top = directory;
-            for (var i = 0; i < directory.SegmentCount - 1; i++)
-            {
-                top = top.Parent;
-            }
+            parsedPrefix.Add(directory);
+        }
 
-            if (top.IsRoot)
+        for (var i = 0; i + 1 < parsedPrefix.Count; i++)
+        {
+            var candidate = parsedPrefix[i];
+            var next = parsedPrefix[i + 1];
+
+            // 根目录永远是祖先，不能整棵跳过（那样等于什么都不扫）。
+            if (candidate.IsRoot || next == candidate || next.IsUnder(candidate))
             {
-                // 根目录下的直接子项不是「整棵子树」，跳过（它的子项各自会被判定）。
                 continue;
             }
 
-            if (subtreeRoots.Count == 0 || !subtreeRoots[^1].Equals(top))
-            {
-                subtreeRoots.Add(top);
-            }
+            subtreeRoots.Add(candidate);
         }
 
-        // 被中断目录的身份复核：fileId 可用时必须是同一个目录（端点重置/重建目录 → 不能复用）。
+
+        // 被打断目录的身份复核：fileId 可用时必须是同一个目录（端点重置/重建目录 → 不能复用）。
         if (!VerifyPendingDirectoryIdentity(data))
         {
             return null;
         }
 
-        // 栈顶帧就是被中断的目录：它的子项只写了一部分，续扫时必须整个重列。
+        // 栈顶帧就是「被打断的地方」：被打断目录的子项只写了一部分，因此**它这一整层都要重走**。
         //
-        // 但要区分两种「有未完成目录」的情形（T1.8 DoD）：
-        // 1. 上一轮被中断（异常/取消）：栈是活的，栈顶帧目录有半成品记录 → InterruptedDirectory；
-        // 2. 上一轮跑完但有目录枚举失败：栈已经空了，PendingFrames 全是我们记下的失败目录 → RetryDirectories，
-        //    它们本轮会被正常枚举到（父目录重走时自然走到），因此不需要「裁切旧段」。
+        // 要区分两种「有未完成目录」的情形（T1.8 DoD）：
+        // 1. 上一轮被中断（异常/取消）：栈是活的、栈顶帧就是被打断的目录；
+        // 2. 上一轮跑完但有目录枚举失败：栈已经空了，PendingFrames 全是我们记下的失败目录。
+        //    它们不是在「继续」上一轮的遍历，必须整棵重走 —— 这些子树上一轮根本没读到里面，
+        //    里面有什么本轮完全不知道（未观察到 ≠ 不存在）。
         var retryDirectories = new List<RelativePath>();
-        RelativePath? interruptedDirectory = null;
+        var interruptedChain = new List<RelativePath>();
 
         if (data.PendingFrames.Count > 0)
         {
-            var rootOnly = data.PendingFrames.Count == 1
-                && string.IsNullOrEmpty(data.PendingFrames[0].Directory);
+            if (data.Interrupted)
+            {
+                if (!ScanCheckpoint.TryParseDirectory(data.PendingFrames[^1].Directory, out var interrupted))
+                {
+                    return null;
+                }
 
-            // 根帧是「活的栈」，还是仅仅「根本身枚举失败」？
-            // 后者代表整轮什么都没观察到，CompletedDirectoryCount 不可能大于 1（根自己）。
-            var looksLikeCompletedRun = !rootOnly && data.CompletedDirectoryCount > data.PendingFrames.Count;
+                // 被打断目录的祖先链全部不参与子树跳过：它们本轮会重新枚举并重新产出子项，
+                // 如果其中某一层被整体跳过，新产出的子项就会被旧索引的顺序拆散（不再前序）。
+                // 被打断目录自身也要重走：它的子项只写了一部分，剩下的必须重新观察。
+                var ancestor = interrupted;
+                while (!ancestor.IsRoot)
+                {
+                    interruptedChain.Add(ancestor);
+                    ancestor = ancestor.Parent;
+                }
 
-            if (looksLikeCompletedRun)
+                interruptedChain.Reverse();
+
+                // 中断点以下的目录（被打断目录的祖先）本轮必然重走，它们的旧记录会被本轮覆盖。
+                for (var i = 1; i < data.PendingFrames.Count - 1; i++)
+                {
+                    if (ScanCheckpoint.TryParseDirectory(data.PendingFrames[i].Directory, out var pending))
+                    {
+                        retryDirectories.Add(pending);
+                    }
+                }
+            }
+            else
             {
                 foreach (var frame in data.PendingFrames)
                 {
-                    if (ScanCheckpoint.TryParseDirectory(frame.Directory, out var retry))
+                    if (!ScanCheckpoint.TryParseDirectory(frame.Directory, out var retry))
+                    {
+                        return null;
+                    }
+
+                    if (!retry.IsRoot)
                     {
                         retryDirectories.Add(retry);
                     }
                 }
             }
-            else if (ScanCheckpoint.TryParseDirectory(data.PendingFrames[^1].Directory, out var interrupted))
+        }
+
+        // 只保留真正可以整体跳过的子树：
+        // 被打断的目录链（本轮要重走）与失败目录（本轮要补扫）都不能复用，
+        // 否则会出现「复用了上一轮没看全的子树」这种漏项。
+        var reusable = new List<RelativePath>();
+        foreach (var candidate in subtreeRoots)
+        {
+            if (IsOnChain(candidate, interruptedChain) || IsUnderAny(candidate, retryDirectories))
             {
-                interruptedDirectory = interrupted;
+                continue;
+            }
+
+            reusable.Add(candidate);
+        }
+
+        // 归并边界：这里之前的旧记录原样保留，从这里起整段换成新记录。
+        //
+        // 必须落在「被中断目录的父目录」，理由有两条：
+        // 1. 父目录在旧索引里已经存在，本轮会重写它 —— 从更靠后的位置接，就会把同一条路径写两遍；
+        // 2. 被打断目录自己可能连一次枚举都没返回（枚举第一次就抛错），此时旧索引里也没有它的子项，
+        //    只有从父目录重走，才既补齐了目录项、又把「没看全」的状态清干净。
+        // 代价是父目录的前几个子项会被重写一遍 —— 这是有意的：重走的目录本就要重写。
+        RelativePath? boundary = null;
+        if (interruptedChain.Count > 0)
+        {
+            boundary = interruptedChain[^1];
+        }
+
+        // checkpoint 记录的是「端点枚举真正返回过的最后一个目录」。
+        // 它与推导出的边界必须一致：不一致说明 checkpoint 里的帧与索引进度不同源，
+        // 这份 checkpoint 不可信 —— 宁可整轮重扫，也不要用错位的边界去拼索引。
+        if (!string.IsNullOrEmpty(data.LastEnumeratedDirectory))
+        {
+            if (!ScanCheckpoint.TryParseDirectory(data.LastEnumeratedDirectory, out var enumerated))
+            {
+                return null;
+            }
+
+            if (boundary is { } expected
+                && enumerated != expected
+                && !enumerated.IsUnder(expected)
+                && !expected.IsUnder(enumerated))
+            {
+                return null;
             }
         }
 
@@ -438,8 +514,11 @@ public sealed class Scanner
             RetryDirectories = retryDirectories,
             BaseEntryCount = data.ObservedEntryCount,
             PreviousIndexPath = partialIndexPath,
-            CompletedSubtreeRoots = subtreeRoots,
-            InterruptedDirectory = interruptedDirectory,
+            ReusableSubtrees = reusable,
+            DiscardFrom = null,
+            DiscardTo = null,
+            InterruptedChain = interruptedChain,
+            MergeBoundary = boundary,
             FileCount = data.FileCount,
             DirectoryCount = data.DirectoryCount,
             TotalBytes = data.TotalBytes,
@@ -453,6 +532,32 @@ public sealed class Scanner
             SkippedPaths = data.SkippedPaths,
             FailedDirectories = data.FailedDirectories,
         };
+    }
+
+    private static bool IsOnChain(RelativePath candidate, IReadOnlyList<RelativePath> chain)
+    {
+        foreach (var item in chain)
+        {
+            if (item == candidate || item.IsUnder(candidate) || candidate.IsUnder(item))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsUnderAny(RelativePath candidate, IReadOnlyList<RelativePath> roots)
+    {
+        foreach (var root in roots)
+        {
+            if (root == candidate || root.IsUnder(candidate) || candidate.IsUnder(root))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -486,11 +591,18 @@ public sealed class Scanner
 
         return count;
     }
-
     // ---------------------------------------------------------------- 一次扫描的运行上下文
 
     /// <summary>
     /// 一次扫描的运行上下文：持有写入器、状态、checkpoint 节奏，并负责「续扫 → 归并 → 发布」的收尾。
+    ///
+    /// 三种结局在这里分工（T1.8）：
+    /// <list type="bullet">
+    /// <item><see cref="ExecuteAsync"/> 正常返回 = 每个目录都被决策过 → 发布完成索引；</item>
+    /// <item>异常/取消穿过 <see cref="ExecuteAsync"/> → <see cref="SealAsync"/> 封存部分索引并写 checkpoint；</item>
+    /// <item>「跑完但仍有目录读不到」不是中断：仍然发布完成索引，只是 IsComplete = false，
+    /// checkpoint 由调用方删除（它不是「已观察」的替代品）。</item>
+    /// </list>
     /// </summary>
     private sealed class RunContext
     {
@@ -505,17 +617,23 @@ public sealed class Scanner
         private ScanIndexWriter? _writer;
         private List<ScanCheckpointFrame>? _capturedFrames;
 
-        /// <summary>
-        /// 本轮枚举失败（因而整棵子树没有观察）的目录，按前序遍历序追加。
-        ///
-        /// 它们是真正的「未完成目录清单」：跑完但仍有失败目录时，checkpoint 要把它们写进 PendingFrames，
-        /// 下一轮据此只补扫这几棵子树，而不是整轮重扫（T1.8 DoD）。
-        /// </summary>
-        private readonly List<ScanCheckpointFrame> _failedFrames = [];
-
         private long _directoriesSinceCheckpoint;
         private string _lastCompletedDirectory = string.Empty;
+
+        /// <summary>
+        /// 最近一个**端点枚举真正返回过**的目录（前序遍历序）。
+        ///
+        /// 被打断目录自己如果连一次枚举都没返回（例如它的枚举第一次就抛错），
+        /// 旧索引里也就没有它的任何子项；此时续扫必须回过头重走它的父目录，
+        /// 否则「被中断目录及其后」的旧记录会被原样带进新索引（报告与去重都会失真）。
+        /// 只存一条字符串，与文件数量无关。
+        /// </summary>
+        private string _lastEnumerated = string.Empty;
+
         private bool _indexPublished;
+
+        /// <summary>被打断目录（= 本轮第一条新记录的父目录）在 DFS 里的「父指针」，按路径惰性记录。</summary>
+        private readonly Dictionary<string, string> _frameParents = new(StringComparer.Ordinal);
 
         public RunContext(
             Scanner scanner,
@@ -533,153 +651,22 @@ public sealed class Scanner
             _resumePlan = resumePlan;
         }
 
+        /// <summary>本轮从旧索引里丢弃的残留记录数（续扫时被覆盖或被重走的那部分）。</summary>
         public int DiscardedEntryCount { get; private set; }
 
         /// <summary>本轮是否有值得续扫的观察（写出去过至少一条记录）。</summary>
         public bool HasProgress => _state.EntryCount > 0;
 
         /// <summary>
-        /// 把旧段里「被中断目录及其之后」的记录裁掉，只保留可以安全复用的前缀部分。
+        /// 走完一整轮：发布最终索引。
         ///
-        /// 为什么必须裁：被中断的目录本轮会整个重列（它的子项只写了一部分），
-        /// 旧段里那一段记录是新旧混合的，直接归并会把两轮的部分结果拼接成
-        /// 一个看似有序、实则缺项/重复的索引。
-        ///
-        /// 返回裁切后的临时段路径；没有可复用前缀或不需要裁切时返回原段。
-        /// </summary>
-        private async Task<string?> TrimPreviousSegmentAsync(CancellationToken ct)
-        {
-            var plan = _resumePlan!;
-            var comparison = _scanner._options.NameComparison;
-
-            // 没有中断目录（正常完成前就停的文件末尾）→ 不需要裁。
-            if (plan.InterruptedDirectory is not { } interrupted)
-            {
-                return plan.PreviousIndexPath;
-            }
-
-            var trimmedPath = _indexPath + ".prev-trimmed";
-            var scratch = new byte[ScanIndexFormat.MaxRecordLength];
-            var kept = 0L;
-
-            // 裁切输出写成一份完整的索引（头 + 记录 + 完成尾）：
-            // 归并器只接受「带头的索引段」，不认裸记录流。
-            await using (var output = new FileStream(trimmedPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
-            {
-                var header = BuildSegmentHeader(plan.PreviousEpochId, _epoch.EndpointId);
-                var crc = new System.IO.Hashing.Crc32();
-                crc.Append(header);
-                await output.WriteAsync(header, ct).ConfigureAwait(false);
-
-                using var reader = ScanIndexReader.Open(
-                    plan.PreviousIndexPath,
-                    requireOrdered: true,
-                    nameComparison: comparison);
-
-                await foreach (var entry in reader.ReadEntriesAsync(ct).ConfigureAwait(false))
-                {
-                    if (PathOrder.Compare(entry.Path, interrupted, comparison) >= 0
-                        && !IsReusedSubtreeRecord(entry.Path, interrupted))
-                    {
-                        // 落在「本轮已重列」范内的旧记录：丢弃。
-                        // （被复用、已完成的子树不属于重列范围，必须保留。）
-                        DiscardedEntryCount++;
-                        continue;
-                    }
-
-                    var size = ScanIndexFormat.Encode(entry, scratch);
-                    crc.Append(scratch.AsSpan(0, size));
-                    await output.WriteAsync(scratch.AsMemory(0, size), ct).ConfigureAwait(false);
-                    kept++;
-                }
-
-                var footer = new byte[ScanIndexFormat.CompleteFooterLength];
-                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(footer, kept);
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(footer.AsSpan(sizeof(long)), crc.GetCurrentHashAsUInt32());
-                ScanIndexFormat.EndMagic.CopyTo(footer.AsSpan(sizeof(long) + sizeof(uint)));
-
-                await output.WriteAsync(footer, ct).ConfigureAwait(false);
-                await output.FlushAsync(ct).ConfigureAwait(false);
-                output.Flush(flushToDisk: true);
-            }
-
-            if (kept == 0)
-            {
-                // 前缀部分一条都不剩：没有可复用的，整段都不用。
-                Scanner.SafeDelete(trimmedPath);
-                return null;
-            }
-
-            return trimmedPath;
-        }
-
-        /// <summary>
-        /// 该旧记录是否属于「本轮不会重列」的复用子树。
-        ///
-        /// 被中断的目录 D 本轮会整个重列，但它内部可能有**已经完成**的兄弟子树，
-        /// 那些子树本轮是直接跳过的（它们的旧记录必须保留，否则归并后就少了内容）。
-        /// </summary>
-        private bool IsReusedSubtreeRecord(RelativePath path, RelativePath interrupted)
-        {
-            foreach (var root in _resumePlan!.CompletedSubtreeRoots)
-            {
-                if (path == root || path.IsUnder(root))
-                {
-                    return true;
-                }
-            }
-
-            // D 本身以及 D 下面未被完成子树覆盖的内容都会本轮重列。
-            return !path.IsUnder(interrupted) && path != interrupted;
-        }
-
-        /// <summary>构造索引段文件头（与 ScanIndexWriter 一致；不带可续扫头）。</summary>
-        private static byte[] BuildSegmentHeader(Guid epochId, string endpointId)
-        {
-            var endpointBytes = System.Text.Encoding.UTF8.GetByteCount(endpointId);
-            var header = new byte[ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int) + endpointBytes];
-
-            var position = 0;
-            ScanIndexFormat.FileMagic.CopyTo(header.AsSpan(position));
-            position += ScanIndexFormat.FileMagic.Length;
-
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(position), ScanIndexFormat.CurrentVersion);
-            position += sizeof(int);
-
-            epochId.TryWriteBytes(header.AsSpan(position, 16));
-            position += 16;
-
-            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(position), DateTimeOffset.UtcNow.UtcTicks);
-            position += sizeof(long);
-
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(position), endpointBytes);
-            position += sizeof(int);
-
-            System.Text.Encoding.UTF8.GetBytes(endpointId, header.AsSpan(position));
-
-            return header;
-        }
-
-        /// <summary>
-        /// 走完一整轮：续扫时先归并、再判断是否还需要继续走未完成目录，最后发布索引。
-        ///
-        /// 结束尾的选择（T1.8 DoD「保留已完成目录与未完成目录清单」）：
-        /// 本轮跑完但仍有目录观察不到（枚举失败）时，索引不能写成「完成尾」——
-        /// 那会让下一轮误以为这是一份完整观察、无内容可补。它必须保留为**可续扫的部分索引**，
-        /// 与一份记录了「已完成目录 + 待补扫目录」的 checkpoint 配套。
+        /// 无论本轮是否所有目录都读得到，都会发布一份**完成索引** —— 它如实包含「本轮观察到的内容」。
+        /// 未观察的子树里有什么，索引里就没有什么，于是它们绝不可能变成删除候选；
+        /// 这比「保留一份半成品索引」更安全，也更符合读取端的期待（完成索引才有校验和）。
         /// </summary>
         public async Task ExecuteAsync(IFileSystemEndpoint endpoint, CancellationToken ct)
         {
             await WalkAsync(endpoint, ct).ConfigureAwait(false);
-
-            if (!_state.IsComplete && _scanner._options.ResumeEnabled && _state.EntryCount > 0)
-            {
-                // 跑完但仍有未完成目录：保留可续扫形态（部分索引 + checkpoint）。
-                await FinishResumableAsync(ct).ConfigureAwait(false);
-                return;
-            }
-
-            // 所有目录都走完了：把「旧段 + 新段」归并成一个严格前序的索引并发布。
             await PublishAsync(ct).ConfigureAwait(false);
         }
 
@@ -705,6 +692,13 @@ public sealed class Scanner
             // 必须在刷批次之后判断：批次未落盘时 EntryCount 仍为 0。
             var hasProgress = _writer is not null && _writer.EntryCount > 0;
 
+            // 中断时栈上的帧就是「未完成目录」：必须在清理之前快照下来，
+            // 否则 checkpoint 里会丢掉 pending 帧（下一轮无法定位被打断的目录）。
+            if (_stack.Count > 0)
+            {
+                CapturePendingFrames();
+            }
+
             foreach (var frame in _stack)
             {
                 await frame.DisposeAsync().ConfigureAwait(false);
@@ -714,18 +708,21 @@ public sealed class Scanner
 
             if (hasProgress)
             {
-                // 中断可能发生在「某一帧还没入栈」时（例如根本目录枚举就失败，或者子目录建帧失败）：
-                // 此时栈已经空了，但 checkpoint 必须仍能表达「从根开始、待补扫的目录是哪些」。
+                // 中断可能发生在「某一帧还没入栈」时（例如根目录枚举就失败，或者子目录建帧失败）：
+                // 此时栈已经空了，但 checkpoint 必须仍能表达「从根开始、被打断的是哪里」。
                 // 没有根帧的 checkpoint 会被续扫逻辑判为不可信（复用前缀无从校验），整份观察就白白丢掉。
-                if (_capturedFrames is null || _capturedFrames.Count == 0)
-                {
-                    _capturedFrames = new List<ScanCheckpointFrame>(_failedFrames);
-                }
+                _capturedFrames ??= [];
 
-                // 仍然没有根帧：补一个，保证 checkpoint 描述的是「从根重走」而不是「从中间重走」。
                 if (_capturedFrames.Count == 0 || !string.IsNullOrEmpty(_capturedFrames[0].Directory))
                 {
                     _capturedFrames.Insert(0, new ScanCheckpointFrame { Directory = string.Empty });
+                }
+
+                // 只有根帧：被打断的就是根目录自己（再也没有更深的帧可指）。
+                // 补一条重复的根帧，语义与「正在枚举根目录时被打断」完全一致。
+                if (_capturedFrames.Count == 1)
+                {
+                    _capturedFrames.Add(_capturedFrames[0] with { });
                 }
 
                 await WriteCheckpointAsync(CancellationToken.None).ConfigureAwait(false);
@@ -745,14 +742,11 @@ public sealed class Scanner
 
         private async Task WalkAsync(IFileSystemEndpoint endpoint, CancellationToken ct)
         {
-            var root = await CreateFrameAsync(endpoint, RelativePath.Root, ct).ConfigureAwait(false);
-            if (root is null)
-            {
-                // 根目录失败会被当作端点级错误抛出；这里只是防御。
-                return;
-            }
+            _frameParents[string.Empty] = string.Empty;
 
-            _stack.Push(root);
+            // 根目录的失败要当端点级错误抛出，因此它的枚举留在第一次访问时同步完成：
+            // WalkAsync 里没有 try 兜住 BuildFrameAsync，异常会直接冒到 RunAsync。
+            _stack.Push(new Frame(RelativePath.Root, _scanner._options, _scanner._entryComparer));
 
             try
             {
@@ -761,27 +755,38 @@ public sealed class Scanner
                     ct.ThrowIfCancellationRequested();
 
                     var frame = _stack.Peek();
-                    frame.Enumerator ??= frame.Children.GetAsyncEnumerator(ct);
+
+                    // 目录的枚举是一次做完的：条目先全部进排序段，再按序吐出来。
+                    // 所以「第一次访问 Enumerator」就等于「枚举已经结束」，子项集合从此确定，
+                    // 可以安全地把它记进 checkpoint —— 哪怕紧接着就在某个子目录上被打断。
+                    if (!frame.Enumerated)
+                    {
+                        await BuildFrameAsync(endpoint, frame, ct).ConfigureAwait(false);
+                    }
+
+                    var enumerator = frame.Enumerator(ct);
 
                     bool moved;
+                    var failed = false;
                     try
                     {
-                        moved = await frame.Enumerator.MoveNextAsync().ConfigureAwait(false);
+                        moved = await enumerator.MoveNextAsync().ConfigureAwait(false);
                     }
                     catch (EndpointException ex)
                     {
                         // 枚举中途失败：只影响这个目录，其余部分继续扫描。
                         _state.OnDirectoryFailure(frame.Directory, ex.Kind);
                         moved = false;
+                        failed = true;
                     }
 
                     if (!moved)
                     {
-                        await PopFrameAsync(frame, ct).ConfigureAwait(false);
+                        await PopFrameAsync(frame, failed, ct).ConfigureAwait(false);
                         continue;
                     }
 
-                    var entry = frame.Enumerator.Current;
+                    var entry = enumerator.Current;
 
                     // 名称冲突：同一目录下比较键相同但原始名称不同。
                     // 名称冲突优先于一切判定，必须停止该路径的自动写入。
@@ -808,28 +813,20 @@ public sealed class Scanner
                     // 旧 epoch 已完成子树不重新枚举（T1.8 的 DoD「已完成子树不重复枚举」）：
                     // 目录项本身仍然写入（父目录的观察必须完整，计数也才对得上），
                     // 但不再枚举它的子树 —— 那些子项已经在旧段的索引里。
-                    if (_resumePlan is not null && _resumePlan.IsCompletedSubtree(entry.Path))
+                    if (_resumePlan is not null && _resumePlan.IsReusableSubtree(entry.Path))
                     {
                         await ReuseSubtreeAsync(entry, ct).ConfigureAwait(false);
+                        _state.OnDirectoryCompleted(entry.Path);
                         continue;
                     }
 
-                    var child = await CreateFrameAsync(endpoint, entry.Path, ct).ConfigureAwait(false);
-                    if (child is not null)
-                    {
-                        _stack.Push(child);
-                    }
+                    var child = new Frame(entry.Path, _scanner._options, _scanner._entryComparer);
+                    _frameParents[entry.Path.Value] = frame.Directory.Value;
+                    _stack.Push(child);
                 }
             }
             finally
             {
-                // 中断时栈上的帧就是「未完成目录」：必须在清理之前快照下来，
-                // 否则 checkpoint 里会丢掉 pending 帧（下一轮无法定位被中断的目录）。
-                if (_stack.Count > 0)
-                {
-                    CapturePendingFrames();
-                }
-
                 // 异常或取消时也必须清理排序段文件（帧的 Dispose 是幂等的）。
                 foreach (var frame in _stack)
                 {
@@ -838,10 +835,16 @@ public sealed class Scanner
             }
         }
 
-        /// <summary>把当前栈（根 → 栈顶）快照到 checkpoint 待写列表。</summary>
+        /// <summary>
+        /// 把当前栈（根 → 栈顶）快照到 checkpoint 待写列表。
+        ///
+        /// 最后两帧是「被打断的地方」：栈顶帧 = 被打断目录的最后一段祖先链，
+        /// 它后面再追加一帧表示「被打断的是它自己还没枚举完的子项」。
+        /// 续扫据此判断「被打断目录及其祖先本轮必须重走」（见 <see cref="ScanResumePlan.InterruptedChain"/>）。
+        /// </summary>
         private void CapturePendingFrames()
         {
-            var frames = new List<ScanCheckpointFrame>(_stack.Count);
+            var frames = new List<ScanCheckpointFrame>(_stack.Count + 1);
             var buffer = new List<Frame>(_stack.Count);
 
             foreach (var frame in _stack)
@@ -860,31 +863,11 @@ public sealed class Scanner
                 });
             }
 
+            // 被打断的就是栈顶这一层：追溯记录表示「它自己的子项没走完」。
+            var deepest = frames[^1];
+            frames.Add(deepest with { ProducedChildCount = 0 });
+
             _capturedFrames = frames;
-        }
-
-        /// <summary>
-        /// 记录一个「本轮没有观察到任何子项」的目录。
-        ///
-        /// 它的整棵子树本轮都是未知的：必须进入未完成目录清单，
-        /// 否则「跑完但目录失败」的 checkpoint 会缺项，下一轮无法定位要补扫的子树。
-        /// </summary>
-        private void RecordFailedDirectory(RelativePath directory)
-        {
-            foreach (var frame in _failedFrames)
-            {
-                if (string.Equals(frame.Directory, directory.Value, StringComparison.Ordinal))
-                {
-                    return;
-                }
-            }
-
-            _failedFrames.Add(new ScanCheckpointFrame
-            {
-                Directory = directory.Value,
-                DirectoryFileId = null,
-                ProducedChildCount = 0,
-            });
         }
 
         /// <summary>
@@ -929,18 +912,27 @@ public sealed class Scanner
         }
 
         /// <summary>
+        /// 登记一个即将被枚举的目录：让它在「已完成目录」清单里占住自己的前序位置。
+        /// 不登记就只能追加，而后序的出栈顺序会破坏前缀的递增性（见 <see cref="RunState"/>）。
+        /// </summary>
+        private void RegisterDirectory(RelativePath directory)
+        {
+            _state.RegisterDirectory(directory);
+        }
+
+        /// <summary>
         /// 让一个目录帧出栈：标记完成、按节奏写 checkpoint。
         ///
         /// 完成顺序必须是「该目录的全部子项与子树都已写入索引」之后，
         /// 因此 checkout 点在 MoveNext 返回 false 之后（前序遍历序里这一段的末尾）。
         /// </summary>
-        private async Task PopFrameAsync(Frame frame, CancellationToken ct)
+        private async Task PopFrameAsync(Frame frame, bool failed, CancellationToken ct)
         {
             await frame.DisposeAsync().ConfigureAwait(false);
             _stack.Pop();
 
-            _state.OnDirectoryCompleted(frame.Directory, _scanner._options.NameComparison);
-            _lastCompletedDirectory = frame.Directory.Value;
+            // 「完成」已在枚举结束时结算（见 BuildFrameAsync）；这里只结算「走完了这个目录」。
+            _state.OnDirectoryWalked();
 
             _directoriesSinceCheckpoint++;
 
@@ -958,6 +950,7 @@ public sealed class Scanner
         ///
         /// 顺序不能反：checkpoint 记录的条目数必须 <= 索引里实际存在的记录数，
         /// 否则续扫时「尺寸一致性」检查会把 checkpoint 判为不可信。
+        /// 「已完成目录数」也必须在写 checkpoint 之前就结算好（见 <see cref="RunState.OnDirectoryCompleted"/>）。
         /// </summary>
         private async Task CheckpointAsync(CancellationToken ct)
         {
@@ -979,7 +972,7 @@ public sealed class Scanner
                 _state.CompletedDirectories,
                 _scanner._options.MaxCompletedDirectoriesInCheckpoint);
 
-            var frames = _capturedFrames ?? new List<ScanCheckpointFrame>(_stack.Count + _failedFrames.Count);
+            var frames = _capturedFrames ?? new List<ScanCheckpointFrame>(_stack.Count);
 
             if (_capturedFrames is null)
             {
@@ -992,18 +985,13 @@ public sealed class Scanner
 
                 for (var i = buffer.Count - 1; i >= 0; i--)
                 {
-                    var frame = buffer[i];
                     frames.Add(new ScanCheckpointFrame
                     {
-                        Directory = frame.Directory.Value,
-                        DirectoryFileId = frame.DirectoryFileId,
-                        ProducedChildCount = frame.ProducedChildCount,
+                        Directory = buffer[i].Directory.Value,
+                        DirectoryFileId = buffer[i].DirectoryFileId,
+                        ProducedChildCount = buffer[i].ProducedChildCount,
                     });
                 }
-
-                // 本轮枚举失败的目录同样是「未完成目录」：整棵子树没有观察到，
-                // 续扫时必须补扫它们，否则索引会缺内容而扫描却自称跑完了。
-                frames.AddRange(_failedFrames);
             }
 
             var data = new ScanCheckpointData
@@ -1019,6 +1007,7 @@ public sealed class Scanner
                 LastCompletedDirectory = _lastCompletedDirectory,
                 CompletedDirectoryCount = _state.CompletedCount,
                 CompletedDirectoryPrefix = prefix,
+                Interrupted = true,
                 PendingFrames = frames,
                 FileCount = _state.FileCount,
                 DirectoryCount = _state.DirectoryCount,
@@ -1038,41 +1027,30 @@ public sealed class Scanner
         }
 
         /// <summary>
-        /// 收尾：把本轮的部分索引封存成「可续扫的部分尾」并写一份与之自洽的 checkpoint。
+        /// 本轮观察从哪个路径开始（旧索引里排在它之前的记录都必须原样保留）。
         ///
-        /// 用于「跑完但仍有失败目录」的扫描（T1.8 DoD）：本轮观察已经可信，但未完成的目录必须留待下一轮补扫，
-        /// 因此要留下非完成尾的索引 + checkpoint。绝不能写成完成尾：那会让下一轮误以为无内容可补。
+        /// 续扫时它是「被打断目录的父目录」（见 <see cref="ScanResumePlan.MergeBoundary"/>）。
+        /// 父目录本轮会被重写，它排在被中断目录之前，因此旧索引里那条目录项必须一起丢掉，
+        /// 否则同一条路径会出现两次、索引不再严格递增。
         /// </summary>
-        public async Task FinishResumableAsync(CancellationToken ct)
+        private IReadOnlyList<string> BuildMergeBoundary()
         {
-            if (_writer is null)
+            if (_resumePlan?.MergeBoundary is not { } boundary)
             {
-                return;
+                return [];
             }
 
-            await _writer.FlushAsync(ct).ConfigureAwait(false);
-            await _writer.SealPartialAsync(ScanIndexFormat.PartialStatusSealed, ct).ConfigureAwait(false);
-            _state.ObservedEntryCount = _writer.EntryCount;
-
-            _writer.Dispose();
-            _writer = null;
-
-            // 部分索引已经在磁盘上：checkpoint 必须指向它，否则下一轮读不到可续扫的段。
-            await WriteCheckpointAsync(ct).ConfigureAwait(false);
+            return [boundary.Value];
         }
 
         // ------------------------------------------------------------ 发布
 
         /// <summary>
-        /// 把本轮写到一半的索引封存，然后与续扫的旧段一起归并成最终索引。
+        /// 收尾：把本轮写到一半的索引封存，然后与续扫的旧段按前序序归并成最终索引。
         ///
         /// 归并是必要的：续扫时旧段是严格有序的、新段也是严格有序的，但两段拼接可能重叠
-        /// （被中断目录被整个重列），直接拼接会破坏前序遍历序。
-        /// 全新全量扫描也走同一条路径：归并器负责写完成尾并重新读取校验，
-        /// 这样「扫描器产出的索引」只有一个发布口径。
-        ///
-        /// 归并的输出必须先落到一个独立文件，再改名回 <see cref="_indexPath"/>：
-        /// 本轮的段自己也是输入之一，而归并器要求输入与输出不得重叠。
+        /// （被打断目录被重走、其父目录的目录项被重写），直接拼接会破坏前序遍历序。
+        /// 全新全量扫描不归并：原地把部分尾换成完成尾即可。
         /// </summary>
         private async Task PublishAsync(CancellationToken ct)
         {
@@ -1081,22 +1059,15 @@ public sealed class Scanner
             await _writer!.FlushAsync(ct).ConfigureAwait(false);
             await _writer.SealPartialAsync(ScanIndexFormat.PartialStatusSealed, ct).ConfigureAwait(false);
 
-            var segmentPaths = new List<string>(2);
-            if (_resumePlan is not null && File.Exists(_resumePlan.PreviousIndexPath))
-            {
-                // 被中断目录（及之后）的旧记录必须丢弃：那个目录本轮已经整个重列，
-                // 旧段里属于它（或排在它之后）的记录都是崩溃时的半成品。
-                // 这里流式裁切一遍（不物化），计数就是 DiscardedEntryCount。
-                var trimmed = await TrimPreviousSegmentAsync(ct).ConfigureAwait(false);
-                if (trimmed is not null)
-                {
-                    segmentPaths.Add(trimmed);
-                }
-            }
+            var previous = _resumePlan?.PreviousIndexPath;
+            var boundary = BuildMergeBoundary();
+            var canMerge = _resumePlan is not null
+                && previous is not null
+                && File.Exists(previous)
+                && boundary.Count > 0
+                && await ScanStreamMerge.IsPrefixOfAsync(previous, _indexPath, _scanner._options.NameComparison, ct).ConfigureAwait(false);
 
-            segmentPaths.Add(_indexPath);
-
-            if (segmentPaths.Count == 1)
+            if (!canMerge)
             {
                 // 只有本段：原地把部分尾换成完成尾，不需要归并。
                 var summary = await _writer.CompleteAsync(ct).ConfigureAwait(false);
@@ -1104,31 +1075,46 @@ public sealed class Scanner
                 _writer = null;
                 _state.ObservedEntryCount = summary.EntryCount;
                 _indexPublished = true;
+
+                if (previous is not null)
+                {
+                    // 旧的部分索引没有被合并进去：删掉它（本轮的结果已经是全量的，不需要它）。
+                    Scanner.SafeDelete(previous);
+                }
+
                 return;
             }
 
             _writer.Dispose();
             _writer = null;
 
+            // 归并的输出必须落到**另一个文件**：本轮段就是 _indexPath，而它此刻正被读游标打开着。
+            // 直接写回同一个文件在 Windows 上必然失败（写者与读者不能共享同一句柄），
+            // 也会把「边读边写」的中间状态暴露给读取端。写完再原子覆盖。
             var mergedPath = _indexPath + ".merged";
 
-            await ScanIndexSegmentMerger.MergeAsync(
-                segmentPaths,
+            var merge = new ScanStreamMerge(_scanner._options.NameComparison);
+            var entries = merge.MergeAsync(
+                [previous!],
+                _indexPath,
+                _resumePlan!.MergeBoundary!.Value,
+                ct);
+
+            var count = await ScanIndexStreamWriter.WriteCompletedAsync(
                 mergedPath,
                 _epoch.Id,
                 _epoch.EndpointId,
-                _scanner._options.MaxOpenRuns,
+                entries,
+                _scanner._options.NameComparison,
                 ct).ConfigureAwait(false);
 
-            // 归并器已经重新读取校验过：改名即发布。
             File.Move(mergedPath, _indexPath, overwrite: true);
 
+            DiscardedEntryCount += merge.DiscardedEntryCount;
+            _state.ObservedEntryCount = count;
+
             // 旧 epoch 的部分索引已经被合并进去：现在才能删掉它。
-            if (_resumePlan is not null)
-            {
-                Scanner.SafeDelete(_resumePlan.PreviousIndexPath);
-                Scanner.SafeDelete(_resumePlan.PreviousIndexPath + ".ckpt");
-            }
+            Scanner.SafeDelete(previous!);
 
             _indexPublished = true;
         }
@@ -1156,11 +1142,19 @@ public sealed class Scanner
         // ------------------------------------------------------------ 建帧
 
         /// <summary>
-        /// 建立一个目录帧：枚举 → 过滤 → 有界排序。
+        /// 填充一个目录帧：枚举 → 过滤 → 有界排序。
+        ///
+        /// 「枚举结束」是 checkpoint 的语义边界：只有枚举完的目录才敢写进「已完成目录」，
+        /// 因为复用它的前提是「它的子项集合不会再变」。所以这里在枚举结束后立刻标记
+        /// <see cref="Frame.Enumerated"/>，而把子树遍历留给调用方。
         /// 失败时按错误分类处理：根目录或端点不可用直接抛端点级错误，子目录失败只标记不完整。
         /// </summary>
-        private async Task<Frame?> CreateFrameAsync(IFileSystemEndpoint endpoint, RelativePath directory, CancellationToken ct)
+        private async Task BuildFrameAsync(IFileSystemEndpoint endpoint, Frame frame, CancellationToken ct)
         {
+            var directory = frame.Directory;
+
+            RegisterDirectory(directory);
+
             var sorter = new DirectoryChildSorter(_scanner._options, _scanner._entryComparer);
 
             try
@@ -1214,7 +1208,6 @@ public sealed class Scanner
 
                 var wrapped = EndpointErrors.Wrap(ex, directory);
                 _state.OnDirectoryFailure(directory, wrapped.Kind);
-                RecordFailedDirectory(directory);
 
                 // 根目录失败或端点整体不可用 → 端点级错误。
                 // 绝不能把远端当成空目录（阶段 0 实验五：断线时报 Win32 53 而不是 2/3）。
@@ -1222,11 +1215,25 @@ public sealed class Scanner
                 {
                     throw wrapped;
                 }
-                return null;
+
+                frame.Enumerated = true;
+                frame.Children = null;
+                return;
             }
 
+            _lastEnumerated = directory.Value;
+
             var children = await sorter.CompleteAsync(ct).ConfigureAwait(false);
-            return new Frame(directory, children, sorter, directoryFileId: null);
+
+            frame.Children = children;
+            frame.Enumerated = true;
+
+            // 枚举结束 = 这个目录的子项集合已经确定。checkpoint 的「已完成目录」就是按这个定义，
+            // 因此必须在这里结算，而不是等子树走完再结算：
+            // 子树里任何一层被打断，本轮都还没走到出栈，那样 checkpoint 会声称「一个目录都没完成」，
+            // 续扫时便无从复用任何已完成的工作（断点等于白留）。
+            _state.OnDirectoryCompleted(directory);
+            _lastCompletedDirectory = directory.Value;
         }
 
         /// <summary>
@@ -1291,28 +1298,25 @@ public sealed class Scanner
     /// <summary>一个目录帧：已排序的子项流 + 对外部排序段的持有。</summary>
     private sealed class Frame : IAsyncDisposable
     {
-        public Frame(
-            RelativePath directory,
-            IAsyncEnumerable<ScanEntry> children,
-            DirectoryChildSorter sorter,
-            string? directoryFileId)
+        private readonly DirectoryChildSorter _sorter;
+        private IAsyncEnumerator<ScanEntry>? _enumerator;
+
+        public Frame(RelativePath directory, ScanOptions options, IComparer<ScanEntry> entryComparer)
         {
             Directory = directory;
-            Children = children;
-            Sorter = sorter;
-            DirectoryFileId = directoryFileId;
+            _sorter = new DirectoryChildSorter(options, entryComparer);
         }
 
         public RelativePath Directory { get; }
 
-        public IAsyncEnumerable<ScanEntry> Children { get; }
-
-        public DirectoryChildSorter Sorter { get; }
+        /// <summary>枚举完成之后的子项流（未完成或失败时为 null）。</summary>
+        public IAsyncEnumerable<ScanEntry>? Children { get; set; }
 
         /// <summary>目录的端点文件身份（取该目录第一个子项的 fileId；端点不提供时为 null）。</summary>
-        public string? DirectoryFileId { get; }
+        public string? DirectoryFileId { get; set; }
 
-        public IAsyncEnumerator<ScanEntry>? Enumerator { get; set; }
+        /// <summary>本目录的枚举已经结束（它仍会留在栈上继续遍历子树）。</summary>
+        public bool Enumerated { get; set; }
 
         /// <summary>上一个条目的名称（用于名称冲突检测）。</summary>
         public string? PreviousName { get; set; }
@@ -1320,15 +1324,27 @@ public sealed class Scanner
         /// <summary>本目录已经产出（并已写入索引）的直接子项数。</summary>
         public int ProducedChildCount { get; set; }
 
+        /// <summary>取子项迭代器：只在枚举完成之后可用（失败目录没有子项）。</summary>
+        public IAsyncEnumerator<ScanEntry> Enumerator(CancellationToken ct)
+        {
+            return _enumerator ??= (Children ?? Empty()).GetAsyncEnumerator(ct);
+        }
+
         public async ValueTask DisposeAsync()
         {
-            if (Enumerator is not null)
+            if (_enumerator is not null)
             {
-                await Enumerator.DisposeAsync().ConfigureAwait(false);
-                Enumerator = null;
+                await _enumerator.DisposeAsync().ConfigureAwait(false);
+                _enumerator = null;
             }
 
-            Sorter.Dispose();
+            _sorter.Dispose();
+        }
+
+        private static async IAsyncEnumerable<ScanEntry> Empty()
+        {
+            await Task.CompletedTask.ConfigureAwait(false);
+            yield break;
         }
     }
 
