@@ -107,7 +107,7 @@ public static class ScanMemoryCommand
         {
             if (create)
             {
-                var created = CreateTree(fullRoot, target, dirs, deepDepth, largeFiles, largeSizeMb, output);
+                var created = SyntheticTree.Create(fullRoot, target, dirs, deepDepth, largeFiles, largeSizeMb, output);
                 output.WriteLine($"已生成 {created} 个小文件（目录 {dirs} 个，深层目录 {deepDepth} 层，大文件 {largeFiles} 个 × {largeSizeMb} MB）");
             }
 
@@ -142,61 +142,6 @@ public static class ScanMemoryCommand
         File.WriteAllText(outputPath, markdown, new UTF8Encoding(false));
         output.WriteLine($"报告已写入: {Path.GetFullPath(outputPath)}");
         return 0;
-    }
-
-    // ---------------------------------------------------------------- 合成树
-
-    private static long CreateTree(
-        string root,
-        long fileCount,
-        int dirs,
-        int deepDepth,
-        int largeFiles,
-        int largeSizeMb,
-        TextWriter output)
-    {
-        var small = new byte[4096];
-        Array.Fill(small, (byte)'x');
-
-        var created = 0L;
-        var perDir = Math.Max(1, fileCount / Math.Max(1, dirs));
-
-        for (var d = 0; d < dirs; d++)
-        {
-            var dir = Path.Combine(root, $"d{d:D4}");
-            Directory.CreateDirectory(dir);
-
-            for (var f = 0; f < perDir && created < fileCount; f++)
-            {
-                File.WriteAllBytes(Path.Combine(dir, $"f{f:D6}.bin"), small);
-                created++;
-            }
-        }
-
-        // 深层目录：验证递归枚举不会把整棵树压进内存。
-        var deep = root;
-        for (var level = 0; level < deepDepth; level++)
-        {
-            deep = Path.Combine(deep, $"level{level:D3}");
-            Directory.CreateDirectory(deep);
-            File.WriteAllBytes(Path.Combine(deep, "leaf.bin"), small);
-            created++;
-        }
-
-        // 若干大文件：验证哈希过程不会整文件进内存。
-        for (var i = 0; i < largeFiles; i++)
-        {
-            var path = Path.Combine(root, $"large{i}.bin");
-            using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.SequentialScan);
-            var block = new byte[1024 * 1024];
-            Array.Fill(block, (byte)'z');
-            for (var m = 0; m < largeSizeMb; m++)
-            {
-                stream.Write(block);
-            }
-        }
-
-        return created;
     }
 
     // ---------------------------------------------------------------- 流式扫描

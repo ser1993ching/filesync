@@ -81,6 +81,13 @@ internal sealed class DirectoryChildSorter : IDisposable
     {
         _buffer.Sort(_comparer);
 
+        // 溢写目录可能还不存在。
+        // 扫描器会在开扫前建好溢写目录，但**执行器**的基线变更外部排序不会
+        // （它的溢写目录是计划文件旁边的临时目录，用完即删）。
+        // 少了这一步：变更条目数一旦超过内存阈值，就会以 DirectoryNotFoundException 失败
+        // （T1.12 低内存验收在 1 千文件规模的同步作业上实测暴露）。
+        Directory.CreateDirectory(_options.SpillDirectory);
+
         var path = NextRunPath();
         await ScanRunFile.WriteAsync(path, _buffer, ct).ConfigureAwait(false);
         _runFiles.Add(path);

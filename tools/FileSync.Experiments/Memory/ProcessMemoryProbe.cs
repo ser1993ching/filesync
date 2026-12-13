@@ -1,0 +1,250 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace FileSync.Experiments.Memory;
+
+/// <summary>
+/// 一个采样点的进程内存指标（六口径）。
+///
+/// 口径定义（与 docs/v3-测试策略与可靠性验收.md §4、docs/v3-低内存存储与扫描架构.md §5 一致）：
+/// <list type="bullet">
+/// <item><see cref="ManagedHeapBytes"/>：托管堆当前占用（GC.GetTotalMemory(false)，含未回收垃圾）。
+/// 另有 <see cref="LiveManagedHeapBytes"/> 是强制完整 GC 后的存活量。</item>
+/// <item><see cref="WorkingSetBytes"/>：进程工作集（驻留物理内存，含托管堆、原生堆、映射文件、驱动页）。</item>
+/// <item><see cref="PrivateBytesBytes"/>：进程私有提交（Private Bytes / Commit Charge）。</item>
+/// <item><see cref="NonManagedPrivateBytes"/>：**非托管私有内存**（派生口径）=
+/// <see cref="PrivateBytesBytes"/> − <see cref="GcTotalCommittedBytes"/>，
+/// 覆盖原生堆、线程栈、JIT 代码页、映射文件等一切非托管占用。</item>
+/// <item><see cref="HandleCount"/> / <see cref="ThreadCount"/>：句柄数与线程数（线程栈不在 Working Set 统计口径里，
+/// 但会体现在 Private Bytes 上）。</item>
+/// <item><see cref="TotalAllocatedBytes"/> / <see cref="TotalPauseDuration"/>：累计托管分配量与 GC 暂停总时长。</item>
+/// </list>
+/// </summary>
+/// <param name="Timestamp">采样时刻。</param>
+/// <param name="ManagedHeapBytes">托管堆当前占用（含未回收垃圾）。</param>
+/// <param name="LiveManagedHeapBytes">强制完整 GC 后的存活托管堆；未做强制 GC 的采样点为 -1。</param>
+/// <param name="WorkingSetBytes">进程工作集字节数。</param>
+/// <param name="PeakWorkingSetBytes">进程工作集峰值（由系统维护，比采样更准）。</param>
+/// <param name="PrivateBytesBytes">进程私有提交字节数。</param>
+/// <param name="NonManagedPrivateBytes">非托管私有内存（私有提交 − GC 已提交）。</param>
+/// <param name="GcTotalCommittedBytes">GC 已提交字节数（GCMemoryInfo）。</param>
+/// <param name="GcHeapSizeBytes">GC 堆大小（GCMemoryInfo）。</param>
+/// <param name="NativeHeapCount">进程内原生堆个数。</param>
+/// <param name="HandleCount">句柄数。</param>
+/// <param name="ThreadCount">线程数。</param>
+/// <param name="TotalAllocatedBytes">进程启动以来的累计托管分配字节数。</param>
+/// <param name="TotalPauseDuration">进程启动以来的 GC 累计暂停时长。</param>
+/// <param name="Gen0Collections">Gen0 回收次数。</param>
+/// <param name="Gen1Collections">Gen1 回收次数。</param>
+/// <param name="Gen2Collections">Gen2 回收次数。</param>
+public sealed record ProcessMemorySample(
+    DateTimeOffset Timestamp,
+    long ManagedHeapBytes,
+    long LiveManagedHeapBytes,
+    long WorkingSetBytes,
+    long PeakWorkingSetBytes,
+    long PrivateBytesBytes,
+    long NonManagedPrivateBytes,
+    long GcTotalCommittedBytes,
+    long GcHeapSizeBytes,
+    int NativeHeapCount,
+    int HandleCount,
+    int ThreadCount,
+    long TotalAllocatedBytes,
+    TimeSpan TotalPauseDuration,
+    int Gen0Collections,
+    int Gen1Collections,
+    int Gen2Collections);
+
+/// <summary>
+/// 进程内存采样器。
+///
+/// **为什么单独起进程测**：验收口径是「引擎稳态 &lt; 40 MB、普通同步峰值 &lt; 50 MB」。
+/// 如果在测试宿主（testhost）里测，测试框架本身就占几十 MB，测出来的数字没法归因到引擎。
+/// 因此测量作业跑在**独立进程**里，进程里除了引擎没有别的东西。
+///
+/// 采样用后台定时器按固定间隔取点；峰值另外用系统的 PeakWorkingSetSize 交叉验证
+/// （系统峰值不会因为采样间隔而漏掉尖峰）。
+/// </summary>
+public sealed class ProcessMemorySampler : IDisposable
+{
+    private readonly Process _process;
+    private readonly System.Threading.Timer _timer;
+    private readonly List<ProcessMemorySample> _samples = [];
+    private readonly Lock _gate = new();
+    private bool _disposed;
+
+    /// <summary>采样间隔（毫秒）。</summary>
+    public int IntervalMilliseconds { get; }
+
+    public ProcessMemorySampler(int intervalMilliseconds = 100)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(intervalMilliseconds, 10);
+
+        IntervalMilliseconds = intervalMilliseconds;
+        _process = Process.GetCurrentProcess();
+        _timer = new Timer(
+            _ => SafeSample(),
+            state: null,
+            TimeSpan.FromMilliseconds(intervalMilliseconds),
+            TimeSpan.FromMilliseconds(intervalMilliseconds));
+    }
+
+    /// <summary>已采集的样本（按时间顺序）。</summary>
+    public IReadOnlyList<ProcessMemorySample> Samples
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _samples.ToArray();
+            }
+        }
+    }
+
+    /// <summary>取一个即时样本（不强制 GC）。</summary>
+    public ProcessMemorySample Sample()
+    {
+        _process.Refresh();
+        var info = ProcessMemoryProbe.GetProcessMemoryInfo();
+        var gc = GC.GetGCMemoryInfo();
+        var privateBytes = (long)info.PagefileUsage;
+
+        return new ProcessMemorySample(
+            DateTimeOffset.UtcNow,
+            GC.GetTotalMemory(forceFullCollection: false),
+            -1,
+            (long)info.WorkingSetSize,
+            (long)info.PeakWorkingSetSize,
+            privateBytes,
+            Math.Max(0, privateBytes - gc.TotalCommittedBytes),
+            gc.TotalCommittedBytes,
+            gc.HeapSizeBytes,
+            NativeHeapProbe.GetNativeHeapCount(),
+            _process.HandleCount,
+            _process.Threads.Count,
+            GC.GetTotalAllocatedBytes(precise: false),
+            GC.GetTotalPauseDuration(),
+            GC.CollectionCount(0),
+            GC.CollectionCount(1),
+            GC.CollectionCount(2));
+    }
+
+    /// <summary>强制一次完整 GC 后的存活托管堆（真实常驻量口径）。</summary>
+    public static long MeasureLiveManagedHeap()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+        return GC.GetTotalMemory(forceFullCollection: false);
+    }
+
+    private void SafeSample()
+    {
+        try
+        {
+            var sample = Sample();
+
+            lock (_gate)
+            {
+                _samples.Add(sample);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+                                      or System.ComponentModel.Win32Exception
+                                      or DllNotFoundException
+                                      or EntryPointNotFoundException)
+        {
+            // 采样失败绝不能让测量进程崩掉：丢一个采样点比整个作业失败强。
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _timer.Dispose();
+        _process.Dispose();
+    }
+}
+
+/// <summary>
+/// <c>GetProcessMemoryInfo</c> 的薄封装（psapi.dll）。
+/// </summary>
+public static class ProcessMemoryProbe
+{
+    /// <summary>PROCESS_MEMORY_COUNTERS_EX。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ProcessMemoryCountersEx
+    {
+        public uint Cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize;
+        public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage;
+        public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage;
+        public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage;
+        public UIntPtr PeakPagefileUsage;
+        public UIntPtr PrivateUsage;
+    }
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessMemoryInfo(
+        IntPtr process,
+        ref ProcessMemoryCountersEx counters,
+        uint size);
+
+    /// <summary>取本进程的内存计数。</summary>
+    public static ProcessMemoryCountersEx GetProcessMemoryInfo()
+    {
+        var counters = new ProcessMemoryCountersEx
+        {
+            Cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>(),
+        };
+
+        if (!GetProcessMemoryInfo(Process.GetCurrentProcess().Handle, ref counters, counters.Cb))
+        {
+            throw new InvalidOperationException(
+                $"GetProcessMemoryInfo 失败，Win32 错误码 {Marshal.GetLastWin32Error()}。");
+        }
+
+        return counters;
+    }
+}
+
+/// <summary>
+/// 原生堆（native heap）探测。
+///
+/// 口径说明（很重要，别被误读）：
+/// <list type="bullet">
+/// <item>本机（Windows 11 Insider build 26300）上 <c>HeapSize</c> 会触发 0xC0000005 访问冲突，
+/// 因此**逐堆已提交字节数无法直接测量**（复现：任意有效堆句柄 + <c>HeapSize(h, 0, NULL)</c>）。</item>
+/// <item>可用的替代口径：<c>GetProcessHeaps</c> 给出进程内原生堆的**个数**（可用），
+/// 而「原生占用」用派生口径给出：<c>私有提交 − GC 已提交</c>（见 <see cref="ProcessMemorySample.NonManagedPrivateBytes"/>），
+/// 它覆盖原生堆 + 线程栈 + JIT 代码页 + 映射文件。</item>
+/// <item>报告里会写明这一条限制，不拿派生口径冒充「逐堆原生堆大小」。</item>
+/// </list>
+/// </summary>
+public static class NativeHeapProbe
+{
+    private const int MaxHeaps = 512;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetProcessHeaps(uint processHeapCount, [Out] IntPtr[] processHeaps);
+
+    /// <summary>进程内的原生堆个数（诊断用）。</summary>
+    public static int GetNativeHeapCount()
+    {
+        var heaps = new IntPtr[MaxHeaps];
+
+        return (int)GetProcessHeaps((uint)MaxHeaps, heaps);
+    }
+}

@@ -1,3 +1,5 @@
+using FileSync.Experiments.Memory;
+
 namespace FileSync.Experiments;
 
 /// <summary>
@@ -22,6 +24,8 @@ public static class Program
             "smb-fault" => await SmbFaultCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "scan-memory" => ScanMemoryCommand.Run(rest, Console.Out),
             "scan" => await ProductionScanCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-acceptance" => await MemoryAcceptanceCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-acceptance-worker" => await MemoryAcceptanceCommand.RunWorkerAsync(rest, Console.Out).ConfigureAwait(false),
             "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
             "commit-recovery" => await CommitRecoveryCommand.Run(rest, Console.Out).ConfigureAwait(false),
@@ -57,6 +61,8 @@ public static class Program
         writer.WriteLine("  smb-fault --unc-server <主机> --unc-share <共享>  SMB 断线/重连/权限变化/凭据失效");
         writer.WriteLine("  scan-memory --root <目录> --files <N[,N...]>     大规模流式扫描与内存曲线");
         writer.WriteLine("  scan --root <目录> [--state <目录>]            用产品扫描器复测内存曲线");
+        writer.WriteLine("  memory-acceptance --root <目录> --files <N[,N...]>   低内存验收（独立进程测量引擎）");
+        writer.WriteLine("  memory-acceptance-worker --spec <文件>           低内存验收的测量进程（由父进程派发）");
         writer.WriteLine("  commit-recovery --root <目录> [--mode atomic|degraded]  提交协议崩溃注入与恢复");
         writer.WriteLine("  journal --root <路径> [--out <文件>]  Journal 半写与崩溃恢复");
     }

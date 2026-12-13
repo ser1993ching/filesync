@@ -1968,6 +1968,79 @@ public sealed class ExecutorTests
     private static ContentFingerprint Fingerprint(byte[] content) =>
         ContentFingerprint.Full(Convert.ToHexString(SHA256.HashData(content)), content.Length);
 
+    [Fact]
+    public async Task Execute_基线变更条目超过内存阈值_外部排序段正常落盘且基线推进()
+    {
+        // 回归（T1.12 低内存验收在 1 千文件规模的同步作业上实测暴露）：
+        // 基线变更走的是有界外部排序，条目数超过 MaxBaseChangeEntriesInMemory（1024）时
+        // 要写溢写段文件；而溢写目录此前**没有被创建**，
+        // 于是任何变更量超过 1024 的真实同步都会以 DirectoryNotFoundException 失败。
+        const int Count = 1100;
+
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var content = "x"u8.ToArray();
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint { IsFlushReliable = true };
+        var journal = new RecordingStateStore();
+        var epoch = Guid.NewGuid();
+
+        var items = new List<SyncPlanItem>(Count);
+
+        for (var index = 0; index < Count; index++)
+        {
+            var name = $"f{index:D5}.txt";
+            source.AddFile(name, content);
+
+            items.Add(new SyncPlanItem
+            {
+                OperationId = $"op-spill-{index:D5}",
+                TaskId = "task-1",
+                ScanEpochId = epoch,
+                Action = SyncAction.Copy,
+                Direction = PlanDirection.ToB,
+                RelativePath = RelativePath.Parse(name),
+                ExpectedSourceFingerprint = Fingerprint(content),
+                ExpectedLength = content.Length,
+                TargetExpectedToExist = false,
+            });
+        }
+
+        try
+        {
+            await WritePlanAsync(planPath, items);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(Count, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(summary.BaseAdvanced);
+
+            var entries = new List<FileSync.Abstractions.Scans.ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Equal(Count, entries.Count);
+
+            // 溢写目录用完即删：不能在工作目录里留下残骸。
+            Assert.False(Directory.Exists(planPath + ".base-changes.spill"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            foreach (var candidate in new[] { basePath, basePath + ".tmp" })
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+        }
+    }
+
     private static SyncTask CreateTask(FakeEndpoint source, FakeEndpoint target) => new()
     {
         TaskId = "task-1",

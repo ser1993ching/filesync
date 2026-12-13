@@ -22,6 +22,8 @@
     <ProjectReference Include="..\..\src\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Storage\FileSync.Storage.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Ui\FileSync.Ui.csproj" />
+    <!-- 低内存验收的测量探针（tools/FileSync.Experiments）：进程内存六口径采样器。 -->
+    <ProjectReference Include="..\..\tools\FileSync.Experiments\FileSync.Experiments.csproj" />
   </ItemGroup>
 
   <!-- 崩溃注入工作进程：只参与构建，不被本工程引用（它跑在独立进程里被强杀）。 -->
