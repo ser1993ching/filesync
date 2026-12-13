@@ -72,16 +72,30 @@ public sealed class ProcessMemorySampler : IDisposable
     private readonly System.Threading.Timer _timer;
     private readonly List<ProcessMemorySample> _samples = [];
     private readonly Lock _gate = new();
+    private int _sampleCounter;
+    private int _lastThreadCount;
     private bool _disposed;
 
     /// <summary>采样间隔（毫秒）。</summary>
     public int IntervalMilliseconds { get; }
 
-    public ProcessMemorySampler(int intervalMilliseconds = 100)
+    /// <summary>
+    /// 线程数每隔多少个采样点刷新一次。
+    ///
+    /// 读线程数要走 <c>Process.Threads</c>，它内部要枚举**全系统**的进程信息，
+    /// 每次都会申请一块不小的原生缓冲区；采样太频繁时这块缓冲区会把进程自身的
+    /// 私有提交顶上去（实测约 5 MB），那就是**量具自己把被测量抬高了**。
+    /// 线程数变化很慢，按秒刷新足够。
+    /// </summary>
+    public int ThreadSampleEvery { get; }
+
+    public ProcessMemorySampler(int intervalMilliseconds = 100, int threadSampleEvery = 10)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(intervalMilliseconds, 10);
+        ArgumentOutOfRangeException.ThrowIfLessThan(threadSampleEvery, 1);
 
         IntervalMilliseconds = intervalMilliseconds;
+        ThreadSampleEvery = threadSampleEvery;
         _process = Process.GetCurrentProcess();
         _timer = new Timer(
             _ => SafeSample(),
@@ -110,6 +124,13 @@ public sealed class ProcessMemorySampler : IDisposable
         var gc = GC.GetGCMemoryInfo();
         var privateBytes = (long)info.PagefileUsage;
 
+        // 线程数按固定节流刷新（见 <see cref="ThreadSampleEvery"/>）；第一次一定采。
+        var counter = Interlocked.Increment(ref _sampleCounter);
+        if (counter == 1 || counter % ThreadSampleEvery == 0)
+        {
+            _lastThreadCount = _process.Threads.Count;
+        }
+
         return new ProcessMemorySample(
             DateTimeOffset.UtcNow,
             GC.GetTotalMemory(forceFullCollection: false),
@@ -122,7 +143,7 @@ public sealed class ProcessMemorySampler : IDisposable
             gc.HeapSizeBytes,
             NativeHeapProbe.GetNativeHeapCount(),
             _process.HandleCount,
-            _process.Threads.Count,
+            _lastThreadCount,
             GC.GetTotalAllocatedBytes(precise: false),
             GC.GetTotalPauseDuration(),
             GC.CollectionCount(0),
@@ -144,11 +165,11 @@ public sealed class ProcessMemorySampler : IDisposable
     {
         try
         {
-            var sample = Sample();
-
+            // 采样与入列在同一把锁里：否则两次回调重叠时，
+            // 列表顺序会和时间戳顺序不一致（时间戳是在采样时取的）。
             lock (_gate)
             {
-                _samples.Add(sample);
+                _samples.Add(Sample());
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException

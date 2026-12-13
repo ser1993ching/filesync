@@ -86,3 +86,13 @@ dotnet run --project tools/FileSync.Experiments -c Release -- scan-memory --root
 
 环境：Windows + Git Bash；bash 命令按 `rtk` 习惯写（`rtk git …`、`rtk dotnet build …`），
 需要原始输出时加 `RTK_DISABLED=1`。
+
+## 8. 临时数据约定（work-*/）
+
+- 实验测量目录一律建在仓库根的 `work-*/` 下（已被 `.gitignore` 忽略）：例如 `work-t1.12-final/`、
+  `work-scan-10k/`。**只删自己这次建的 `work-*`，不碰别人的、不碰 `tests/…/Fixtures/`。**
+- **`work-*/` 测量数据在任务收口时清掉**：报告落库（`docs/experiments/`）之后立即删，
+  10 万文件级别的数据集 + 1 GB 大文件能占几十 GB。
+  删除前先 `ls -la <path>` 确认里面确实是测量数据（见全局 `AGENTS.md` 的删除规则）。
+- 报告必须**自带全部关键数字**：不能出现「结论在已删除的临时目录里」的情况。
+- 临时探针程序（.NET 单文件工程之类）也放 `work-*/`，任务结束一并清掉。
