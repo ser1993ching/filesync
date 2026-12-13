@@ -323,15 +323,32 @@ public static class ScanIndexSegmentMerger
         /// <summary>
         /// 返回记录区起始偏移。段文件与扫描索引同一格式，头部长度由端点标识长度决定；
         /// 可续扫段还多一个可续扫头。
+        ///
+        /// 归并是公开 API，输入段必须两种都接受：
+        /// <list type="bullet">
+        /// <item>写入器产出的索引（带 v1 头、可选 v2 可续扫头与结束尾）；</item>
+        /// <item>外部排序产生的**裸记录段**（<c>ScanRunFile</c>：只有长度前缀 + 记录，没有任何文件头）。
+        /// 裸段的第一个字节就是记录长度，不可能与 <see cref="ScanIndexFormat.FileMagic"/> 相同，
+        /// 因此按魔数探测即可区分，不需要额外的格式标志。</item>
+        /// </list>
         /// </summary>
         private static long ReadHeaderLength(FileStream stream)
         {
-            var header = new byte[ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int)];
+            var fixedPartLength = ScanIndexFormat.FileMagic.Length + sizeof(int) + 16 + sizeof(long) + sizeof(int);
+
+            // 短于固定头的文件不可能是带头的索引：当作裸记录段（空段也是合法输入）。
+            if (stream.Length < fixedPartLength)
+            {
+                return 0;
+            }
+
+            var header = new byte[fixedPartLength];
             stream.ReadExactly(header);
 
             if (!header.AsSpan(0, ScanIndexFormat.FileMagic.Length).SequenceEqual(ScanIndexFormat.FileMagic))
             {
-                throw new InvalidDataException("归并输入段不是扫描索引。");
+                // 没有文件头：裸记录段从偏移 0 开始。
+                return 0;
             }
 
             var version = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(ScanIndexFormat.FileMagic.Length));

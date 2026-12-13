@@ -11,27 +11,36 @@ namespace FileSync.Engine.Scan;
 /// 「已完成目录」只保留一段由 <see cref="ScanOptions.MaxCompletedDirectoriesInCheckpoint"/>
 /// 限定的前缀，不随文件数增长。
 ///
+/// 已完成目录清单必须是**前序遍历序**，因为续扫靠它判定「哪一段已经被旧索引连续覆盖」。
+/// 目录的**枚举起点**天然就是前序的（DFS 按前序进入每个目录），所以清单在登记时就已有序；
+/// 这里只在原地把槽位标成已结算，绝不重排 —— 重排会把清单变成「已完成目录的集合」，
+/// 而续扫要的是一段**连续前缀**：中间只要缺一个目录，它之后的条目就不能整段复用。
+/// 因此对外只暴露「从头开始连续结算的最长一段」（见 <see cref="CompletedDirectories"/>）。
+/// 内存只与 <see cref="ScanOptions.MaxCompletedDirectoriesInCheckpoint"/> 有关，与文件数无关。
+///
 /// 续扫时被复用的子树不再重新枚举（T1.8「已完成子树不重复枚举」）：
 /// 它们的条目已经在旧 epoch 的索引里、也已经在最终的归并索引里，
 /// 但**没有**经过本轮的 <see cref="OnEntry"/>。为了让
 /// <see cref="EntryCount"/>/<see cref="FileCount"/> 依然代表整棵树的观察总数，
-/// 复用子树在发现时由调用方把它的旧计数累进基数（<see cref="OnReusedSubtree"/>）。
+/// 复用子树由 <see cref="OnReusedSubtree"/> 一次性累进基数。
 /// </summary>
 internal sealed class RunState
 {
     private readonly ScanResumePlan? _resumePlan;
     private readonly int _prefixCapacity;
-    private readonly List<string> _completedDirectories = [];
+    private readonly StringComparison _comparison;
+    private readonly List<CompletedSlot> _completed = [];
     private readonly List<string> _failedDirectories = [];
     private readonly List<string> _conflictedPaths = [];
     private readonly List<string> _skippedPaths = [];
 
-    public RunState(ScanResumePlan? resumePlan, int prefixCapacity)
+    public RunState(ScanResumePlan? resumePlan, int prefixCapacity, StringComparison comparison)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(prefixCapacity, 1);
 
         _resumePlan = resumePlan;
         _prefixCapacity = prefixCapacity;
+        _comparison = comparison;
 
         if (resumePlan is null)
         {
@@ -72,10 +81,15 @@ internal sealed class RunState
 
         CompletedCount = resumePlan.CompletedDirectoryCount;
 
-        // 旧前缀已经是「已完成」的：续写时继续往后追加（保持前缀连续）。
+        // 旧前缀已经是「已完成」的：占用清单开头，本轮续写时追加在它们之后（保持前缀连续）。
         foreach (var item in resumePlan.CompletedPrefix)
         {
-            _completedDirectories.Add(item);
+            if (_completed.Count >= _prefixCapacity)
+            {
+                break;
+            }
+
+            _completed.Add(new CompletedSlot { Path = item, IsComplete = true });
         }
     }
 
@@ -110,7 +124,26 @@ internal sealed class RunState
     public IReadOnlyList<string> SkippedPaths => _skippedPaths;
 
     /// <summary>已完成目录的有界前缀（按前序遍历序追加）。</summary>
-    public IReadOnlyList<string> CompletedDirectories => _completedDirectories;
+    public IReadOnlyList<string> CompletedDirectories
+    {
+        get
+        {
+            var paths = new List<string>(_completed.Count);
+            foreach (var slot in _completed)
+            {
+                // 遇到第一个未结算就停：清单的值在于「连续覆盖」，被截断的一段之后
+                // 即使有零散完成的目录也不能复用（旧索引里那一段并不完整）。
+                if (!slot.IsComplete)
+                {
+                    break;
+                }
+
+                paths.Add(slot.Path);
+            }
+
+            return paths;
+        }
+    }
 
     /// <summary>已完成目录总数（含被前缀容量截断掉的）。</summary>
     public int CompletedCount { get; private set; }
@@ -133,6 +166,23 @@ internal sealed class RunState
     /// <summary>某个目录是否是旧 epoch 里被中断的那个（必须整个重列）。</summary>
     public bool IsInterruptedDirectory(RelativePath directory) =>
         _resumePlan?.InterruptedDirectory is { } interrupted && interrupted == directory;
+
+    /// <summary>
+    /// 登记一个即将被枚举的目录（入栈时调用）。
+    ///
+    /// 登记是「已完成清单保持前序序」的前提：没有登记就出栈的目录只能追加到末尾，
+    /// 而后序的出栈顺序会让清单变成 <c>[a/b, a]</c> 这种非递增序列。
+    /// 前缀容量满之后不再登记：清单本来就不允许随目录数增长。
+    /// </summary>
+    public void RegisterDirectory(RelativePath directory)
+    {
+        if (_completed.Count >= _prefixCapacity)
+        {
+            return;
+        }
+
+        _completed.Add(new CompletedSlot { Path = directory.Value, IsComplete = false });
+    }
 
     /// <summary>
     /// 记录「整体跳过了旧 epoch 的已完成子树」：目录项本身已经写入并计过数，
@@ -168,40 +218,44 @@ internal sealed class RunState
     /// <summary>
     /// 一个目录的全部子项与子树都已写入索引。
     ///
-    /// 已完成目录清单必须是**前序遍历序**（续扫靠它判定「哪段子树连续覆盖」），
-    /// 但出栈顺序是**后序**（子目录先出栈、父目录后出栈）。
-    /// 因此这里按路径序插到正确位置，而不是简单追加：否则前缀会变成
-    /// <c>[a/b, a, ]</c> 这种后序串，续扫时会被判成「前缀不有序」而整轮重扫。
+    /// 目录**枚举成功**就算完成：子树里某个孙目录读不到不影响「本目录已经看过」，
+    /// 那个孙目录自己会进入未完成目录清单。这样中断时
+    /// 「已完成目录数」才如实反映进度，checkpoint 也才有值得续扫的意义。
+    ///
+    /// 结算后冒泡：把完成标记往前推到第一个尚未结算的位置，
+    /// 使清单始终保持前序遍历序（见类型注释）。
     /// </summary>
-    public void OnDirectoryCompleted(RelativePath directory, StringComparison comparison)
+    public void OnDirectoryCompleted(RelativePath directory)
     {
         CompletedCount++;
-        RewalkedDirectoryCount++;
 
-        // 内存里的前缀也必须是有界的（与 checkpoint 同口径）：
-        // 超出容量就丢掉，后续目录不再参与「整棵子树跳过」。
-        if (_completedDirectories.Count >= _prefixCapacity)
+        // 目录可能是登记之后才被淘汰出清单的（容量已满），此时没有可结算的槽位。
+        var index = -1;
+        for (var i = _completed.Count - 1; i >= 0; i--)
+        {
+            if (!_completed[i].IsComplete && string.Equals(_completed[i].Path, directory.Value, StringComparison.Ordinal))
+            {
+                index = i;
+                break;
+            }
+        }
+
+        if (index < 0)
         {
             return;
         }
 
-        _completedDirectories.Add(directory.Value);
-
-        // 插到第一个比它大的项之前（保持严格递增）。插入位置从后往前找：
-        // 前缀本身很短（有界），并且实际插入位置总在末尾附近，代价可以忽略。
-        var index = _completedDirectories.Count - 1;
-        while (index > 0
-            && PathOrder.Compare(
-                RelativePath.Parse(_completedDirectories[index - 1]),
-                directory,
-                comparison) > 0)
-        {
-            _completedDirectories[index] = _completedDirectories[index - 1];
-            index--;
-        }
-
-        _completedDirectories[index] = directory.Value;
+        // 只改标记，不动顺序：登记顺序已经是前序，重排会让前缀不再连续。
+        _completed[index] = _completed[index] with { IsComplete = true };
     }
+
+    /// <summary>
+    /// 一个目录的子树已经全部走完（真正离开这个目录）。
+    ///
+    /// 与 <see cref="OnDirectoryCompleted"/> 分开计数：checkpoint 关心的是「哪些目录已枚举完」
+    /// （决定能否复用），续扫报告关心的是「本轮走了多少目录」（决定有没有真的省事）。
+    /// </summary>
+    public void OnDirectoryWalked() => RewalkedDirectoryCount++;
 
     public void OnDirectoryFailure(RelativePath directory, EndpointErrorKind kind)
     {
@@ -251,6 +305,19 @@ internal sealed class RunState
         {
             _skippedPaths.Add(path.Value);
         }
+    }
+
+    /// <summary>
+    /// 已完成目录清单里的一项。
+    ///
+    /// 为什么需要「未结算占位」而不是只存已完成目录：目录登记时条目已经写入索引、
+    /// 但子项还没走完，它在清单里的位置必须被占住，否则后续的兄弟目录会被排到它前面。
+    /// </summary>
+    private struct CompletedSlot
+    {
+        public string Path;
+
+        public bool IsComplete;
     }
 
     /// <summary>生成本轮的续扫报告。</summary>
