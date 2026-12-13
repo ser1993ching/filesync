@@ -733,3 +733,41 @@ dotnet run --project tools/FileSync.Experiments -- journal         # Journal 半
 - **边界**：绝对内存上限（Working Set / Private Bytes / 100 万文件 / 固定基准机）属 T1.12，
   本轮只证"形状"，报告里明确写了"不得当作达标结论"。
 - 门禁：Build 0 warning / 0 error；Test **474 项**（467 通过 / 7 SMB 跳过 / 0 失败）。
+
+### 22.5 遗留债：连续永久失败 → 降级为需人工处理（子项 T1.11-5）
+
+**问题**（WORKLOG §21.3 记的债）：永久失败的目录删除项会在**每轮**重复出现在计划里，
+反复重试既没意义，又把真正要人处理的问题淹没在日志里。
+
+**做法**（实现侧，规范不改）：
+
+- 新增 `src/FileSync.Engine/State/PermanentFailureLedger.cs`：一个**独立文件**的连续失败台账
+  （`<data>/failures.json`），键格式 `side|action|path`。
+- N = 3（`DefaultMaxConsecutiveFailures`）。同一键成功执行过一次即清零。
+- 达到 N 后：**计划器不再把该路径放进计划**（不再每轮重试），改列入 `PlanSummary.AttentionPaths`
+  （必须明确报出来，不许静默）。
+- **只记能分类的永久失败**：`RetryClass.Permanent` 且错误分类不是 `Unknown`。
+  瞬时失败（端点不可达 / 超时 / 共享冲突）本来就该重试；`Unknown` 说明判断不出是不是暂时问题，
+  证据不足就不降级 —— 和"不猜"是同一条原则。
+- **为什么不写 journal**：`OperationFailed` 不是恢复器的终态记录，
+  往 journal 里追加会让恢复器把这些操作当成"未完成操作"反复接管（实测会把启动序列卡住）。
+  台账是纯旁路状态，文件损坏时按空台账处理（宁可多试几次）。
+- 人工清账：`PermanentFailureLedger.ClearAndSave(key)`（Host/UI 恢复中心在 T1.13 / 阶段 4 暴露）。
+
+**测试**（11 项）：
+
+- `PermanentFailureLedgerTests`（8 项）：计数递增、成功清零、达到阈值才抑制、侧/动作互不干扰、
+  落盘重读一致、人工清账、文件损坏降级为���台账、键格式与侧口径。
+- `PlannerTests.Planner_SkipsSuppressedPaths_AndReportsThemForManualAttention` /
+  `PlannerTests.Planner_KeepsOtherPathsWhenOneIsSuppressed`：被抑制的键不进计划但进"需人工处理"，
+  且**只影响那一个路径**。
+- `FaultInjectionTests.遗留债_连续永久失败的目录删除项_三次后降级为需人工处理且不再每轮重试`：
+  端到端 —— 前三轮每轮都失败且每轮都在计划里，第四轮不再进计划、路径进 `AttentionPaths`，
+  台账里记着 3 次，清账后重新回到计划里（**降级不是死路**）。
+
+**踩坑**：注入端点的 `DeleteEmptyDirectoryAsync` 失败后，恢复器会在下一轮启动时**再试一次**删除
+（这是既有行为：未完成操作会被恢复器接管）。用例因此用"每轮都失败"的装饰器，
+并断言的是"计划里还有没有这一项"，而不是"执行了几次"。
+
+- 门禁：Build 0 warning / 0 error；Test **485 项**（478 通过 / 7 SMB 跳过 / 0 失败）；
+  随机模型 40 种子连续两轮全绿（新增的降级策略没有把随机模型搞红）。

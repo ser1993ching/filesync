@@ -5,6 +5,7 @@ using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
 using FileSync.Engine.Reconcile;
+using FileSync.Engine.State;
 
 namespace FileSync.Tests;
 
@@ -899,6 +900,86 @@ public sealed class PlannerTests
         {
             DeletePlan(smallBatchPath);
             DeletePlan(largeBatchPath);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_SkipsSuppressedPaths_AndReportsThemForManualAttention()
+    {
+        // 连续永久失败已达阈值的路径：不再进计划（不再每轮重试），但必须明确报出来。
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "report.txt",
+            SyncDecision.CreateOnB,
+            a: Existing("a"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: false);
+
+        var key = PermanentFailureLedger.KeyOf("b", SyncAction.Copy, "report.txt");
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions
+            {
+                SuppressedKeys = new HashSet<string>(StringComparer.Ordinal) { key },
+            }).PlanAsync(One(decision), CreateTask(SyncDirection.TwoWay), Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(1, summary.SkippedCount);
+            Assert.Contains("report.txt", summary.AttentionPaths);
+
+            using var reader = PlanReader.Open(path);
+            Assert.Empty(await ReadAllAsync(reader));
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_KeepsOtherPathsWhenOneIsSuppressed()
+    {
+        // 抑制只影响被降级的那一个路径：其它路径照常进计划。
+        var path = NewPlanPath();
+        var suppressedDecision = CreateDecision(
+            "a.txt",
+            SyncDecision.CreateOnB,
+            a: Existing("a"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: false);
+
+        var keptDecision = CreateDecision(
+            "b.txt",
+            SyncDecision.CreateOnB,
+            a: Existing("b"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: false);
+
+        var key = PermanentFailureLedger.KeyOf("b", SyncAction.Copy, "a.txt");
+
+        try
+        {
+            var summary = await new Planner(new PlannerOptions
+            {
+                SuppressedKeys = new HashSet<string>(StringComparer.Ordinal) { key },
+            }).PlanAsync(
+                Many(suppressedDecision, keptDecision),
+                CreateTask(SyncDirection.TwoWay),
+                Guid.NewGuid(),
+                path,
+                CancellationToken.None);
+
+            Assert.Equal(1, summary.ItemCount);
+            Assert.Contains("a.txt", summary.AttentionPaths);
+
+            using var reader = PlanReader.Open(path);
+            var items = await ReadAllAsync(reader);
+            Assert.Equal("b.txt", Assert.Single(items).RelativePath.Value);
+        }
+        finally
+        {
+            DeletePlan(path);
         }
     }
 

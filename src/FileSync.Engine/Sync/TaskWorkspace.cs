@@ -134,6 +134,10 @@ public sealed class TaskWorkspace : IDisposable
             RunStartupSequence = runStartupSequence,
             PreviewOnly = previewOnly,
             PlanDirectory = PlanDirectory,
+
+            // 连续永久失败台账：同一键连续永久失败 3 次后，该路径不再进计划
+            // （WORKLOG §21.3 遗留债）。
+            PermanentFailureLedgerPath = Layout.FailureLedgerPath,
         };
     }
 

@@ -34,6 +34,14 @@ public sealed record StateLayout
     public string ScanIndexPath(Guid epochId) =>
         Path.Combine(ScanDirectory, $"scan-{epochId:N}.idx");
 
+    /// <summary>
+    /// 连续永久失败台账路径（任务数据目录内）。
+    ///
+    /// 独立于 journal：<c>OperationFailed</c> 不是恢复器的终态记录，
+    /// 写进 journal 会让恢复器把这些操作当成“未完成操作”反复接管。
+    /// </summary>
+    public string FailureLedgerPath => Path.Combine(DataRoot, "failures.json");
+
     public string JournalSegmentPath(int segment) =>
         Path.Combine(JournalDirectory, $"segment-{segment:D6}.log");
 

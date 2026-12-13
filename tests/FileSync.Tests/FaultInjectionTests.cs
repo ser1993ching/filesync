@@ -4,6 +4,7 @@ using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.Tasks;
 using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
 using FileSync.Engine.Recovery;
 using FileSync.Engine.State;
 using FileSync.Engine.Sync;
@@ -323,6 +324,78 @@ public sealed class FaultInjectionTests
     /// <summary>无 BOM 的 UTF-8。</summary>
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
+    /// <summary>
+    /// 遗留债（WORKLOG §21.3）：永久失败的目录删除项会在每轮重复出现在计划里。
+    ///
+    /// 本用例钉住新策略：**连续失败 N 次（N=3）→ 降级为需人工处理，不再每轮重试**。
+    ///
+    /// 断言四段：
+    /// 1. 前三轮：目录删除项每轮都在计划里、每轮都失败（连续计数累加到 3）；
+    /// 2. 第四轮：该项**不再进计划**（不再重试），但路径出现在 `AttentionPaths` 里（不许静默）；
+    /// 3. 台账文件里确实记着 3 次连续失败；
+    /// 4. 人工清账后该项重新回到计划里（降级不是死路）。
+    /// </summary>
+    [Fact]
+    public async Task 遗留债_连续永久失败的目录删除项_三次后降级为需人工处理且不再每轮重试()
+    {
+        using var workspace = new SyncWorkspace();
+
+        // 两端各有一个空目录，先同步建立目录基线。
+        Directory.CreateDirectory(Path.Combine(workspace.RootA, "olddir"));
+        Directory.CreateDirectory(Path.Combine(workspace.RootB, "olddir"));
+
+        var first = await workspace.RunAsync();
+        Assert.Equal(0, first.Execution!.FailedCount);
+
+        // 用户删掉 A 侧的目录 → 计划应当删除 B 侧的目录。
+        Directory.Delete(Path.Combine(workspace.RootA, "olddir"));
+
+        // 目标端的「删除空目录」永远失败（模拟目录被占用 / 权限变化）。
+        var failing = workspace.Task with { EndpointB = new DeleteDirectoryFailingEndpoint(workspace.EndpointB) };
+
+        for (var round = 1; round <= 3; round++)
+        {
+            var run = await workspace.RunWithAsync(failing);
+
+            Assert.Equal(1, run.Execution!.FailedCount);
+            Assert.Contains("olddir", run.Execution.FailedPaths);
+            Assert.Contains("olddir", await ReadPlanPathsAsync(run.PlanPath));
+        }
+
+        // 第四轮：不再进计划，改列需人工处理。
+        var fourth = await workspace.RunWithAsync(failing);
+
+        Assert.Equal(0, fourth.Execution!.FailedCount);
+        Assert.DoesNotContain("olddir", await ReadPlanPathsAsync(fourth.PlanPath));
+        Assert.Contains("olddir", fourth.Plan.AttentionPaths);
+
+        // 台账里确实记着 3 次连续失败。
+        var ledger = new PermanentFailureLedger(workspace.Workspace.Layout.FailureLedgerPath);
+        var key = PermanentFailureLedger.KeyOf("b", SyncAction.DeleteDirectory, "olddir");
+        Assert.Equal(3, ledger.Entries[key].Count);
+
+        // 人工清账后该项重新回到计划里（降级不是死路）。
+        Assert.True(ledger.ClearAndSave(key));
+
+        var fifth = await workspace.RunWithAsync(failing);
+        Assert.Equal(1, fifth.Execution!.FailedCount);
+        Assert.Contains("olddir", await ReadPlanPathsAsync(fifth.PlanPath));
+    }
+
+    /// <summary>计划里的所有条目路径。</summary>
+    private static async Task<List<string>> ReadPlanPathsAsync(string planPath)
+    {
+        var paths = new List<string>();
+
+        using var reader = PlanReader.Open(planPath);
+        await foreach (var item in reader.ReadItemsAsync(CancellationToken.None))
+        {
+            paths.Add(item.RelativePath.Value);
+        }
+
+        return paths;
+    }
+
     // ================================================================ 夹具与注入装饰器
 
     /// <summary>
@@ -411,6 +484,13 @@ public sealed class FaultInjectionTests
         {
             var engine = new SyncEngine(Workspace.BuildEngineOptions(previewOnly));
             return engine.RunAsync(Task, Workspace.Journal, Workspace.BaseStore, CancellationToken.None);
+        }
+
+        /// <summary>用另一个（可注入故障的）任务跑一轮同步。</summary>
+        public Task<SyncRunResult> RunWithAsync(SyncTask task)
+        {
+            var engine = new SyncEngine(Workspace.BuildEngineOptions());
+            return engine.RunAsync(task, Workspace.Journal, Workspace.BaseStore, CancellationToken.None);
         }
 
         /// <summary>跑一次启动恢复。</summary>
@@ -530,6 +610,82 @@ public sealed class FaultInjectionTests
 
         public ValueTask DeleteAsync(RelativePath path, CancellationToken ct) =>
             _inner.DeleteAsync(path, ct);
+    }
+
+    /// <summary>
+    /// 「删除空目录总是失败」注入端点（目录被占用 / 权限变化的替身）。
+    /// </summary>
+    private sealed class DeleteDirectoryFailingEndpoint : IFileSystemEndpoint
+    {
+        private readonly IFileSystemEndpoint _inner;
+
+        public DeleteDirectoryFailingEndpoint(IFileSystemEndpoint inner) => _inner = inner;
+
+        public EndpointDescriptor Descriptor => _inner.Descriptor;
+
+        public string RecycleRootPath => _inner.RecycleRootPath;
+
+        public string QuarantineRootPath => _inner.QuarantineRootPath;
+
+        public ValueTask<EndpointProbeResult> ProbeAsync(CancellationToken ct) => _inner.ProbeAsync(ct);
+
+        public IAsyncEnumerable<DirectoryEntry> EnumerateAsync(RelativePath directory, CancellationToken ct) =>
+            _inner.EnumerateAsync(directory, ct);
+
+        public ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct) =>
+            _inner.GetMetadataAsync(path, ct);
+
+        public ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct) =>
+            _inner.CreateDirectoryAsync(path, ct);
+
+        public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct) =>
+            _inner.MoveToRecycleAsync(source, recyclePath, ct);
+
+        public ValueTask<MoveResult> MoveFromRecycleAsync(RecyclePath recyclePath, RelativePath target, CancellationToken ct) =>
+            _inner.MoveFromRecycleAsync(recyclePath, target, ct);
+
+        public ValueTask<FileMetadata?> GetRecycleMetadataAsync(RecyclePath recyclePath, CancellationToken ct) =>
+            _inner.GetRecycleMetadataAsync(recyclePath, ct);
+
+        public ValueTask<Stream> OpenRecycleReadAsync(RecyclePath recyclePath, CancellationToken ct) =>
+            _inner.OpenRecycleReadAsync(recyclePath, ct);
+
+        public ValueTask CreateRecyclePlaceholderAsync(RecyclePath recyclePath, CancellationToken ct) =>
+            _inner.CreateRecyclePlaceholderAsync(recyclePath, ct);
+
+        public ValueTask DeleteEmptyDirectoryAsync(RelativePath path, CancellationToken ct) =>
+            throw new EndpointException(
+                EndpointErrorKind.PermanentIo,
+                "模拟删除空目录失败：目录被占用。",
+                path);
+
+        public ValueTask DeleteRecycleEntryAsync(RecyclePath recyclePath, CancellationToken ct) =>
+            _inner.DeleteRecycleEntryAsync(recyclePath, ct);
+
+        public ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct) =>
+            _inner.MoveToQuarantineAsync(source, quarantinePath, ct);
+
+        public ValueTask<FileUsageState> GetUsageStateAsync(RelativePath path, CancellationToken ct) =>
+            _inner.GetUsageStateAsync(path, ct);
+
+        public IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct) =>
+            _inner.EnumerateRecycleAsync(ct);
+
+        public ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct) =>
+            _inner.OpenReadAsync(path, ct);
+
+        public ValueTask<TemporaryFile> CreateNewTemporaryAsync(RelativePath targetPath, string operationId, CancellationToken ct) =>
+            _inner.CreateNewTemporaryAsync(targetPath, operationId, ct);
+
+        public ValueTask FlushFileAsync(RelativePath path, CancellationToken ct) => _inner.FlushFileAsync(path, ct);
+
+        public ValueTask<CommitResult> CommitAsync(CommitRequest request, CancellationToken ct) =>
+            _inner.CommitAsync(request, ct);
+
+        public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
+            _inner.MoveAsync(source, target, replaceExisting, ct);
+
+        public ValueTask DeleteAsync(RelativePath path, CancellationToken ct) => _inner.DeleteAsync(path, ct);
     }
 
     /// <summary>第一次写入就抛「磁盘满」的流。</summary>

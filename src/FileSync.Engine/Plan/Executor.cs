@@ -54,6 +54,15 @@ public sealed record ExecutionOptions
     /// 超过就写临时排序段并归并（内存不随计划规模增长）。
     /// </summary>
     public int MaxBaseChangeEntriesInMemory { get; init; } = 1024;
+
+    /// <summary>
+    /// 连续永久失败台账路径（可空）。
+    ///
+    /// 配了就把**可分类的永久失败**记进台账；同一键连续失败达到阈值后，
+    /// 该路径不再进入计划（由计划器抑制），改列为需人工处理。
+    /// 不配就完全不启用这个策略（单测里默认关闭）。
+    /// </summary>
+    public string? PermanentFailureLedgerPath { get; init; }
 }
 
 /// <summary>单个计划项的执行结果。</summary>
@@ -225,6 +234,22 @@ public sealed class Executor
 
         var changeCount = 0;
 
+        // 连续永久失败台账（可选）：只在真的发生永久失败时才落盘，
+        // 一轮最多写一次（成功清零时不写）。
+        var ledger = string.IsNullOrEmpty(_options.PermanentFailureLedgerPath)
+            ? null
+            : new PermanentFailureLedger(_options.PermanentFailureLedgerPath);
+        var ledgerDirty = false;
+
+        void FlushLedger()
+        {
+            if (ledger is not null && ledgerDirty)
+            {
+                ledger.Save();
+                ledgerDirty = false;
+            }
+        }
+
         try
         {
             using var reader = PlanReader.Open(planPath);
@@ -235,6 +260,36 @@ public sealed class Executor
                 total++;
 
                 var result = await ExecuteItemAsync(item, task, journal, ct).ConfigureAwait(false);
+
+                if (ledger is not null)
+                {
+                    var key = PermanentFailureLedger.KeyOf(
+                        PermanentFailureLedger.SideOf(item.Direction),
+                        item.Action,
+                        item.RelativePath.Value);
+
+                    if (result.Succeeded)
+                    {
+                        // 成功一次即清零（"连续"失败的计数到此为止）。
+                        if (ledger.Clear(key))
+                        {
+                            ledgerDirty = true;
+                        }
+                    }
+                    else if (result.RetryClass == RetryClass.Permanent
+                        && result.ErrorKind != EndpointErrorKind.Unknown)
+                    {
+                        // 只记**能分类**的永久失败：Unknown 说明还没判断出是不是暂时问题，
+                        // 证据不足就不降级为人工处理。
+                        ledger.Record(
+                            key,
+                            result.ErrorKind ?? EndpointErrorKind.PermanentIo,
+                            result.ErrorMessage ?? string.Empty,
+                            DateTimeOffset.UtcNow);
+
+                        ledgerDirty = true;
+                    }
+                }
 
                 if (result.Succeeded)
                 {
@@ -262,9 +317,13 @@ public sealed class Executor
         }
         catch
         {
+            // 中途异常退出时，已经发生的永久失败也必须落盘（否则计数会丢）。
+            FlushLedger();
             sorter.Dispose();
             throw;
         }
+
+        FlushLedger();
 
         // 基线推进：先落 journal（已在各项里记录），再合并发布。
         var baseAdvanced = false;

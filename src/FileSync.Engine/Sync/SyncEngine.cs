@@ -45,6 +45,18 @@ public sealed record SyncEngineOptions
 
     /// <summary>计划文件落盘目录（每轮一个独立文件，便于事后取证）。</summary>
     public required string PlanDirectory { get; init; }
+
+    /// <summary>
+    /// 连续永久失败台账路径（可空）。
+    ///
+    /// 配了之后：同一键连续永久失败达到 <see cref="MaxConsecutivePermanentFailures"/> 次后，
+    /// 该路径不再进入计划（改列为需人工处理），不再每轮重试。
+    /// </summary>
+    public string? PermanentFailureLedgerPath { get; init; }
+
+    /// <summary>连续失败多少次后降级为“需人工处理”。</summary>
+    public int MaxConsecutivePermanentFailures { get; init; } =
+        PermanentFailureLedger.DefaultMaxConsecutiveFailures;
 }
 
 /// <summary>
@@ -173,7 +185,10 @@ public sealed class SyncEngine
         // 判定器本身已经保证「未知不产生删除」（CanDelete 要求两侧 Complete），
         // 这里不需要额外过滤，只需把可信度如实带进计划。
         var reconciler = new Reconciler(_options.Reconcile);
-        var planner = new Planner(_options.Planner);
+
+        // 连续永久失败已达阈值的路径：不再进计划（WORKLOG §21.3 遗留债）。
+        var suppressed = LoadSuppressedKeys();
+        var planner = new Planner(_options.Planner with { SuppressedKeys = suppressed });
 
         var plan = await planner.PlanAsync(
             reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct),
@@ -197,7 +212,11 @@ public sealed class SyncEngine
 
         // 4. 执行。基线只在「扫描完整」时才允许由执行器推进：
         //    不完整扫描下的执行即使成功，也不能把观察当成收敛证据写进 Base。
-        var executor = new Executor(_options.Executor);
+        var executor = new Executor(_options.Executor with
+        {
+            PermanentFailureLedgerPath =
+                _options.PermanentFailureLedgerPath ?? _options.Executor.PermanentFailureLedgerPath,
+        });
         var baseStoreForRun = DestructiveAllowed(scanA, scanB) ? baseStore : null;
 
         var execution = await executor
@@ -216,6 +235,22 @@ public sealed class SyncEngine
     }
 
     private static bool DestructiveAllowed(ScanResult a, ScanResult b) => a.IsComplete && b.IsComplete;
+
+    /// <summary>
+    /// 读连续永久失败台账，取出已达阈值的键集合。
+    ///
+    /// 台账读不出来时按“空台账”处理（多试几次总比把用户的路径判成需人工处理强）。
+    /// </summary>
+    private IReadOnlySet<string> LoadSuppressedKeys()
+    {
+        if (string.IsNullOrEmpty(_options.PermanentFailureLedgerPath))
+        {
+            return new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        var ledger = new PermanentFailureLedger(_options.PermanentFailureLedgerPath);
+        return ledger.GetSuppressedKeys(_options.MaxConsecutivePermanentFailures);
+    }
 
     /// <summary>
     /// 两侧扫描。每侧独立索引目录，避免 checkpoint 互相覆盖。

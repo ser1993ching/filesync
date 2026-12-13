@@ -4,6 +4,7 @@ using FileSync.Abstractions.Tasks;
 using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Reconcile;
+using FileSync.Engine.State;
 
 namespace FileSync.Engine.Plan;
 
@@ -12,6 +13,15 @@ public sealed record PlannerOptions
 {
     /// <summary>计划写入器每批暂存的最大条目数；不影响计划顺序或内容。</summary>
     public int MaxEntriesPerBatch { get; init; } = 128;
+
+    /// <summary>
+    /// 被降级为“需人工处理”的键集合（格式 <c>side|action|path</c>）。
+    ///
+    /// 这些路径**不再进入计划**（也不再重试），改列入 <see cref="PlanSummary.AttentionPaths"/>。
+    /// 键集合由 <see cref="FileSync.Engine.State.PermanentFailureLedger"/> 给出：
+    /// 同一键连续永久失败达到阈值后就不该每轮重试（WORKLOG §21.3 遗留债）。
+    /// </summary>
+    public IReadOnlySet<string>? SuppressedKeys { get; init; }
 }
 
 /// <summary>计划生成结果。</summary>
@@ -124,6 +134,15 @@ public sealed class Planner
                     continue;
                 }
 
+                // 连续永久失败已达阈值的路径：不再进计划（不再每轮重试），
+                // 但必须**明确报出来** —— 不许静默不处理。
+                if (IsSuppressed(item))
+                {
+                    skipped++;
+                    AddAttention(attention, item.RelativePath);
+                    continue;
+                }
+
                 // 判定流必须按路径前序序到达：否则「父目录先于子项」无法保证。
                 // 乱序项一律不进计划，并报告人工处理。
                 // 只有真正进计划的项才参与顺序校验：计划项必须按路径前序序排列。
@@ -205,6 +224,22 @@ public sealed class Planner
         {
             attention.Add(path.Value);
         }
+    }
+
+    /// <summary>该计划项是否已被降级为“需人工处理”（连续永久失败达到阈值）。</summary>
+    private bool IsSuppressed(SyncPlanItem item)
+    {
+        if (_options.SuppressedKeys is not { Count: > 0 } keys)
+        {
+            return false;
+        }
+
+        var key = PermanentFailureLedger.KeyOf(
+            PermanentFailureLedger.SideOf(item.Direction),
+            item.Action,
+            item.RelativePath.Value);
+
+        return keys.Contains(key);
     }
 
     /// <summary>
