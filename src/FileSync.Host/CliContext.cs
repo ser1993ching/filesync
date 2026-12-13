@@ -67,9 +67,12 @@ public static class EndpointFactory
                                       or DirectoryNotFoundException
                                       or System.Security.SecurityException)
         {
+            // 提示必须点明「到底是哪一种不可用」：不可写/权限不足、共享不可达、路径不存在
+            // 是三种完全不同的处置方式（等环境恢复 / 检查 NAS / 先建目录）。
+            // 原始 Win32 错误码一并带出，那是现场排障的第一手证据。
             throw new EndpointException(
                 EndpointErrorKind.EndpointUnavailable,
-                $"端点不可用：{root}（{ex.Message}）",
+                EndpointDiagnostics.Describe(root, ex),
                 RelativePath.Root);
         }
     }

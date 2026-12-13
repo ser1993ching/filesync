@@ -16,7 +16,7 @@ namespace FileSync.Platform.Windows.Endpoints;
 public sealed class EndpointCapabilityProbe
 {
     private readonly string _probeRoot;
-    private readonly bool _isUnc;
+    private readonly bool _isRemote;
     private readonly string _serverName;
     private readonly string _shareName;
     private string _workDirectory = string.Empty;
@@ -26,18 +26,37 @@ public sealed class EndpointCapabilityProbe
     private bool _replaceOverOpenTargetWorks;
     private bool _degradedCommitSupported;
 
-    public EndpointCapabilityProbe(string probeRoot)
+    public EndpointCapabilityProbe(string probeRoot, INetworkDriveResolver? resolver = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(probeRoot);
 
-        _isUnc = probeRoot.StartsWith(@"\\", StringComparison.Ordinal);
-        _probeRoot = _isUnc ? probeRoot.TrimEnd('\\') : Path.GetFullPath(probeRoot);
+        resolver ??= SystemNetworkDriveResolver.Instance;
 
-        if (_isUnc)
+        // 远端 = UNC **或** 网络映射盘。两者指向同一个 SMB 共享，语义必须一致：
+        // 只认 UNC 的旧判定会把映射盘当本地卷（远端保护失效、卷身份判错）。
+        _isRemote = WindowsPathIdentity.IsRemote(probeRoot, resolver);
+        _probeRoot = WindowsPathIdentity.IsUnc(probeRoot) ? probeRoot.TrimEnd('\\') : Path.GetFullPath(probeRoot);
+
+        if (_isRemote)
         {
-            var parts = _probeRoot[2..].Split('\\', 2);
-            _serverName = parts[0];
-            _shareName = parts.Length > 1 ? parts[1].Split('\\')[0] : string.Empty;
+            // 映射盘要还原成 UNC 才能拿到服务器/共享名：Z:\ → \\server\share。
+            var uncRoot = WindowsPathIdentity.Canonicalize(_probeRoot, resolver);
+
+            if (WindowsPathIdentity.IsUnc(uncRoot))
+            {
+                var parts = uncRoot[2..].Split('\\', 2);
+                _serverName = parts[0];
+                _shareName = parts.Length > 1 ? parts[1].Split('\\')[0] : string.Empty;
+            }
+            else
+            {
+                // 映射盘解析不出来（例如映射已经断开）：用盘符当身份，
+                // 绝不能拿本地路径切前两个字符当服务器名。
+                _serverName = WindowsPathIdentity.TryGetDriveRoot(_probeRoot, out var driveRoot)
+                    ? driveRoot
+                    : _probeRoot;
+                _shareName = string.Empty;
+            }
         }
         else
         {
@@ -46,12 +65,14 @@ public sealed class EndpointCapabilityProbe
         }
     }
 
-    /// <summary>是否探测的是 UNC/SMB 端点。</summary>
-    public bool IsUnc => _isUnc;
+    /// <summary>是否探测的是远端（SMB/UNC 或网络映射盘）端点。</summary>
+    public bool IsRemote => _isRemote;
 
     public EndpointCapabilityReport Probe()
     {
-        Directory.CreateDirectory(_probeRoot);
+        // 端点必须**已经存在且可访问**。探测不负责创建用户的目录：
+        // 旧实现直接 CreateDirectory，把「路径写错」变成了「在 NAS 上静默建目录」。
+        EnsureRootAccessible();
 
         _workDirectory = Path.Combine(_probeRoot, $"filesync-probe-{Guid.NewGuid():N}"[..24]);
         Directory.CreateDirectory(_workDirectory);
@@ -89,7 +110,7 @@ public sealed class EndpointCapabilityProbe
             TryCleanUp();
         }
 
-        var volume = _isUnc
+        var volume = _isRemote
             ? (Root: _probeRoot, Name: $"{_serverName}\\{_shareName}", SerialNumber: 0u, FileSystemType: "SMB")
             : GetVolumeInformation(_probeRoot);
 
@@ -100,7 +121,7 @@ public sealed class EndpointCapabilityProbe
             VolumeName = volume.Name,
             VolumeSerialNumber = volume.SerialNumber,
             FileSystemType = volume.FileSystemType,
-            Kind = _isUnc ? EndpointKind.SmbUnc : EndpointKind.LocalNtfs,
+            Kind = _isRemote ? EndpointKind.SmbUnc : EndpointKind.LocalNtfs,
             Findings = findings,
             Capabilities = DeriveCapabilities(findings),
             Unproven = BuildUnproven(),
@@ -117,7 +138,7 @@ public sealed class EndpointCapabilityProbe
             "服务端实现差异：即使探测的是 SMB，服务端换成 Samba 或 NAS 后语义仍可能不同，必须在每种服务端上单独探测。",
         };
 
-        if (_isUnc)
+        if (_isRemote)
         {
             unproven.Add("独占共享语义可能由本机 SMB 重定向器强制，而不是服务端强制；跨机器占用行为未验证。");
             unproven.Add("服务端断线、重连、缓存一致性与凭据失效路径未验证。");
@@ -129,6 +150,45 @@ public sealed class EndpointCapabilityProbe
     /// <summary>
     /// 扩展长度路径。UNC 必须用 \\?\UNC\ 前缀，直接把 \\?\ 拼在 UNC 前面是无效路径。
     /// </summary>
+    /// <summary>
+    /// 确认探测根存在且可访问。
+    ///
+    /// 两步，顺序不能换：
+    /// <list type="number">
+    /// <item>先枚举一个条目。这一步失败会带上原始 Win32 错误码：
+    /// 5 = 权限不足，3 = 路径不存在（本地卷）。用 <c>Directory.Exists</c> 代替会把这两种
+    /// 故障混成一种（它对「不存在」和「没权限」一律返回 false），诊断就废了。</item>
+    /// <item>再问一次「这个目录到底在不在」。Samba 上**枚举一个不存在的子目录会成功返回空**
+    /// （WORKLOG §34.2 那个数据破坏 bug 的根因就是它）。旧实现在这里直接
+    /// <c>CreateDirectory</c>，于是「路径写错」被悄悄变成「在 NAS 上建了个新目录」，
+    /// 用户的文件被复制进一个谁也没打算用的地方。这一步把那种情况变成明确的
+    /// 「路径不存在」诊断。</item>
+    /// </list>
+    /// </summary>
+    private void EnsureRootAccessible()
+    {
+        try
+        {
+            using var enumerator = new DirectoryInfo(_probeRoot).EnumerateFileSystemInfos().GetEnumerator();
+            enumerator.MoveNext();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 原样抛出：调用方要靠异常里的 Win32 错误码区分「不可写」与「路径不存在」。
+            throw;
+        }
+
+        if (!Directory.Exists(_probeRoot))
+        {
+            if (File.Exists(_probeRoot))
+            {
+                throw new IOException($"端点路径不是目录：{_probeRoot}");
+            }
+
+            throw new DirectoryNotFoundException($"端点路径不存在：{_probeRoot}");
+        }
+    }
+
     private static string ToExtendedPath(string path)
     {
         if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
@@ -794,7 +854,7 @@ public sealed class EndpointCapabilityProbe
             Support = managedOk ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
             Evidence = $"构造路径长度 {length} 字符（>260={beyondMaxPath}）；托管 API 写入：{managedWrite}；原生 CreateFile 无前缀：{nativeWithoutPrefix}；原生 CreateFile 带 \\\\?\\ 前缀：{nativeWithPrefix}。",
             Conclusion = managedOk
-                ? $".NET 8 在 Windows 上走扩展长度路径，托管 API 不受 MAX_PATH 限制。原生调用（CreateFileW 等）必须自行加 {(_isUnc ? @"\\?\UNC\" : @"\\?\\")} 前缀，否则长路径会失败。"
+                ? $".NET 8 在 Windows 上走扩展长度路径，托管 API 不受 MAX_PATH 限制。原生调用（CreateFileW 等）必须自行加 {(WindowsPathIdentity.IsUnc(_probeRoot) ? @"\\?\UNC\" : @"\\?\\")} 前缀，否则长路径会失败。"
                 : "长路径写入失败，所有路径操作必须显式处理超长名称并给出可读错误。",
         };
     }
@@ -855,7 +915,7 @@ public sealed class EndpointCapabilityProbe
 
     private CapabilityFinding ProbeUsnJournal()
     {
-        if (_isUnc)
+        if (_isRemote)
         {
             return new CapabilityFinding
             {

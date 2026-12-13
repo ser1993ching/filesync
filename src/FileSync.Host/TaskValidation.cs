@@ -1,6 +1,7 @@
 using FileSync.Storage.Layout;
 using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
+using FileSync.Platform.Windows.Endpoints;
 
 namespace FileSync.Host;
 
@@ -30,9 +31,12 @@ public static class TaskValidation
     /// <summary>校验一个任务定义。</summary>
     /// <param name="definition">任务定义。</param>
     /// <param name="stateRoot">该任务的数据目录（要检查它与同步 root 不重叠）。</param>
+    /// <param name="resolver">网络驱动器解析器（测试可注入；默认走真实系统状态）。</param>
     /// <exception cref="TaskConfigurationException">配置不合法。</exception>
-    public static void Validate(TaskDefinition definition, string stateRoot)
+    public static void Validate(TaskDefinition definition, string stateRoot, INetworkDriveResolver? resolver = null)
     {
+        resolver ??= SystemNetworkDriveResolver.Instance;
+
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentException.ThrowIfNullOrEmpty(stateRoot);
 
@@ -75,8 +79,8 @@ public static class TaskValidation
                 "该任务配置了排除规则，但排除规则过滤尚未实现（见任务计划 T4.5），拒绝运行。");
         }
 
-        var rootA = NormalizeRoot(definition.RootA, "A");
-        var rootB = NormalizeRoot(definition.RootB, "B");
+        var rootA = NormalizeRoot(definition.RootA, "A", resolver);
+        var rootB = NormalizeRoot(definition.RootB, "B", resolver);
 
         if (StateRootGuard.IsOverlapping(rootA, rootB))
         {
@@ -87,8 +91,8 @@ public static class TaskValidation
         // 逐侧端点数据目录（回收区落点）：不重叠 + 该侧走回收区时同卷。
         // 未配置时回落到任务数据目录 —— 它通常在本机盘上，因此「远端 + 回收区 + 未配置」
         // 会被判成跨卷并拒绝：这正是要求用户显式指定该侧数据目录的地方。
-        ValidateSideStateRoot(definition.StateRootA ?? stateRoot, rootA, definition.DeleteModeA, "A");
-        ValidateSideStateRoot(definition.StateRootB ?? stateRoot, rootB, definition.DeleteModeB, "B");
+        ValidateSideStateRoot(definition.StateRootA ?? stateRoot, rootA, definition.DeleteModeA, "A", resolver);
+        ValidateSideStateRoot(definition.StateRootB ?? stateRoot, rootB, definition.DeleteModeB, "B", resolver);
 
         // F15：任务数据目录与任一同步 root 重叠必须拒绝运行。
         foreach (var root in new[] { rootA, rootB })
@@ -113,7 +117,12 @@ public static class TaskValidation
     /// </list>
     /// 该侧是 permanent 时不要求同卷：它不产生回收对象。
     /// </summary>
-    private static void ValidateSideStateRoot(string? stateRoot, string syncRoot, DeleteMode mode, string side)
+    private static void ValidateSideStateRoot(
+        string? stateRoot,
+        string syncRoot,
+        DeleteMode mode,
+        string side,
+        INetworkDriveResolver resolver)
     {
         if (string.IsNullOrWhiteSpace(stateRoot))
         {
@@ -132,11 +141,16 @@ public static class TaskValidation
                 + "请放到同步 root 之外（同一卷内的兄弟目录即可）。");
         }
 
-        if (mode == DeleteMode.Recycle && !VolumeIdentity.SameVolume(stateRoot, syncRoot))
+        // 卷身份比较前先规范化路径：映射盘 Z:\ 与它背后的 \\nas\share 是同一个卷，
+        // 不规范化就会被判成跨卷（把回收区放到同一个共享里的正确配置被误拒）。
+        var canonicalStateRoot = WindowsPathIdentity.Canonicalize(stateRoot, resolver);
+        var canonicalSyncRoot = WindowsPathIdentity.Canonicalize(syncRoot, resolver);
+
+        if (mode == DeleteMode.Recycle && !VolumeIdentity.SameVolume(canonicalStateRoot, canonicalSyncRoot))
         {
             throw new TaskConfigurationException(
-                $"{side} 侧删除走回收区，但该侧数据目录「{stateRoot}」（卷 {VolumeIdentity.Describe(stateRoot)}）"
-                + $"与同步 root「{syncRoot}」（卷 {VolumeIdentity.Describe(syncRoot)}）不在同一卷："
+                $"{side} 侧删除走回收区，但该侧数据目录「{stateRoot}」（卷 {VolumeIdentity.Describe(canonicalStateRoot)}）"
+                + $"与同步 root「{syncRoot}」（卷 {VolumeIdentity.Describe(canonicalSyncRoot)}）不在同一卷："
                 + "跨卷回收会退化成复制 + 删除（非原子、中途失败两头都不完整）。"
                 + $"请用 --state-root-{side.ToLowerInvariant()} 把该侧数据目录放到同一卷/共享内"
                 + @"（例如 NAS 上的 \\nas\share\.filesync-state），"
@@ -144,7 +158,7 @@ public static class TaskValidation
         }
     }
 
-    private static string NormalizeRoot(string root, string side)
+    private static string NormalizeRoot(string root, string side, INetworkDriveResolver resolver)
     {
         if (string.IsNullOrWhiteSpace(root))
         {
@@ -163,10 +177,13 @@ public static class TaskValidation
 
         if (!Directory.Exists(full))
         {
-            // UNC（NAS）路径不在这里判「不存在」：共享掉线与共享名写错在文件系统层分不开，
-            // 而两者都不是「配置写错」这么简单。UNC 路径交给探测层判定，
+            // 远端路径（UNC **或** 网络映射盘）不在这里判「不存在」：共享掉线与共享名写错
+            // 在文件系统层分不开，而两者都不是「配置写错」这么简单。远端路径交给探测层判定，
             // 探测失败按「端点不可用」（退出码 6）报，而不是配置错误（退出码 3）。
-            if (!IsUnc(full))
+            //
+            // 映射盘必须与 UNC 同口径：断开的映射盘也是远端（环境问题 → 6），
+            // 不能因为它长得像本地路径就报「目录不存在」（配置问题 → 3）。
+            if (!WindowsPathIdentity.IsRemote(full, resolver))
             {
                 throw new TaskConfigurationException($"{side} 端同步 root 不存在或不是目录：「{full}」。");
             }
@@ -174,8 +191,4 @@ public static class TaskValidation
 
         return full;
     }
-
-    /// <summary>是否是 UNC 路径（\\server\share\…）。</summary>
-    private static bool IsUnc(string path) =>
-        path.StartsWith(@"\\", StringComparison.Ordinal);
 }
