@@ -94,7 +94,6 @@ public sealed class SyncRandomModelTests : IDisposable
             EndpointB = _endpointB,
             Direction = SyncDirection.TwoWay,
             ConflictPolicy = ConflictPolicy.KeepBoth,
-            UseRecycleBin = true,
         };
 
         _workspace = TaskWorkspace.Create(_state, _task);

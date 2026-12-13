@@ -19,7 +19,7 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **579 项**（572 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **589 项**（582 passed、7 SMB skipped、0 failed）；Architecture Gate 全通过。
   7 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
 ## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.3
@@ -1525,3 +1525,69 @@ TrustChangeNotifications Degraded / MultiClientLease Allowed
 
 **T2.3 至此三项全部落地**：退避+抖动+预算（§30/§31）、不可达期间暂停判定与删除（§31/§32）、
 恢复需实际读写确认 + 恢复后补偿对账（§32）。剩下的是**真机标定**（X2 接上 NAS 后复跑常数）。
+
+## 33. 2026-12-13：逐侧删除策略 —— 修掉「`--no-recycle` 存了不用」，permanent 变成显式且可审计
+
+### 33.1 触发：一个真 bug
+
+用户提出「NAS 侧回收区能否默认永久删除」。查代码时先撞到另一个问题：
+
+> `task add --no-recycle` **能存下来，但引擎一个字都没读过它**。
+
+实测：加了 `--no-recycle` 建任务，删文件照样进回收区
+（`recycle/20261213/op-…/f.txt`）。全仓 grep，`UseRecycleBin` 只出现在
+`SyncTask` 模型、`TaskDefinition`、CLI 的 JSON 输出和 `TaskLoader` —— **引擎侧零引用**。
+
+这跟 `--exclude` 的处理哲学正好相反：exclude 是「没实现就拒绝」，no-recycle 是
+「没实现但静默接受」。后者更危险 —— 用户以为删了就没了（或以为有回收区能救），
+实际行为与配置不一致，属于事故级。
+
+### 33.2 做法
+
+1. **废弃 `--no-recycle`**：传了就是用法错误（退出码 2），并提示改用逐侧选项。
+2. **逐侧显式策略**：`--recycle-a` / `--recycle-b` 取 `recycle|permanent`，默认都是 `recycle`。
+3. **permanent 必须显式承认**：任一侧 permanent 而没有
+   `--i-accept-unrecoverable-deletes` → 配置校验失败（退出码 3），任务不落库。
+4. **旧任务文件兼容**：读到 `useRecycleBin: true` 视为默认值照常加载；
+   读到 `false` 一律拒绝（退出码 3）—— 那个 false 从来没生效过，不能假装它生效了。
+5. **熔断照常生效**：permanent 只解除回收区这一道，比例 + 绝对数熔断不动
+   （`MeasurePlanAsync` 把两种删除一起计数）。
+6. **审计先行**：`StateRecordType.PermanentDeleteRecorded`，在真正删除**之前**写入
+   路径 / 大小 / 最后写入时间 / OperationId / 侧别。删完之后没有任何东西能说明这里原来
+   有什么，所以证据必须写在删除前面。不读文件内容（读一遍等于给每条永久删除加一次
+   全量 IO，而审计要回答的是「删了什么、多大」）。
+7. **报告必须点名**：`PlanSummary.PermanentDeleteCount` 单独计数，
+   `sync` 文本输出「⚠ 其中 N 项为**永久删除**（该侧策略为 permanent，不可恢复）」，
+   `--json` 里 `result.plan.permanentDeleteCount`。
+
+### 33.3 实现上的两个坑
+
+1. **`SyncAction.DeletePermanent` 早就存在，但从没人产生它**。
+   只把 `Map` 的结果改掉还不够：`BuildItem` 里那层 `switch (action)` 只写了
+   `case DeleteToRecycle`，新动作掉到默认分支直接 `return null` —— 表现为
+   「计划 0 项，什么都不报」。新用例当场红，才发现是构造段漏 case。
+2. **两道删除门禁必须一起覆盖新动作**：
+   计划层的 `IsDeleteAction`（含「观察不完整不得删」「补偿窗口不得删」）
+   和熔断的删除计数。漏一个就会出现「permanent 能绕过补偿对账」这种洞 ——
+   已用 `Planner_PermanentDeleteMode_SurvivesSuppressDeletions` 守住。
+
+### 33.4 真 NAS 验证（`\192.168.1.101\filesync\perm-demo`）
+
+```
+task add --recycle-b permanent --i-accept-unrecoverable-deletes
+sync --run（A 有 gone.txt）        → 复制 1，NAS 侧出现该文件
+删除 A 侧 gone.txt → sync --run   → 计划 1 项（删除 1）
+                                    ⚠ 其中 1 项为**永久删除**（不可恢复）
+NAS 侧剩余：[]                     本地回收区：空
+journal：30 处 gone.txt 记录（含 PermanentDeleteRecorded 审计）
+```
+
+**顺带解决了一个跨卷问题**：permanent 不需要回收区，也就不存在
+「NAS 文件被复制回本地再删原件」—— 上一轮在 `nas-e2e` 里观察到的非原子删除，
+在 permanent 模式下不成立。`recycle` 模式的同卷问题仍然存在（见 §34 待办）。
+
+### 33.5 门禁
+
+- Build 0 warning / 0 error；
+- Test **589 项 = 582 通过 / 7 SMB 跳过 / 0 失败**（+10：Planner 4、Executor 2、CLI 4）；
+- `dotnet format --verify-no-changes` 干净。

@@ -368,7 +368,9 @@ public static class CommandLine
         writer.WriteLine("命令:");
         writer.WriteLine("  task add    --name <名> --root-a <目录> --root-b <目录> [--task-id <id>]");
         writer.WriteLine("              [--direction two-way|one-way-to-a|one-way-to-b]");
-        writer.WriteLine("              [--conflict keep-both|prefer-newer|prefer-older|manual] [--no-recycle] [--concurrency <n>]");
+        writer.WriteLine("              [--conflict keep-both|prefer-newer|prefer-older|manual]");
+        writer.WriteLine("              [--recycle-a recycle|permanent] [--recycle-b recycle|permanent]");
+        writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
         writer.WriteLine("  sync        --task-id <id> --preview | --run");

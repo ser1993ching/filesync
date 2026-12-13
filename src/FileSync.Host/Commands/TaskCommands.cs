@@ -14,8 +14,11 @@ public static class TaskCommands
 {
     private static readonly CommandSpec AddSpec = new(
         "task add",
-        ["name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude"],
-        ["no-recycle"]);
+        [
+            "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
+            "recycle-a", "recycle-b",
+        ],
+        ["no-recycle", "i-accept-unrecoverable-deletes"]);
 
     private static readonly CommandSpec ListSpec = new("task list", [], []);
 
@@ -114,6 +117,26 @@ public static class TaskCommands
             }
         }
 
+        if (parsed.Has("no-recycle"))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "--no-recycle 已废弃：旧版该选项从未生效（删除一直进回收区）。"
+                + "请改用 --recycle-a / --recycle-b recycle|permanent（permanent 需同时传 --i-accept-unrecoverable-deletes）。");
+        }
+
+        if (!TryParseDeleteMode(parsed.Value("recycle-a"), out var deleteModeA)
+            || !TryParseDeleteMode(parsed.Value("recycle-b"), out var deleteModeB))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "--recycle-a / --recycle-b 取值非法（可用：recycle / permanent）。");
+        }
+
         var taskId = parsed.Value("task-id") ?? GenerateTaskId(name);
 
         var definition = new TaskDefinition
@@ -124,7 +147,9 @@ public static class TaskCommands
             RootB = Path.GetFullPath(rootB),
             Direction = direction,
             ConflictPolicy = conflictPolicy,
-            UseRecycleBin = !parsed.Has("no-recycle"),
+            DeleteModeA = deleteModeA,
+            DeleteModeB = deleteModeB,
+            AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
         };
 
@@ -165,7 +190,7 @@ public static class TaskCommands
             ["rootB"] = definition.RootB,
             ["direction"] = definition.Direction.ToString(),
             ["conflictPolicy"] = definition.ConflictPolicy.ToString(),
-            ["useRecycleBin"] = definition.UseRecycleBin,
+            ["deleteMode"] = DeleteModeJson(definition),
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
         };
 
@@ -215,7 +240,11 @@ public static class TaskCommands
                 ["rootB"] = task.RootB,
                 ["direction"] = task.Direction.ToString(),
                 ["conflictPolicy"] = task.ConflictPolicy.ToString(),
-                ["useRecycleBin"] = task.UseRecycleBin,
+                ["deleteMode"] = new JsonObject
+                {
+                    ["a"] = task.DeleteModeA.ToString(),
+                    ["b"] = task.DeleteModeB.ToString(),
+                },
                 ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
             });
         }
@@ -343,6 +372,37 @@ public static class TaskCommands
     /// 为什么不直接用名字：任务 id 必须唯一，重名时加后缀比报错更省事，
     /// 但仍要保证不同任务不会撞 id（后缀就是干这个的）。
     /// </summary>
+    private static JsonObject DeleteModeJson(TaskDefinition definition) => new()
+    {
+        ["a"] = definition.DeleteModeA.ToString(),
+        ["b"] = definition.DeleteModeB.ToString(),
+    };
+
+    /// <summary>解析 --recycle-a / --recycle-b 的取值；未给出时默认 recycle。</summary>
+    private static bool TryParseDeleteMode(string? text, out DeleteMode mode)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            mode = DeleteMode.Recycle;
+            return true;
+        }
+
+        if (text.Equals("recycle", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = DeleteMode.Recycle;
+            return true;
+        }
+
+        if (text.Equals("permanent", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = DeleteMode.Permanent;
+            return true;
+        }
+
+        mode = DeleteMode.Recycle;
+        return false;
+    }
+
     private static string GenerateTaskId(string name)
     {
         var slug = new string(name

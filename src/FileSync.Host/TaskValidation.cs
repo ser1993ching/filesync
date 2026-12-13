@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
 
 namespace FileSync.Host;
@@ -47,6 +48,24 @@ public static class TaskValidation
         if (definition.MaxTransferConcurrency < 1)
         {
             throw new TaskConfigurationException($"传输并发上限必须 ≥ 1（当前是 {definition.MaxTransferConcurrency}）。");
+        }
+
+        if (definition.UseRecycleBin is false)
+        {
+            throw new TaskConfigurationException(
+                "该任务使用了已废弃的 no-recycle 配置。旧版 --no-recycle 从未真正生效（删除一直进回收区），"
+                + "现已改为逐侧显式策略：请用 --recycle-a / --recycle-b recycle|permanent 重新创建任务。");
+        }
+
+        var needsAck = definition.DeleteModeA == DeleteMode.Permanent
+            || definition.DeleteModeB == DeleteMode.Permanent;
+
+        if (needsAck && !definition.AcknowledgeUnrecoverableDeletes)
+        {
+            throw new TaskConfigurationException(
+                "配置了 permanent 删除（不可恢复），但没有显式承认："
+                + "必须同时传 --i-accept-unrecoverable-deletes。"
+                + "删除熔断（比例 + 绝对数）仍然生效，回收区这一道防线则不再有。");
         }
 
         if (definition.Exclude.Count > 0)

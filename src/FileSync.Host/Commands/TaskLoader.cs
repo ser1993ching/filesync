@@ -102,7 +102,8 @@ internal static class TaskLoader
             EndpointB = endpointB,
             Direction = definition.Direction,
             ConflictPolicy = definition.ConflictPolicy,
-            UseRecycleBin = definition.UseRecycleBin,
+            DeleteModeA = definition.DeleteModeA,
+            DeleteModeB = definition.DeleteModeB,
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
         };
 

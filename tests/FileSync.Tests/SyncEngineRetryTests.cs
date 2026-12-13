@@ -60,7 +60,6 @@ public sealed class SyncEngineRetryTests : IDisposable
             EndpointB = endpointB,
             Direction = SyncDirection.TwoWay,
             ConflictPolicy = ConflictPolicy.KeepBoth,
-            UseRecycleBin = true,
         };
 
         _workspace = TaskWorkspace.Create(_state, _task);

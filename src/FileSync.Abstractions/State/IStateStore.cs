@@ -54,6 +54,12 @@ public enum StateRecordType
     // 这两类记录不带 OperationId，恢复器按「非操作记录」跳过，不影响 §5 七行判定。
     AvailabilityLost,
     AvailabilityRecovered,
+
+    // 永久删除审计（docs/任务计划.md T2.3 延伸：逐侧删除策略）。
+    // PermanentDeleteRecorded：即将永久删除某个条目时先落审计（路径 / 大小 / 时间 / OperationId）。
+    //   「先落审计再删」是有意的：崩溃发生在删除之后时，回收区里什么都不会有，
+    //   只剩这条记录能说明「这里原来有什么」。
+    PermanentDeleteRecorded,
 }
 
 /// <summary>

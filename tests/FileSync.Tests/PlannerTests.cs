@@ -292,6 +292,127 @@ public sealed class PlannerTests
     }
 
     [Fact]
+    public async Task Planner_PermanentDeleteMode_TurnsRecycleDeleteIntoPermanent()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "deleted-on-a.txt",
+            SyncDecision.DeleteOnB,
+            a: SideObservation.Missing(ObservationConfidence.Complete),
+            b: Existing("b"),
+            destructive: true);
+
+        try
+        {
+            var task = CreateTask(SyncDirection.TwoWay) with { DeleteModeB = DeleteMode.Permanent };
+
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), task, Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(1, summary.DeleteCount);
+            Assert.Equal(1, summary.PermanentDeleteCount);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.DeletePermanent, item.Action);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_PermanentDeleteModeIsPerSide_RecycleSideStaysRecycle()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "deleted-on-b.txt",
+            SyncDecision.DeleteOnA,
+            a: Existing("a"),
+            b: SideObservation.Missing(ObservationConfidence.Complete),
+            destructive: true);
+
+        try
+        {
+            // 只有 B 侧 permanent；A 侧仍是 recycle，所以删 A 的动作必须保持进回收区。
+            var task = CreateTask(SyncDirection.TwoWay) with { DeleteModeB = DeleteMode.Permanent };
+
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), task, Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.PermanentDeleteCount);
+
+            using var reader = PlanReader.Open(path);
+            var item = await SingleItemAsync(reader);
+            Assert.Equal(SyncAction.DeleteToRecycle, item.Action);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_PermanentDeleteMode_NeverBypassesDeleteGate()
+    {
+        var path = NewPlanPath();
+
+        // 一侧观察不完整：即便该侧策略是 permanent，也不得产生任何删除。
+        var decision = CreateDecision(
+            "unsafe.txt",
+            SyncDecision.DeleteOnB,
+            a: SideObservation.Missing(ObservationConfidence.Incomplete),
+            b: Existing("b"),
+            destructive: true,
+            aConfidence: ObservationConfidence.Incomplete);
+
+        try
+        {
+            var task = CreateTask(SyncDirection.TwoWay) with { DeleteModeB = DeleteMode.Permanent };
+
+            var summary = await new Planner(new PlannerOptions()).PlanAsync(
+                One(decision), task, Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Equal(0, summary.PermanentDeleteCount);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
+    public async Task Planner_PermanentDeleteMode_SurvivesSuppressDeletions()
+    {
+        var path = NewPlanPath();
+        var decision = CreateDecision(
+            "deleted-on-a.txt",
+            SyncDecision.DeleteOnB,
+            a: SideObservation.Missing(ObservationConfidence.Complete),
+            b: Existing("b"),
+            destructive: true);
+
+        try
+        {
+            // 补偿对账窗口（T2.3）：permanent 也不许绕过去。
+            var task = CreateTask(SyncDirection.TwoWay) with { DeleteModeB = DeleteMode.Permanent };
+            var options = new PlannerOptions { SuppressDeletions = true };
+
+            var summary = await new Planner(options).PlanAsync(
+                One(decision), task, Guid.NewGuid(), path, CancellationToken.None);
+
+            Assert.Equal(0, summary.ItemCount);
+            Assert.Contains("deleted-on-a.txt", summary.AttentionPaths);
+        }
+        finally
+        {
+            DeletePlan(path);
+        }
+    }
+
+    [Fact]
     public async Task Planner_ProducesStableOperationIdsForSameEpochAndInputOrder()
     {
         var firstPath = NewPlanPath();

@@ -60,7 +60,12 @@ public static class StatusCommand
             ["rootB"] = definition.RootB,
             ["direction"] = definition.Direction.ToString(),
             ["conflictPolicy"] = definition.ConflictPolicy.ToString(),
-            ["useRecycleBin"] = definition.UseRecycleBin,
+            ["deleteMode"] = new JsonObject
+            {
+                ["a"] = definition.DeleteModeA.ToString(),
+                ["b"] = definition.DeleteModeB.ToString(),
+            },
+            ["acknowledgeUnrecoverableDeletes"] = definition.AcknowledgeUnrecoverableDeletes,
             ["baseExists"] = baseExists,
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,

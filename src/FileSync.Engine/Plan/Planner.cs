@@ -48,6 +48,12 @@ public sealed record PlanSummary
 
     public required int DeleteCount { get; init; }
 
+    /// <summary>
+    /// 其中**不可恢复**的删除项数（该侧配置为 <see cref="DeleteMode.Permanent"/>）。
+    /// 单独计数的理由：报告必须能回答「这轮有没有不可恢复的删除」，不能让用户去猜。
+    /// </summary>
+    public required int PermanentDeleteCount { get; init; }
+
     public required int CopyCount { get; init; }
 
     /// <summary>目录删除动作数量（执行阶段尚不启用，等待 T1.5 仅空目录回收能力）。</summary>
@@ -120,6 +126,7 @@ public sealed class Planner
         };
 
         var segmentPath = planPath + ".dir-delete";
+        var permanentDeleteCount = 0;
         DirectoryDeleteSegment? segment = null;
 
         try
@@ -174,17 +181,30 @@ public sealed class Planner
                     case SyncAction.DeleteToRecycle:
                     case SyncAction.DeletePermanent:
                         deleteCount++;
+
+                        if (item.Action == SyncAction.DeletePermanent)
+                        {
+                            permanentDeleteCount++;
+                        }
+
                         break;
                     case SyncAction.Copy:
                     case SyncAction.KeepBoth:
                         copyCount++;
                         break;
                     case SyncAction.DeleteDirectory:
+                    case SyncAction.DeleteDirectoryPermanent:
                         directoryDeleteCount++;
+
+                        if (item.Action == SyncAction.DeleteDirectoryPermanent)
+                        {
+                            permanentDeleteCount++;
+                        }
+
                         break;
                 }
 
-                if (item.Action == SyncAction.DeleteDirectory)
+                if (item.Action is SyncAction.DeleteDirectory or SyncAction.DeleteDirectoryPermanent)
                 {
                     // 目录删除走单独的后序段（子目录先于父目录）。
                     segment ??= new DirectoryDeleteSegment(segmentPath, header, _options.MaxEntriesPerBatch);
@@ -219,6 +239,7 @@ public sealed class Planner
                 SkippedCount = skipped,
                 AttentionPaths = attention,
                 DeleteCount = deleteCount,
+                PermanentDeleteCount = permanentDeleteCount,
                 CopyCount = copyCount,
                 DirectoryDeleteCount = directoryDeleteCount,
             };
@@ -241,6 +262,39 @@ public sealed class Planner
         {
             attention.Add(path.Value);
         }
+    }
+
+    /// <summary>是否属于删除类动作（回收、永久删除、目录两种删除）。</summary>
+    private static bool IsDeleteAction(SyncAction action) => action
+        is SyncAction.DeleteToRecycle
+        or SyncAction.DeletePermanent
+        or SyncAction.DeleteDirectory
+        or SyncAction.DeleteDirectoryPermanent;
+
+    /// <summary>
+    /// 把「删哪一侧」映射成「怎么删」：该侧策略是 <see cref="DeleteMode.Permanent"/>
+    /// 时，回收类动作换成对应的永久删除动作。非删除动作原样返回。
+    /// </summary>
+    private static SyncAction ApplyDeleteMode(SyncAction action, PlanDirection direction, SyncTask task)
+    {
+        var mode = direction switch
+        {
+            PlanDirection.ToA => task.DeleteModeA,
+            PlanDirection.ToB => task.DeleteModeB,
+            _ => DeleteMode.Recycle,
+        };
+
+        if (mode != DeleteMode.Permanent)
+        {
+            return action;
+        }
+
+        return action switch
+        {
+            SyncAction.DeleteToRecycle => SyncAction.DeletePermanent,
+            SyncAction.DeleteDirectory => SyncAction.DeleteDirectoryPermanent,
+            _ => action,
+        };
     }
 
     /// <summary>该计划项是否已被降级为“需人工处理”（连续永久失败达到阈值）。</summary>
@@ -286,10 +340,12 @@ public sealed class Planner
 
         var (action, direction) = mapped.Value;
 
+        // 逐侧删除落点：决策层只说「要删哪一侧」，落点是端点策略决定的（T2.3 延伸）。
+        action = ApplyDeleteMode(action, direction, task);
+
         // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
         // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
-        if ((action == SyncAction.DeleteToRecycle || action == SyncAction.DeleteDirectory)
-            && (!decision.CanDelete || _options.SuppressDeletions))
+        if (IsDeleteAction(action) && (!decision.CanDelete || _options.SuppressDeletions))
         {
             return null;
         }
@@ -350,8 +406,10 @@ public sealed class Planner
                 }
 
             case SyncAction.DeleteToRecycle:
+            case SyncAction.DeletePermanent:
                 {
                     // 删除类动作：目标必须存在且两侧观察都完整（否则不得据缺失删除）。
+                    // 永久删除与回收删除的前置条件完全相同，唯一区别是不留回收位置。
                     var target = direction == PlanDirection.ToB ? decision.B : decision.A;
 
                     if (target is not { Exists: true } || target.Fingerprint is not { Kind: FingerprintKind.Full })
@@ -365,7 +423,9 @@ public sealed class Planner
                         ExpectedTargetFileId = target.FileId,
                         ExpectedLength = target.Length,
                         TargetExpectedToExist = true,
-                        RecyclePath = RecyclePathOf(decision.Path, operationId, createdAtUtc),
+                        RecyclePath = action == SyncAction.DeleteToRecycle
+                            ? RecyclePathOf(decision.Path, operationId, createdAtUtc)
+                            : null,
                     };
                 }
 
@@ -384,6 +444,7 @@ public sealed class Planner
                 }
 
             case SyncAction.DeleteDirectory:
+            case SyncAction.DeleteDirectoryPermanent:
                 {
                     // 目录没有内容指纹：只记录「目标仍是目录」这一存在性前提。
                     var target = direction == PlanDirection.ToB ? decision.B : decision.A;

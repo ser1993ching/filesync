@@ -110,6 +110,76 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void 废弃的_no_recycle_返回2_并指向逐侧策略()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "旧配置",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--no-recycle");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--recycle-a", result.Error, StringComparison.Ordinal);
+
+        // 绝不允许「配置了但不生效」延续：不能建出任务。
+        var list = Run("--json", "task", "list");
+        Assert.DoesNotContain("旧配置", list.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 永久删除未显式承认_返回3_且不建任务()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "危险配置",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--recycle-b", "permanent");
+
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Contains("--i-accept-unrecoverable-deletes", result.Error, StringComparison.Ordinal);
+
+        var list = Run("--json", "task", "list");
+        Assert.DoesNotContain("危险配置", list.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 永久删除显式承认后_可建任务_且状态里逐侧可见()
+    {
+        var add = Run(
+            "--json",
+            "task", "add",
+            "--name", "NAS永久删",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--task-id", "perm-cli",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var status = Run("--json", "status", "--task-id", "perm-cli");
+        Assert.Equal(ExitCodes.Success, status.Code);
+        Assert.Contains("\"permanent\"", status.Output.Replace(" ", string.Empty), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("acknowledgeUnrecoverableDeletes", status.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void recycle取值非法_返回2()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "坏取值",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--recycle-a", "maybe");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("recycle", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 任务不存在_返回3()
     {
         var result = Run("status", "--task-id", "根本没有这个任务");

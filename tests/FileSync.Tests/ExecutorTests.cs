@@ -849,6 +849,100 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task ExecuteDeletePermanent_RemovesFileWithoutRecycleAndKeepsAudit()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint().AddFile("gone.txt", "payload"u8.ToArray());
+        var journal = new RecordingStateStore();
+
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-perm-delete-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeletePermanent,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("gone.txt"),
+            ExpectedTargetFingerprint = Fingerprint("payload"u8.ToArray()),
+            ExpectedLength = "payload".Length,
+            TargetExpectedToExist = true,
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.Null(await target.GetMetadataAsync(item.RelativePath, CancellationToken.None));
+
+            // 关键：不进回收区（永久删除没有回收对象）。
+            Assert.Null(target.LastRecyclePath);
+
+            // 审计记录必须存在，且在删除之前写入。
+            var auditIndex = journal.Records.FindIndex(r => r.Type == StateRecordType.PermanentDeleteRecorded);
+            var completedIndex = journal.Records.FindIndex(r => r.Type == StateRecordType.OperationCompleted);
+            Assert.True(auditIndex >= 0, "永久删除没有落审计记录。");
+            Assert.True(auditIndex < completedIndex, "审计记录必须写在删除完成之前。");
+
+            var audit = JsonSerializer.Deserialize<PermanentDeleteAuditView>(journal.Records[auditIndex].Payload.Span);
+            Assert.NotNull(audit);
+            Assert.Equal("gone.txt", audit.Path);
+            Assert.Equal("b", audit.Side);
+            Assert.Equal("op-perm-delete-0001", audit.OperationId);
+            Assert.Equal("payload".Length, audit.Length);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDeleteDirectoryPermanent_RefusesNonEmptyDirectory()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint();
+        var target = new FakeEndpoint()
+            .AddDirectory("keep")
+            .AddFile("keep/child.txt", "x"u8.ToArray());
+
+        var item = new SyncPlanItem
+        {
+            OperationId = "op-perm-dir-0001",
+            TaskId = "task-1",
+            ScanEpochId = Guid.NewGuid(),
+            Action = SyncAction.DeleteDirectoryPermanent,
+            Direction = PlanDirection.ToB,
+            RelativePath = RelativePath.Parse("keep"),
+            TargetExpectedToExist = true,
+        };
+
+        try
+        {
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, new RecordingStateStore(),
+                new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, summary.FailedCount);
+            Assert.NotNull(await target.GetMetadataAsync(RelativePath.Parse("keep"), CancellationToken.None));
+            Assert.NotNull(await target.GetMetadataAsync(RelativePath.Parse("keep/child.txt"), CancellationToken.None));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteRefusesPlanWhenDeleteCountExceedsAbsoluteThreshold()
     {
         // FR-05：删除条目数超绝对阈值 → 整个计划拒绝执行，什么都不许动。
@@ -2039,6 +2133,20 @@ public sealed class ExecutorTests
                 }
             }
         }
+    }
+
+    /// <summary>审计载荷的测试侧只读投影（生产侧载荷类型是 private）。</summary>
+    private sealed record PermanentDeleteAuditView
+    {
+        public string OperationId { get; init; } = string.Empty;
+
+        public string Side { get; init; } = string.Empty;
+
+        public string Path { get; init; } = string.Empty;
+
+        public string Kind { get; init; } = string.Empty;
+
+        public long Length { get; init; }
     }
 
     private static SyncTask CreateTask(FakeEndpoint source, FakeEndpoint target) => new()

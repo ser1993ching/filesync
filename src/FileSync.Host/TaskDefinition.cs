@@ -30,8 +30,31 @@ public sealed record TaskDefinition
     /// <summary>冲突策略；默认 KeepBoth（已确认的产品决策，不得改默认值）。</summary>
     public ConflictPolicy ConflictPolicy { get; init; } = ConflictPolicy.KeepBoth;
 
-    /// <summary>删除是否先进入回收区（产品默认开启）。</summary>
-    public bool UseRecycleBin { get; init; } = true;
+    /// <summary>A 侧删除落点策略；默认回收区（可恢复）。</summary>
+    public DeleteMode DeleteModeA { get; init; } = DeleteMode.Recycle;
+
+    /// <summary>B 侧删除落点策略；默认回收区（可恢复）。</summary>
+    public DeleteMode DeleteModeB { get; init; } = DeleteMode.Recycle;
+
+    /// <summary>
+    /// 是否显式承认「不可恢复的删除」。
+    ///
+    /// 任一侧配置为 <see cref="DeleteMode.Permanent"/> 时，这个字段必须为 true，
+    /// 否则配置校验失败（退出码 3）。理由：永久删除没有第二道防线可退，
+    /// 只能靠用户在配置那一刻明确知道自己在做什么。
+    /// </summary>
+    public bool AcknowledgeUnrecoverableDeletes { get; init; }
+
+    /// <summary>
+    /// 旧版字段（保留只为识别与拒绝）。
+    ///
+    /// 历史上 <c>--no-recycle</c> 会写 <c>false</c>，但引擎从未读过它 ——
+    /// 也就是说它**从未生效**：配置成 false 的任务照样往回收区删。
+    /// 现在改为逐侧显式策略（<see cref="DeleteModeA"/> / <see cref="DeleteModeB"/>）；
+    /// 读到 true 视为等价默认值照常加载，读到 false 一律拒绝（退出码 3），
+    /// 绝不允许「配置了但不生效」静默延续。
+    /// </summary>
+    public bool? UseRecycleBin { get; init; }
 
     /// <summary>单次运行的传输并发上限；默认 1。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;

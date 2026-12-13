@@ -427,7 +427,6 @@ public static class MemoryAcceptanceCommand
             EndpointB = endpointB,
             Direction = SyncDirection.TwoWay,
             ConflictPolicy = ConflictPolicy.KeepBoth,
-            UseRecycleBin = true,
         };
 
         using var workspace = TaskWorkspace.Create(spec.StateRoot, task);

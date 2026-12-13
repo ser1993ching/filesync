@@ -35,6 +35,13 @@ public enum SyncAction
     /// 用于两侧都已确认目录不存在的情况。
     /// </summary>
     RemoveDirectoryBase,
+
+    /// <summary>
+    /// 直接删除目标端空目录（<see cref="DeleteMode.Permanent"/> 侧）。
+    /// 与 <see cref="DeleteDirectory"/> 的唯一区别是不留回收占位，
+    /// 因此**先落审计记录再删**，且空目录校验（非空拒绝、不递归）完全一致。
+    /// </summary>
+    DeleteDirectoryPermanent,
 }
 
 /// <summary>计划项方向。</summary>

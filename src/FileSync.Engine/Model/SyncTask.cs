@@ -20,8 +20,11 @@ public sealed record SyncTask
 
     public ConflictPolicy ConflictPolicy { get; init; } = ConflictPolicy.KeepBoth;
 
-    /// <summary>删除是否先进入回收区（产品默认开启）。</summary>
-    public bool UseRecycleBin { get; init; } = true;
+    /// <summary>A 侧删除落点策略；默认进回收区（可恢复）。</summary>
+    public DeleteMode DeleteModeA { get; init; } = DeleteMode.Recycle;
+
+    /// <summary>B 侧删除落点策略；默认进回收区（可恢复）。</summary>
+    public DeleteMode DeleteModeB { get; init; } = DeleteMode.Recycle;
 
     /// <summary>单次运行的传输并发上限；默认 1。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;

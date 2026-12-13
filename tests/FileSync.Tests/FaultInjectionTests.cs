@@ -427,7 +427,6 @@ public sealed class FaultInjectionTests
                 EndpointB = EndpointB,
                 Direction = SyncDirection.TwoWay,
                 ConflictPolicy = ConflictPolicy.KeepBoth,
-                UseRecycleBin = true,
             };
 
             Workspace = TaskWorkspace.Create(StateRoot, Task);

@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Tasks;
 using System.Buffers;
 using System.Text.Json;
 using FileSync.Abstractions.Content;
@@ -452,7 +453,8 @@ public sealed class Executor
 
             if (item.Action is SyncAction.DeleteToRecycle
                 or SyncAction.DeletePermanent
-                or SyncAction.DeleteDirectory)
+                or SyncAction.DeleteDirectory
+                or SyncAction.DeleteDirectoryPermanent)
             {
                 deletes++;
             }
@@ -622,6 +624,8 @@ public sealed class Executor
                 SyncAction.RemoveBase => await ExecuteRemoveBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.CreateDirectory => await ExecuteCreateDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.DeleteDirectory => await ExecuteDeleteDirectoryAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.DeletePermanent => await ExecuteDeletePermanentAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.DeleteDirectoryPermanent => await ExecuteDeleteDirectoryPermanentAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.RemoveDirectoryBase => await ExecuteRemoveDirectoryBaseAsync(item, task, journal, ct).ConfigureAwait(false),
                 _ => Skipped(item, "不支持的动作"),
             };
@@ -1167,6 +1171,205 @@ public sealed class Executor
     ///
     /// 失败时只清理**本操作创建的空占位**，不得动源目录内容。
     /// </summary>
+    /// <summary>
+    /// 永久删除文件（该侧策略为 DeleteMode.Permanent）。
+    ///
+    /// 与回收删除的区别只有一处：没有「旧版本已进回收区」这个提交点，
+    /// 因此**先落审计记录再删** —— 删完之后没有任何东西能说明这里原来有什么。
+    /// 其余顺序与回收删除一致（Prepared → 前置校验 → 删除 → 复核 → Completed → 墓碑），
+    /// 这样崩溃恢复的收敛路径与回收删除保持一致：删除已发生但墓碑没写时，
+    /// 下一轮扫描会重新得到同一条删除判定，走「目标已不在」分支补写墓碑。
+    /// </summary>
+    private async Task<ExecutionItemResult> ExecuteDeletePermanentAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var targetMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (targetMeta is null)
+        {
+            var gone = Tombstone(item, side);
+            await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+                .ConfigureAwait(false);
+
+            return new ExecutionItemResult
+            {
+                Item = item,
+                Succeeded = true,
+                ErrorKind = null,
+                ErrorMessage = null,
+                RetryClass = RetryClass.None,
+                BaseEntry = gone,
+            };
+        }
+
+        // 执行前复核目标身份与内容：文件已变化时不得按旧计划删除。
+        var targetError = await ValidateTargetPreconditionAsync(item, target, item.RelativePath, targetMeta, ct)
+            .ConfigureAwait(false);
+        if (targetError is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, targetError);
+        }
+
+        // 审计先行：这是「不可恢复」唯一的证据来源。
+        await AppendPermanentDeleteAuditAsync(journal, task.TaskId, item, side, targetMeta, ct).ConfigureAwait(false);
+
+        try
+        {
+            await target.DeleteAsync(item.RelativePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            return Failed(item, ex.Kind, $"永久删除失败：{ex.Message}");
+        }
+
+        // 复核：删除必须真的发生（端点可能报了成功但没删）。
+        var remaining = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (remaining is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "永久删除后目标仍然存在，删除未确认。");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var tombstone = Tombstone(item, side);
+        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = tombstone,
+        };
+    }
+
+    /// <summary>
+    /// 永久删除空目录（该侧策略为 DeleteMode.Permanent）。
+    ///
+    /// 「仅空目录、非递归」的保护与回收删除完全一致：先枚举子项，非空一律拒绝。
+    /// 这里不用回收占位，因此不需要回收区能力；真正删除走 DeleteEmptyDirectoryAsync
+    /// （RemoveDirectoryW 语义，非空必失败，绝不会递归）。
+    /// </summary>
+    private async Task<ExecutionItemResult> ExecuteDeleteDirectoryPermanentAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var targetMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (targetMeta is null)
+        {
+            var gone = DirectoryTombstone(item);
+            await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+                .ConfigureAwait(false);
+
+            return new ExecutionItemResult
+            {
+                Item = item,
+                Succeeded = true,
+                ErrorKind = null,
+                ErrorMessage = null,
+                RetryClass = RetryClass.None,
+                BaseEntry = gone,
+            };
+        }
+
+        if (targetMeta.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标路径已是文件，拒绝删除目录：{item.RelativePath}");
+        }
+
+        // 空目录校验：非空（含未知/冲突子项）一律拒绝，不动任何内容。
+        var child = await FirstChildAsync(target, item.RelativePath, ct).ConfigureAwait(false);
+        if (child is not null)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"目录非空（含子项 {child}），拒绝删除：{item.RelativePath}。");
+        }
+
+        await AppendPermanentDeleteAuditAsync(journal, task.TaskId, item, side, targetMeta, ct).ConfigureAwait(false);
+
+        try
+        {
+            await target.DeleteEmptyDirectoryAsync(item.RelativePath, ct).ConfigureAwait(false);
+        }
+        catch (EndpointException ex)
+        {
+            return Failed(item, ex.Kind, $"永久删除目录失败：{ex.Message}");
+        }
+
+        var remaining = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (remaining is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "永久删除后目录仍然存在，删除未确认。");
+        }
+
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        var tombstone = DirectoryTombstone(item);
+        await AppendAsync(journal, StateRecordType.TombstoneRecorded, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = tombstone,
+        };
+    }
+
+    /// <summary>
+    /// 永久删除审计记录。内容只取「删除前一刻」的元数据，不读文件内容：
+    /// 读内容会让每条永久删除多一次全量 IO，而审计要回答的是「删了什么、多大、什么时候」，
+    /// 不是「内容是不是我要的」（后者由前置校验负责）。
+    /// </summary>
+    private async Task AppendPermanentDeleteAuditAsync(
+        IStateStore journal,
+        string taskId,
+        SyncPlanItem item,
+        string side,
+        FileMetadata meta,
+        CancellationToken ct)
+    {
+        var payload = new PermanentDeleteAuditPayload
+        {
+            OperationId = item.OperationId,
+            Side = side,
+            Path = item.RelativePath.Value,
+            Kind = meta.Kind.ToString(),
+            Length = meta.Length,
+            LastWriteTimeUtc = meta.LastWriteTimeUtc,
+            RecordedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
+        await journal.AppendAsync(StateRecordType.PermanentDeleteRecorded, taskId, bytes, ct).ConfigureAwait(false);
+    }
+
     private async Task<ExecutionItemResult> ExecuteDeleteDirectoryAsync(
         SyncPlanItem item,
         SyncTask task,
@@ -1575,6 +1778,24 @@ public sealed class Executor
 
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
         await journal.AppendAsync(type, taskId, bytes, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>永久删除审计载荷（StateRecordType.PermanentDeleteRecorded）。</summary>
+    private sealed record PermanentDeleteAuditPayload
+    {
+        public required string OperationId { get; init; }
+
+        public required string Side { get; init; }
+
+        public required string Path { get; init; }
+
+        public required string Kind { get; init; }
+
+        public required long Length { get; init; }
+
+        public required DateTimeOffset LastWriteTimeUtc { get; init; }
+
+        public required DateTimeOffset RecordedAtUtc { get; init; }
     }
 
     private static ScanEntry Tombstone(SyncPlanItem item, string side) => new()

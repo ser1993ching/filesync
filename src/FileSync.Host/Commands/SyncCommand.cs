@@ -121,6 +121,7 @@ public static class SyncCommand
                     ["itemCount"] = result.Plan.ItemCount,
                     ["skippedCount"] = result.Plan.SkippedCount,
                     ["deleteCount"] = result.Plan.DeleteCount,
+                    ["permanentDeleteCount"] = result.Plan.PermanentDeleteCount,
                     ["copyCount"] = result.Plan.CopyCount,
                     ["attentionPaths"] = JsonEnvelope.ToArray(result.Plan.AttentionPaths),
                 },
@@ -216,6 +217,13 @@ public static class SyncCommand
         {
             $"计划：{result.Plan.ItemCount} 项（复制 {result.Plan.CopyCount}、删除 {result.Plan.DeleteCount}、无需处理或跳过 {result.Plan.SkippedCount}）",
         };
+
+        // 不可恢复的删除必须在文本输出里单独点名：数字混在 deleteCount 里等于没告知。
+        if (result.Plan.PermanentDeleteCount > 0)
+        {
+            lines.Add(
+                $"⚠ 其中 {result.Plan.PermanentDeleteCount} 项为**永久删除**（该侧策略为 permanent，不可恢复）。");
+        }
 
         if (result.Execution is null)
         {
