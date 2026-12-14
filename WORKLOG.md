@@ -75,6 +75,11 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
     `performed=false` + `skipped=true` + `thresholdBytes`/`journalBytes`）、`--side a|b` 压该侧端点
     state root 下的 journal（未配置退 3，**不静默退回默认那份**）、`status` 新增
     `journals: {default,a,b}` 并**保留** `journalBytes`。自动阈值触发**仍未做**（有意）。详见 §43。
+18. **Card K（审计报告保留策略）✅**：`<stateRoot>/reports/` 不再只进不出 ——
+    保留最近 30 份 + 90 天**双阈值任一满足即清**；只删名字能对上 `audit-<yyyyMMddHHmmss>Z[-N].md`
+    且时间可解析的文件（`notes.md` 之类**一律不动**）；每份删除前**先落**
+    `StateRecordType.AuditReportPurged`（已进 `JournalCompactor.NeverDrop`），记录写不进去就一份都不删；
+    清理失败**不改变退出码**，只在 stderr + `result.auditReportRetention.warning` 明说降级。详见 §44。
 
 最新本地门禁：**745 项测试**，733 passed、12 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
@@ -2671,3 +2676,101 @@ Build 0/0、Test **729 = 717 通过 / 12 跳过 / 0 失败**、Format 干净。
   实际只能处理「用户/将来引擎放过去的那一份」；Card J 保证的是**CLI 的定位与提示正确**，
   不是「端点 journal 已被引擎产出」。真机多 journal 场景要等引擎改造。
 - `status` 只统计 `journal/state.log`，不统计 `segment-*.log` 等历史段文件。
+
+## 44. 2026-12-14：Card K —— 审计报告保留策略（`reports/` 双阈值清理，先落记录再删）
+
+> 背景：Card H（`63f8f8a`）把「到期强制全量」的那一轮落成
+> `<stateRoot>/reports/audit-<UTC>.md`，执行者自己把「**无保留策略，只增不删**」列为剩余风险第 1 条。
+> 这份目录要是无限长，迟早有人为了省空间手工 `rm` —— 那才是真正的「悄悄删审计证据」。
+> 所以清理必须由程序做，而且做的时候要留痕。
+
+### 44.1 做法
+
+1. **双阈值，任一满足即清**（`AuditReportWriter.RetentionOptions`）：
+   `MaxReports = 30` 份（含本轮刚写的）、`MaxAgeDays = 90` 天。不是「同时满足」——
+   那是永远不清。份数清理按「最旧优先」，天数清理只看报告时间。
+2. **只删认得出的文件**。文件名必须匹配 `^audit-(\d{14})Z(-\d{1,4})?\.md$` **且**
+   那 14 位能被 `TryParseExact("yyyyMMddHHmmss")` 解出来。名字对不上（`notes.md`、
+   `audit-bad.md`、`AUDIT-…md`、`audit-…txt`）或位数对但时间非法（13 月 32 日）
+   → 一律**不动**，只计入 `Unrecognized` 报给用户看。
+   「猜一个时间然后删掉一份自己看不懂的文件」比不清理坏得多。
+3. **先落审计记录，再删**（`StateRecordType.AuditReportPurged`，payload：文件名 / 理由
+   `count`|`age` / 报告时间 / 长度 / 清理时刻）。与 `PermanentDeleteRecorded` 同一纪律。
+   而且实现上分成**两个阶段**：先把这一批的审计记录**全部**写完，再开始删。
+   记录任一写失败 → 这一批**一份都不删**（`SkippedWithoutAudit`），报「本轮不清理任何旧报告」。
+   这样「删了几份」永远等于「记录落了几条」，不会出现「记录写到一半、文件已经删了一半」的中间态。
+4. **该记录进 `JournalCompactor.NeverDrop`**（只加一行）：压缩时丢掉它，就等于「删了没证据」。
+5. **触发点 = 写报告之后、同一次运行里**（`SyncCommand.PurgeAuditReportsAsync`），不起定时器。
+   没写报告的一轮（未到期 / 预览 / 根本没开审计）**连目录都不碰**。
+6. **失败不许让同步失败**：清理里所有 `IOException` / `UnauthorizedAccessException`
+   收敛成 `PurgeResult.Failure`，调用方写 stderr 告警 + 在输出里加一行「保留策略降级」，
+   **退出码仍然由同步结果决定**。`JSON` 侧新增 `result.auditReportRetention`
+   （`deleted` / `count` / `age` / `deleteFailed` / `skippedWithoutAudit` / `unrecognized` / `warning`），
+   本轮没清理时是 `null`。
+7. 删除动作**只有 `File.Delete`**（不 Move、不进回收区）：报告是我们自己产出的可再生文件，
+   与用户数据的删除语义没有任何关系；证据的补偿手段是 journal 里那条记录。
+
+### 44.2 坑
+
+1. **「先删后记」这种实现最容易写反**。第一版是「一条记录 + 一份删除」交替写，看起来也对，
+   但第 2 条记录写失败时第 1 份已经删了 —— 调用方拿到的是一次中间态，
+   而「本轮删了几份」要和 journal 对齐就得去数写了多少条。改成**整批记录先落、再删**
+   之后只有两种结局：全落 → 全删；任一失败 → 全不删。用例把第二种钉死了
+   （journal 目录被一个同名**文件**占位 → 文件一个不少、`Deleted == 0`、`Degraded == true`）。
+2. **默认阈值 30 份靠跑 CLI 测不出来**：真要跑 31 轮「到期强制全量」，
+   得跨 24 小时或每轮 `--audit-max-runs 1` 刷 60 轮。所以份数/天数两条用例直接调
+   `PurgeAsync`（纯文件 + 真 `JournalStateStore`），CLI 接线由一条端到端用例单独盯
+   （造一份 200 天前的报告 → 跑一轮 `--run` → 它必须没了，`notes.md` 必须还在，
+   `result.auditReportRetention.deleted == 1`，journal 里真有那条记录）。
+3. **`reports` 被一个同名文件占位**时，写报告失败（Card H 的行为，stderr 告警）与
+   「保留策略根本没跑」是同一件事：`auditReportRetention` 为 `null` 而不是「删了 0 份」——
+   `null` 说「这一轮没有结论」，`0` 说「我看了，没删」，两者处置不同。
+4. **`dotnet build` 的增量缓存会骗人**：Card J 的未提交改动（`StatusCommand` / `JournalCommand`）
+   被我用 `git stash` 临时收起来复跑基线时，`CoreCompile` 判了「输出比输入新」直接跳过，
+   但 `CopyFilesToOutputDirectory` 仍然把**旧的** `FileSync.Host.dll` 复制出去 ——
+   于是内存里是旧代码、磁盘上是新时间戳，`HostCliTests` 三条用例假红了几分钟。
+   定位手段：`grep -a` 直接查 dll 里的中文字符串字面量（`grep -a -c "未配置该侧" dll`），
+   确认「源码里的新字符串根本不在二进制里」。**遇到「测试报的行为与源码不符」先查二进制，
+   别怀疑逻辑**；`--no-incremental -p:UseSharedCompilation=false` 复跑即真绿（74/74）。
+   注意 `artifacts/` 里编译产物当前混有 Card J 的字节，本卡没有清理它们（不是我的文件）。
+
+### 44.3 用例（+9，全部在 `tests/FileSync.Tests/AuditReportTests.cs`）
+
+1. 超份数上限（5 份、上限 3）→ 最旧 2 份被删、最新 3 份在、journal 里 2 条 `count` 记录（带长度）；
+2. 超天数（200 / 400 天前 + 1 天前，上限 90 天）→ 旧的 2 份被删、近的 1 份在、记录理由全是 `age`；
+3. **名字对不上的 7 种形态全部还在**（`notes.md` / `audit-bad.md` / 位数不对 / 13 月 32 日 /
+   `.md.bak` / 大写 `AUDIT-` / `.txt`），同时真报告确实被删了 1 份，`Unrecognized == 7`；
+4. 未超阈值 → 候选为空、一份不删、`Degraded == false`、**journal 里一条清理记录都没有**；
+5. 顺序：journal 不可写 → 文件一个不少、`Deleted == 0`、`SkippedWithoutAudit == 1`、`Degraded`；
+   journal 可写 → 记录在、文件没了，并能从 journal 复述（文件名 / 理由 / 长度）；
+6. 端到端（真 CLI）：200 天前的报告被清、`notes.md` 还在、JSON 的
+   `auditReportRetention.{deleted,count,age,warning}` 逐项断言、journal 里真有记录、退出码 0；
+7. 清理与写报告**都**失败（`reports` 是文件）→ 同步仍然 `ExitCodes.Success`、
+   `auditReportPath`/`auditReportRetention` 都是 `null`、stderr 有一句「审计报告写入失败」。
+
+### 44.4 门禁
+
+- Build 0 warning / 0 error（11 projects）；
+- Test **752 项 = 740 通过 / 12 跳过 / 0 失败**（基线 703 → 752，+9 本卡；
+  差额是同时在工作区里未提交的 Card J 用例，`HostCliTests` 增的那批）；
+- `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净（exit 0）；
+- 两个改过的文件均 CRLF（`file` 逐个核对）；`src/**` 只动 `AuditReportWriter.cs`、
+  `IStateStore.cs`（枚举末尾追加）、`JournalCompactor.cs`（`NeverDrop` 一行）、
+  `SyncCommand.cs`（接线），**未动 Engine / Leases / JournalCommand / CommandLine / docs**；
+- `AuditReportTests` 15 项全绿（7 项既有 + 8 项新增；第 9 项是端到端那条）。
+- **NAS 离线，12 项 SMB 跳过是预期；本卡不构成 NAS 验收。**
+
+### 44.5 仍然存在的风险 / 没做的事
+
+1. **阈值不可配**：`MaxReports` / `MaxAgeDays` 现在是常量，任务定义与 CLI 都没有开关
+   （要改 `TaskDefinition` 契约，得报 t34）。真要按任务调，下一刀再说。
+2. **文件名里的时间是「报告时间的唯一来源」**：报告被人在外部改名（比如 `audit-old.md`）
+   之后就彻底不在清理范围内了 —— 这是有意的（认不出就不动），代价是目录可能被改名文件塞满。
+3. **同一秒撞名的 `-N` 后缀在排序里只是「同一时间的次级序」**，不是严格写入顺序：
+   极端情况下（同一秒内 ≥2 份）被清掉的那份可能与「你以为最旧的」差一个后缀。
+   影响仅限于「多留一份」或「少留一份同一秒的」，不会误删新报告（时间相同即同批）。
+4. **排序在内存里做**：`SelectExpired` 把全部认得的文件名装进一个 `List`。30 份的上限下这无所谓，
+   但如果有人手工塞进十万份合法命名的文件，这一步会占几十 MB。没有做流式 Top-N（不值得）。
+5. **不做跨轮去重**：如果某一轮「记录已落、删除失败」，下一轮会再判成候选并**再写一条记录**。
+   于是 journal 里可能出现同一文件的两条 `AuditReportPurged`。这是保守的方向
+   （多一条记录 ≠ 少一份证据），但「一个文件到底被删了几次」得按记录时间读。

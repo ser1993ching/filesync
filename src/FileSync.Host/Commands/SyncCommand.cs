@@ -158,6 +158,11 @@ public static class SyncCommand
                 audit,
                 auditSource);
 
+            // 审计报告保留策略（Card K）：只在一份报告刚落地的那一轮清 ——
+            // 不等定时器，因为「目录变大」这件事本身就是写报告带来的。
+            var purge = await PurgeAuditReportsAsync(context, workspace, definition, auditReportPath, ct)
+                .ConfigureAwait(false);
+
             var payload = new JsonObject
             {
                 ["taskId"] = definition.TaskId,
@@ -180,6 +185,21 @@ public static class SyncCommand
                 },
                 // 未产生报告时为 null（脚本据此判断「这一轮有没有报告要看」）。
                 ["auditReportPath"] = auditReportPath,
+
+                // 保留策略（Card K）：null = 本轮没清理（没写报告 / 未超阈值）；
+                // 非 null 时 deleted 是真正删掉的份数，warning 是降级原因（不影响退出码）。
+                ["auditReportRetention"] = purge is null
+                    ? null
+                    : new JsonObject
+                    {
+                        ["deleted"] = purge.Deleted,
+                        ["count"] = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonCount),
+                        ["age"] = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonAge),
+                        ["deleteFailed"] = purge.DeleteFailed,
+                        ["skippedWithoutAudit"] = purge.SkippedWithoutAudit,
+                        ["unrecognized"] = purge.Unrecognized,
+                        ["warning"] = purge.Failure,
+                    },
                 ["plan"] = new JsonObject
                 {
                     ["itemCount"] = result.Plan.ItemCount,
@@ -227,7 +247,7 @@ public static class SyncCommand
                 "sync",
                 payload,
                 diagnostics,
-                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath));
+                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath, purge));
         }
     }
 
@@ -254,9 +274,9 @@ public static class SyncCommand
         result.Execution?.FailedCount ?? 0);
 
     /// <summary>
-    /// 到期强制全量的那一轮写一份人可复核的审计报告；不满足条件时返回 null。
+    /// 写审计报告（三条件同时成立才写）；不满足条件时返回 null。
     ///
-    /// 三个条件同时成立才写：
+    /// 三个条件：
     /// <list type="number">
     /// <item>启用了周期对账且**本轮确实因审计到期而强制全量**（未到期不写 —— 否则日报会把要复核的那份埋掉）；</item>
     /// <item>不是预览（预览的契约是「不产生任何写操作」，报告也是写）；</item>
@@ -303,6 +323,61 @@ public static class SyncCommand
         }
     }
 
+    /// <summary>
+    /// 审计报告保留策略（Card K）：本轮写了报告就顺手清一次超阈值的老报告。
+    ///
+    /// 三条纪律：
+    /// <list type="number">
+    /// <item>**只在本轮真写了报告时清**：没写报告的一轮没有新证据，也就没有「目录在长」的问题；
+    /// 同时避免把一次纯读取的往返变成写操作（预览连报告目录都不碰）。</item>
+    /// <item>**先落审计记录再删**（在 <see cref="AuditReportWriter.PurgeAsync"/> 里）：删完就没证据了。</item>
+    /// <item>**失败不许让同步失败**：所有异常在这里收敛成告警 + 输出里的一条降级说明，
+    /// 退出码由同步结果决定，与清理无关。</item>
+    /// </list>
+    /// </summary>
+    private static async Task<AuditReportWriter.PurgeResult?> PurgeAuditReportsAsync(
+        CliContext context,
+        TaskWorkspace workspace,
+        TaskDefinition definition,
+        string? auditReportPath,
+        CancellationToken ct)
+    {
+        if (auditReportPath is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var result = await AuditReportWriter.PurgeAsync(
+                    Path.GetDirectoryName(auditReportPath)!,
+                    workspace.Journal,
+                    definition.TaskId,
+                    new AuditReportWriter.RetentionOptions(),
+                    ct)
+                .ConfigureAwait(false);
+
+            // 只有「真出了状况」才告警：未超阈值是常态，不该每轮都刷一行。
+            if (result.Degraded)
+            {
+                context.Error.WriteLine($"警告：审计报告保留策略降级（不影响本轮同步结果）：{result.Failure}");
+            }
+
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            // 取消是调用方的事：原样抛出（别把一次取消说成「清洁降级」）。
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // 包括 journal 已损坏这类意外：旁路证据的维护绝不影响同步结论。
+            context.Error.WriteLine($"警告：审计报告保留策略失败（不影响本轮同步结果）：{ex.Message}");
+            return new AuditReportWriter.PurgeResult { Failure = ex.Message };
+        }
+    }
+
     private static string Describe(SyncRunResult result)
     {
         if (result.Execution?.RequiresConfirmation == true)
@@ -327,7 +402,8 @@ public static class SyncCommand
         SyncRunResult result,
         string auditSource,
         bool auditOverridden,
-        string? auditReportPath)
+        string? auditReportPath,
+        AuditReportWriter.PurgeResult? purge)
     {
         var lines = new List<string>
         {
@@ -354,6 +430,25 @@ public static class SyncCommand
         if (auditReportPath is not null)
         {
             lines.Add($"审计报告：{auditReportPath}");
+        }
+
+        // 保留策略（Card K）：删了几份必须说出来 —— 「悄悄删审计证据」是这个项目里最不能接受的
+        // 动作，即使删的是自己产出的旧报告。降级也要明说（失败不许静默，但也不许改退出码）。
+        if (purge is not null && (purge.Deleted > 0 || purge.Degraded))
+        {
+            if (purge.Deleted > 0)
+            {
+                var byCount = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonCount);
+                var byAge = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonAge);
+                lines.Add(
+                    $"已按保留策略清理 {purge.Deleted} 份旧审计报告（超出份数上限 {byCount} 份 / 超出保留天数 {byAge} 份）；"
+                    + "删除前已写入 journal（AuditReportPurged）。");
+            }
+
+            if (purge.Degraded)
+            {
+                lines.Add($"⚠ 审计报告保留策略降级（本轮同步结论不受影响）：{purge.Failure}");
+            }
         }
 
         // 不可恢复的删除必须在文本输出里单独点名：数字混在 deleteCount 里等于没告知。

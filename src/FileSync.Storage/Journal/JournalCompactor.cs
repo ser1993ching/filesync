@@ -38,6 +38,7 @@ public static class JournalCompactor
         StateRecordType.TemporaryFileDeleted,
         StateRecordType.TemporaryFileQuarantined,
         StateRecordType.RecycleEntryPurged,
+        StateRecordType.AuditReportPurged,
     ];
 
     /// <summary>只保留最后一条的标记类记录（所有消费方都只取最后一条）。</summary>

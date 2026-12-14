@@ -72,6 +72,13 @@ public enum StateRecordType
     // 压缩后保留记录的序号会**重编号**（JournalReader 要求连续），此记录的序号是最小值。
     JournalCompacted,
     AuditDeferred,
+
+    // 审计报告保留策略（work-night-exec/CARD-K.md）。
+    // AuditReportPurged：「reports/」下一份旧报告即将被清理，**先落这条记录再删**
+    //   （与 PermanentDeleteRecorded 同一纪律：删完就没证据了）。
+    //   payload：被删文件名 / 理由（count 份数 / age 天数）/ 报告时间 / 长度 / 清理时刻。
+    //   压缩时必须留下（见 JournalCompactor.NeverDrop）—— 丢了就等于「删了没证据」。
+    AuditReportPurged,
 }
 
 /// <summary>
