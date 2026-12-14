@@ -2463,3 +2463,207 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
    续租时 `AcquiredAtUtc` 保持首次获取时间，所以「最后一次续租是什么时候」看不出来。
    要加得改 `TaskLease` 契约（报 t34），本卡没动。
 6. **未做优先级/公平性**：并发接管纯粹「抢」，快的赢，没有队列。
+
+## 45. 2026-12-14：Card L —— 用户文档（T5.5 首刀）：`使用手册` + `已知限制`
+
+### 45.1 背景：`docs/` 里只有规范，没有面向使用者的东西
+
+`docs/` 下面全是 PRD / v3 系列**规范**（「应该怎样」），`docs/任务计划.md` 的 T5.5（用户文档 /
+已知限制 / 恢复手册）仍是 ⬜。结果是：一个拿到仓库的人没法从零跑起来，也没法知道
+哪些东西「看着该有、其实没有」。本卡补这两件事，**只写新文件、不改任何既有文档**。
+
+### 45.2 做了什么
+
+新增两个中文文档（CRLF）：
+
+1. `docs/使用手册.md` —— 从零到跑起来：`doctor` → `task add` → `sync --preview/--run` →
+   `status` → `recover` → `journal --compact`，外加逐侧删除策略、端点级数据目录、
+   周期对账与审计报告、六档退出码表、`--json` 脚本用法、常见失败对策、最小完整流程。
+2. `docs/已知限制.md` —— 只写**当前确实没做/没验**的东西（见 45.4 清单），每条给取证位置。
+
+### 45.3 写文档时**核实到的、与任务卡措辞不一致**的地方（重要）
+
+任务卡把逐侧删除策略写成 `--delete-mode-a/-b`，**仓库里实际是 `--recycle-a/-b`**
+（`src/FileSync.Host/Commands/TaskCommands.cs` 的 `AddSpec` / `TryParseDeleteMode`，
+help 文本同）。用 `--delete-mode-a` 实测直接 **退出码 2**：
+
+```
+$ FileSync.Host.exe task add --name p2 --root-a A --root-b B --delete-mode-a recycle
+错误[usage_error]：未知选项 '--delete-mode-a'。   # EXIT=2
+```
+
+文档按**代码实际行为**写（`--recycle-a/-b`），并在手册 §2.2 显式点明「不是 `--delete-mode-a`」。
+
+其余用实测固定下来的行为（都在临时目录里真跑过，跑完已删）：
+
+| 断言 | 实测退出码 |
+|---|---|
+| `task add --recycle-a permanent`（无 ack） | 3 |
+| `--state-root-a` 落在同步 root 内（F15） | 3 |
+| `--state-root-a` 在 C:、root 在 E:（回收区跨卷） | 3 |
+| `--exclude` / `--no-recycle` / `--direction one-way-a-to-b` / 只给 `--audit-max-runs` | 2 |
+| `sync --preview --run` 同时给 | 2 |
+| `journal --compact` 对从未跑过的任务 | 3 |
+| 正常 preview / run / status / recover / remove | 0 |
+
+回收区实测落点与规范一致：
+`<data-root>/tasks/<id>/recycle/20261214/op-f80c…-00000000/f1.txt`。
+
+### 45.4 「核实不到」或「核到与预期不同」而未写成"已实现"的条目
+
+1. **`--delete-mode-a/-b`**：不存在，实为 `--recycle-a/-b`（见 45.3）。
+2. **后台定时器 / 空闲时段审计**：不存在，`sync` 是一次性命令；`--audit-interval` 只在
+   **下一次跑 sync 时**判定是否到期（`SyncEngine` 的 `Audit` 注释写着「后台定时器是另一张卡」）。
+3. **多客户端租约**：`ILeaseProvider` + `FileLeaseProvider` 只有实现，
+   `grep -rn "ILeaseProvider\|FileLeaseProvider" src/FileSync.Engine/` **零命中** → 没接进引擎；
+   T2.4 在任务计划里仍 ⬜。可信范围只有本机 NTFS（SMB 上 CREATE_NEW/rename 原子性未验证，WORKLOG §42.5）。
+4. **`reports/` 保留策略**：写这份文档时**未落地**（已提交的 `AuditReportWriter` 只有
+   `Write` / `PickAvailablePath`，`grep MaxReports|Purge` 无结果）。
+   *写作过程中* 观察到另一张卡（Card K）正在工作区实现它（默认 30 份 / 90 天、只删能对上的名字、
+   删前先写审计记录），**但当时未提交**，因此没有按「已落」写；
+   在 `已知限制.md` §4.1 里如实标注为「正在变、以那个提交为准、提交后应改为已落+参数」。
+5. **删除熔断的放行**：`ExecutionOptions.DeleteFuseConfirmed` **没有任何命令行入口**
+   （`grep -rn DeleteFuseConfirmed src/` 只命中 `Executor.cs`，赋 true 的只有测试）。
+   → 熔断后退出码 5，**现有 CLI 放不了行**，已写进限制而不是当成已支持。
+6. **管理员权限 USN**：未取证。`ScanEpoch.IncrementalUsn` 只有枚举值
+   （`grep` 仅在定义处命中），扫描一律完整遍历（`Scanner.cs` 硬约束第 6 条）。
+7. **真实断联标定**：做不到。删 SMB 会话测不出不可达（凭据缓存让重定向器 0.07 s 内重连，
+   WORKLOG §34.3）；缺一次管理员会话（阻断 445）或物理断开。
+8. **从回收区恢复指定文件的命令**：不存在（Host 命令面只有 task/sync/status/journal/recover/
+   doctor/version/help）。写的是「手工移回」，不是「有命令」。
+9. **永久失败台账的人工清账**：`PermanentFailureLedger.ClearAndSave` 存在且被测试使用，
+   但 `src/FileSync.Host/` **无调用**（`grep` 无结果）→ 目前只能手工改 `failures.json`。
+10. **凭据**：仓库无任何凭据管理（无存储、无选项）；WORKLOG §1 记录 T2.2 凭据部分尚未做。
+11. **`net8-state` 夹具**：迁移已完成后**仍必须保留**（`CrossVersionStateTests` 用 .NET 8 真实写出的
+    字节验证向后兼容）——按此写进限制，而不是当成迁移遗留物。
+12. **回收区清理阈值**（10 GB / 30 天 / 1000 条）**没有命令行参数可调**，只能改代码默认值。
+
+### 45.5 坑
+
+1. **文档里每条都要能 grep 到**。写完把正文里出现的 `src/…` / `tests/…` / `docs/…` 路径全部
+   机械校验一遍，抓到一个真错：`src/FileSync.Host/Commands/TaskStore.cs`（实际在
+   `src/FileSync.Host/TaskStore.cs`）。这一步值得每次都做——手写的路径最容易错一位。
+2. **退出码表只能抄 `ExitCodes.cs` 的注释语义**，不许自造。写的时候同时核对了
+   `SyncExitPolicy.Decide` 的判定顺序（熔断→5、失败项→4、扫描不完整→4、其余→0）。
+3. **「一侧完整但为空」的保护只对 UNC/SMB 生效**：我先在本地盘上手工复现空侧场景，
+   结果**没有**触发保护、文件被正常删到回收区（退出码 0）。查 `DetectEmptySide` 才看到
+   `IsRemote` 只认 `EndpointKind.SmbUnc`。**差一点就写成「清空任一侧都会拦」**——
+   这条边界已写进手册 §3.1 与限制 §5.3。
+4. **SMB 用例的跳过机制不是 Trait**：初稿写 `[Trait("Category","SmbTests")]`，实际是自定义
+   `SmbFactAttribute`（`SmbEndpointCapabilityTests.cs`），未设 `FILESYNC_PROBE_SMB_ROOT` 时
+   `Skip = …`。已改正。
+5. **`task remove` 不动状态目录**：`TaskStore.Remove` 只重写 `tasks.json`，实测删完
+   `<data-root>/tasks/<id>/` 仍在。手册里明确写了「只删任务定义」。
+6. **CRLF 必须显式转**：`write` 写出的是 LF，`dotnet format --verify-no-changes` 会红。
+   用 `sed -i 's/\r$//' && sed -i 's/$/\r/'` 统一，并逐文件数 `grep -c $'\r$'` 与总行数相等。
+
+### 45.6 并行污染：门禁必须在**干净 worktree** 里测
+
+本卡执行期间，另一张卡（J/K）正在**同一个工作树**里改 `AuditReportWriter.cs`、`SyncCommand.cs`、
+`StatusCommand.cs`、`JournalCommand.cs`、`HostCliTests.cs` 等。直接在主树跑门禁得到：
+
+```
+失败: 3，通过: 735，已跳过: 12，总计: 750
+  HostCliTests.journal命令_side未配置_返回3…
+  HostCliTests.journal命令_if_larger_than非法值…
+  HostCliTests.status_journals三份字节…
+```
+
+这 3 条**全部落在别人正在写的代码里**（Card J 的 `journal --side` / `status.journals`），
+与本卡两个文档无关。为了给出**只衡量本卡**的门禁数字，另建 `work-cardL/wt`
+（`git worktree add --detach HEAD`），只拷入这两个新 md，在干净树上跑三项门禁：
+Build 0/0、Test **729 = 717 通过 / 12 跳过 / 0 失败**、Format 干净。
+**主树那 3 条红不属于本卡，不在这里修**（不在本卡文件所有权内），留给对应卡收口。
+
+### 45.7 门禁（干净 worktree：HEAD + 本卡两个新文件）
+
+- `dotnet build FileSync.sln`：**0 error / 0 warning**；
+- `dotnet test FileSync.sln`：**729 项 = 717 通过 / 12 SMB 跳过 / 0 失败**（与基线一致，
+  本卡只加 md，不增不减；12 跳过是 NAS 环境缺失的预期）；
+- `dotnet format FileSync.sln --verify-no-changes`：**干净**（两个新文件 100% CRLF：
+  497 / 257 行，CRLF 行数 == 总行数）。
+- **本卡不改 `docs/任务计划.md`**（T5.5 的状态框由监督者改）；不改任何既有文档。
+
+### 45.8 临时路径（已清理 / 待监督者决定）
+
+- `work-docprobe/`、`work-docprobe2/`：用来真跑 CLI 核实退出码与回收区落点，**跑完已删**。
+- `work-cardL/wt`：干净门禁用 worktree，**保留**（含 `artifacts/` 构建产物），
+  由监督者决定去留；`git worktree remove work-cardL/wt` 即可清掉。
+
+## 43. 2026-12-14：Card J —— journal 压缩第二刀（阈值跳过 + 分端点 journal + status 三份字节）
+
+> 背景：§41.6 明确没做的两条 ——「不自动阈值触发」「不压缩每端点 state root 下的 journal」。
+> 本卡补上，仍然**不做自动触发**：阈值只是使用者给出的**跳过条件**，`--compact` 依旧必须显式写。
+> NAS 无关，只动 Host 与 `tests/FileSync.Tests/HostCliTests.cs`。
+
+### 43.1 做法
+
+1. **`--if-larger-than <size>`**（`journal --task-id X --compact --if-larger-than 64MB`）：
+   低于阈值 → **什么都不动**（连 `JournalStateStore` 都不创建，它会顺手建目录、拿写锁），
+   输出「跳过（当前 12.3 KB < 阈值 64.0 MB）」，`--json` 给
+   `performed=false` + `skipped=true` + `thresholdBytes` + `journalBytes`。
+   达到阈值 → 照常压缩，`skipped=false` 并把 `thresholdBytes` 回显（`null` 表示没给阈值）。
+2. **`src/FileSync.Host/SizeOptions.cs`**（新文件）：`512KB / 64MB / 1GB` 解析。
+   **没有复用 `AuditOptions` 的解析** —— 那边是时长语法，`m` 在两边含义相反（分钟 vs 兆字节），
+   混用迟早写出「`--if-larger-than 24h` 被当成 24 小时」。单位一律二进制（1024 进制），
+   因为要和 `FileInfo.Length` 比、要和资源管理器显示的数对得上。
+   也接受纯字节数（`--if-larger-than 1`）；负数/0/小数/溢出单位一律非法。
+3. **`--side a|b`**：压缩该侧端点数据目录下的 journal。路径规则**照抄引擎**：
+   `TaskLoader.ResolveEndpointStateRoot`（配置的空 → 任务数据目录）+ `StateLayout.JournalDirectory`
+   （`<state>/journal`）+ `state.log`，即 `<state-root-{side}>/journal/state.log`。
+   该侧**没配** state root → 退出码 3 并明说「不会退回去压默认那份」（静默退回是最难发现的错：
+   你以为压了 B 侧，其实压了本机那份，而 B 侧还在继续涨）。`--side x` 之类 → 退出码 2。
+4. **`status`**：新增 `journals: { default, a, b }`，**既有的 `journalBytes` 一字不改保留**
+   （破坏既有 `--json` 字段等于破坏契约），`journals.default` 与 `journalBytes` 恒相等。
+   文本固定三行（`journal` / `journal(A)` / `journal(B)`），三种情形分开说：
+   未配置该侧数据目录 / 该侧尚无 journal / 该侧字节数 + 怎么压这一份。
+5. `help` 里 `journal` 那行补上新选项与「`--if-larger-than` 是使用者的跳过条件，不是自动阈值」。
+
+### 43.2 抓到的坑
+
+1. **`journals.a` 用 `0` 还是 `null`（第一版写错了，被用例抓住）**：第一版把「没配 state root」
+   映射成 `null`、「配了但没 journal」映射成 `0`。看起来合理，但跑真实任务时 `status` 对配了
+   `--state-root-b` 却还没跑过的任务显示 `journal(B)：0.0 KB` —— 用户看到「有这份 journal、
+   它是空的」，实际是「这一侧根本没有」。两者处置完全不同（前者无事可做，后者要先配数据目录）。
+   **改成「这一侧没有 journal 就一律 `null`」**，文本层再把两种 `null` 分成两句话说。
+   教训：`0` 与 `null` 在状态报告里都不是「差不多」，它们是两句不同的话。
+2. **`--json` 模式下 `result.Error` 是空的**：`CommandOutput.Fail` 在 JSON 模式把 message 写进
+   stdout 信封（`error.message`），stderr 什么都不写。用例里按 `result.Error` 断言「包含 `--state-root-b`」
+   直接拿到空串。**写 Host CLI 用例时，`--json` 与文本模式的失败信息在不同的流上**。
+3. **`--if-larger-than 64` 是合法输入，不是非法值**：我一开始把它列进「非法值」表里（以为必须带单位），
+   用例红了才发现解析器接受纯字节数。这条留下了一个正向用例（`1` 字节 → 必压），
+   非法值表换成 `64MBps`。
+
+### 43.3 用例（+16，全部在 `HostCliTests.cs`，与既有 journal 用例放在一起）
+
+阈值跳过（字节不变 + `performed=false/skipped=true/thresholdBytes/journalBytes` + 文本说「跳过」）、
+阈值触发（`1KB` → 真压缩且字节下降）、`--if-larger-than` 非法值 6 种退 2 且不留文件、
+纯字节数合法、`--side a` 指向 `<state-root-a>/journal/state.log` 且**默认那份一个字节没动**、
+`--side` 未配置退 3 且不压默认那份、`--side` 非法值 3 种退 2、
+`status` 三份字节（`journals.default == journalBytes > 0`、未配的侧为 null、文本区分「未配置」与「尚无」）、
+端点侧压缩后 `status.journals.a` 跟着变小而 `default` 不变、view 端点侧压缩能看到该侧字节。
+
+既有断言**一条没放宽**：`journal压缩_丢过程记录但保住恢复证据_且后续轮次照常` 与 `journalBytes` 原样保留。
+
+### 43.4 门禁
+
+- Build 0 warning / 0 error（11 projects）；
+- Test **745 项 = 733 通过 / 12 跳过 / 0 失败**（基线 729 → 745，+16）；
+- `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净；
+- 改动的 4 个文件与新增 1 个文件均 **CRLF**；
+- 只动 Host（`SizeOptions.cs`、`Commands/JournalCommand.cs`、`Commands/StatusCommand.cs`、`CommandLine.cs`）
+  与 `tests/FileSync.Tests/HostCliTests.cs`；**未碰 Engine / Storage / Leases / docs**；
+- **NAS 离线，12 项 SMB 跳过是预期；本卡不构成 NAS 验收。**
+- 备注：本卡验证在独立 worktree（`work-cardJ/wt`）里做，因为主工作树同时有另一条并行任务在改
+  `AuditReportWriter` / `SyncCommand` / `JournalCompactor` / `AuditReportTests`（半写状态编译不过）。
+  全量首跑曾出现 2 项非本卡失败（`MemoryAcceptanceToolTests` 采样器、`FileLeaseProviderTests`
+  并发接管），单独复跑与第二次全量均全过，判定为负载敏感的既有 flake，与本卡改动无关。
+
+### 43.5 明确没做
+
+- **仍然没有自动阈值触发**（比如「超过 200 MB 自动压」）：本卡只让使用者自己给跳过线，
+  自动触发要先在大规模数据上标定，并且要在 `sync` 里动恢复证据文件 —— 那是另一个决定。
+- **引擎目前不在端点 state root 下写 journal**（那边只落回收区/隔离区）。所以 `--side` 今天
+  实际只能处理「用户/将来引擎放过去的那一份」；Card J 保证的是**CLI 的定位与提示正确**，
+  不是「端点 journal 已被引擎产出」。真机多 journal 场景要等引擎改造。
+- `status` 只统计 `journal/state.log`，不统计 `segment-*.log` 等历史段文件。
