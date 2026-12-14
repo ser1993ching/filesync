@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FileSync.Abstractions.Leases;
@@ -42,6 +43,27 @@ namespace FileSync.Storage.Leases;
 /// 不看 mtime —— mtime 精度在 SMB 上会被截断，而且会被复制/快照改写。</item>
 /// </list>
 ///
+/// ### 接管为什么需要一把锁（2026-12-14 实测：没有锁就会双持有）
+///
+/// 「二次确认 + 抢占」在文件系统上做不到一步原子。没有锁时有这样一条交织（已复现）：
+/// <list type="number">
+/// <item>C 读到「已过期的种子租约」，被调度走；</item>
+/// <item>A 完整跑完接管，写下**仍然有效**的新租约；</item>
+/// <item>C 醒来执行「抢占改名」——把 <b>A 的有效租约</b>搬走（改名不校验内容）；</item>
+/// <item>C 事后校验发现 LeaseId 不符 → 判为「可重试」→ 重试第一步 <c>CREATE_NEW</c>
+/// 成功（<c>lease.json</c> 刚被自己搬空）→ C 也拿到了租约。</item>
+/// </list>
+/// 于是 A 与 C **同时持有**。根因是被打破的假设：「<c>CREATE_NEW</c> 成功 = 独占」只在
+/// 「没有人持有」时成立，而上面的第 3 步能凭空把别人的有效租约搬走。
+///
+/// 因此所有**会变更租约文件**的操作（获取/续租/释放）都在
+/// <c>lease.json.lock</c> 的独占文件锁（<see cref="FileShare.None"/>）里做，
+/// 把「重读 → 确认过期 → 搬走 → 建新」串成一个临界区。锁文件本身**不删**：
+/// 删锁文件与拿锁之间有窗口，留着它只是一次 open。
+/// 锁的态度是「有界等待」：拿不到就报「本轮未获得」而不是无限等。
+/// 这里只来了「同实现客户端之间」的串行化；绕过锁的旧版本/外部工具仍可能搬走有效租约，
+/// 所以接管路径还保了一条底线（见 <c>TryTakeOverAsync</c> 的校验失败分支）。
+///
 /// 上述第 1、2 条**都还没有真机结论**，它们决定了这个实现在 NAS 上究竟能不能用。
 /// 在真机验收之前，它的可信范围是「本机 NTFS」；接进引擎时必须让用户看到这个边界。
 /// </summary>
@@ -61,6 +83,24 @@ public sealed class FileLeaseProvider : ILeaseProvider
     /// </summary>
     public static readonly TimeSpan DefaultSkewTolerance = TimeSpan.FromMinutes(5);
 
+    /// <summary>锁文件后缀：<c>lease.json</c> → <c>lease.json.lock</c>。</summary>
+    public const string LockFileSuffix = ".lock";
+
+    /// <summary>
+    /// 拿租约锁的默认等待预算（2 s）。
+    ///
+    /// 临界区只包含「读一个小文件 + 一次改名 + 一次创建」，正常情况是亚毫秒级。
+    /// 但**机器重载时线程会被饿着**：实测 12 个测试进程并发 + 同盘 IO 抖动下，
+    /// 500 ms 预算会把四个竞争者全部等到超时，结果是「全输」—— 而「大多数时候拿不到租约」
+    /// 接进引擎就是「大多数时候不同步」（同一类可用性缺陷，只是方向反过来）。
+    /// 所以按「宁可多等一会儿」取值：2 s 对一次同步轮次是可接受的代价，
+    /// 而拿不到锁本身仍然是**有界**的，不会把同步卡死在这上面。
+    /// </summary>
+    public static readonly TimeSpan DefaultLockWaitBudget = TimeSpan.FromSeconds(2);
+
+    /// <summary>拿锁失败后的重试间隔（毫秒）。总次数由预算决定，不是固定次数。</summary>
+    private const int LockRetryDelayMilliseconds = 2;
+
     /// <summary>
     /// 进程实例标识：**每次进程启动生成一次**，所有租约共用。
     ///
@@ -79,7 +119,9 @@ public sealed class FileLeaseProvider : ILeaseProvider
     };
 
     private readonly string _leasePath;
+    private readonly string _lockPath;
     private readonly TimeSpan _skewTolerance;
+    private readonly TimeSpan _lockWaitBudget;
     private readonly TimeProvider _time;
 
     /// <summary>
@@ -88,7 +130,12 @@ public sealed class FileLeaseProvider : ILeaseProvider
     /// <param name="leasePath">租约文件的绝对路径（<c>&lt;stateRoot&gt;/lease.json</c>，由调用方决定）。</param>
     /// <param name="time">时钟（测试注入；默认系统时钟）。</param>
     /// <param name="skewTolerance">时钟容差；默认 5 分钟。传 null 用默认值。</param>
-    public FileLeaseProvider(string leasePath, TimeProvider? time = null, TimeSpan? skewTolerance = null)
+    /// <param name="lockWaitBudget">拿租约锁的等待预算；默认 500 ms。传 null 用默认值。</param>
+    public FileLeaseProvider(
+        string leasePath,
+        TimeProvider? time = null,
+        TimeSpan? skewTolerance = null,
+        TimeSpan? lockWaitBudget = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(leasePath);
 
@@ -107,9 +154,21 @@ public sealed class FileLeaseProvider : ILeaseProvider
                 "时钟容差不能为负：负容差会让「还没过期的租约」被判成过期，直接破坏互斥。");
         }
 
+        var lockBudget = lockWaitBudget ?? DefaultLockWaitBudget;
+
+        if (lockBudget < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(lockWaitBudget),
+                lockBudget,
+                "拿锁预算不能为负。");
+        }
+
         _leasePath = Path.GetFullPath(leasePath);
+        _lockPath = _leasePath + LockFileSuffix;
         _time = time ?? TimeProvider.System;
         _skewTolerance = tolerance;
+        _lockWaitBudget = lockBudget;
     }
 
     /// <summary>本机持有者标识（机器 + 用户）。</summary>
@@ -121,6 +180,12 @@ public sealed class FileLeaseProvider : ILeaseProvider
 
     /// <summary>租约文件路径。</summary>
     public string LeasePath => _leasePath;
+
+    /// <summary>租约锁文件路径（<see cref="LockFileSuffix"/>）。</summary>
+    public string LockPath => _lockPath;
+
+    /// <summary>生效的拿锁等待预算。</summary>
+    public TimeSpan LockWaitBudget => _lockWaitBudget;
 
     /// <summary>生效的时钟容差。</summary>
     public TimeSpan SkewTolerance => _skewTolerance;
@@ -142,6 +207,21 @@ public sealed class FileLeaseProvider : ILeaseProvider
         }
 
         ct.ThrowIfCancellationRequested();
+
+        // 整个「创建 / 读 / 接管」都在租约锁里做（见类注释「接管为什么需要一把锁」）。
+        // 拿不到锁就报「本轮未获得」——**不无限等**，也不不拿锁就插手。
+        using var leaseLock = TryEnterLeaseLock();
+
+        if (leaseLock is null)
+        {
+            return new LeaseAcquireResult
+            {
+                Acquired = false,
+                Reason =
+                    $"本轮未获得租约：另一个客户端正在变更租约文件（锁 {_lockPath}），"
+                    + $"等待 {_lockWaitBudget.TotalMilliseconds:0} ms 未拿到。稍后重试即可。",
+            };
+        }
 
         // 有界重试：
         //
@@ -240,6 +320,16 @@ public sealed class FileLeaseProvider : ILeaseProvider
 
         ct.ThrowIfCancellationRequested();
 
+        // 续租也要在锁里：它与接管的「二次确认 → 搬走 → 建新」会互相干扰。
+        // 拿不到锁就返回 false（**安全方向**：调用方据此停止破坏性操作、下个心跳再试），
+        // 而**不能**不拿锁就改文件，也不能假装续租成功。
+        using var leaseLock = TryEnterLeaseLock();
+
+        if (leaseLock is null)
+        {
+            return ValueTask.FromResult(false);
+        }
+
         var read = Read();
 
         // 读不懂就不能续：续租要「保留原内容、只改到期时间」，读不懂就无从保留。
@@ -283,6 +373,16 @@ public sealed class FileLeaseProvider : ILeaseProvider
         }
 
         ct.ThrowIfCancellationRequested();
+
+        // 释放也在锁里：「读 → 复核 → 删」与接管的「重读 → 搬走 → 建新」必须互斥，
+        // 否则可能删掉别人刚接管写入的新租约（那是「新持有者失去互斥」）。
+        // 拿不到锁就不删（租约到期后自然失效，比错删安全）。
+        using var leaseLock = TryEnterLeaseLock();
+
+        if (leaseLock is null)
+        {
+            return ValueTask.CompletedTask;
+        }
 
         var read = Read();
 
@@ -512,9 +612,23 @@ public sealed class FileLeaseProvider : ILeaseProvider
                 || claimed.Lease is null
                 || !Matches(claimed.Lease.LeaseId, observed.LeaseId))
             {
+                // 抢到的东西**不是**二次确认时看到的那份 —— 只可能是绕过锁的写入者
+                // （旧版本客户端 / 外部工具）在这两步之间换上了新租约。
+                //
+                // 两个必须：
+                //   1. **尽力放回去**：我们搬走的那份可能是一个**仍然有效**的租约，
+                //      不放回去，它的持有者就是「以为自己持有、而文件已经没了」，
+                //      下一个客户端的 CREATE_NEW 就会成功 —— 又是双持有。
+                //      只在目标位置仍然空着时放回（overwrite: false），不覆盖任何东西。
+                //   2. **不许重试**：重试的第一步就是盲 CREATE_NEW，而此刻 lease.json
+                //      刚被自己搬空 —— 那正是 2026-12-14 复现出「两个成功」的最后一步。
+                RestoreClaimedFile(claimPath);
+
                 return TakeoverOutcome.Lost(
-                    Rejected("接管抢占校验失败：抢到的租约文件内容与二次确认时看到的不一致，本轮不接管。"),
-                    retryable: true);
+                    Rejected(
+                        "接管抢占校验失败：抢到的租约文件内容与二次确认时看到的不一致"
+                        + "（可能有绕过锁的客户端在写入）。已尽力把抢到的文件放回原位，本轮不接管、不重试。"),
+                    retryable: false);
             }
 
             var fresh = CreateLease(taskId, now, duration);
@@ -538,6 +652,75 @@ public sealed class FileLeaseProvider : ILeaseProvider
             // 抢到的旧租约文件用完就删。删不掉不影响互斥（文件名带 GUID，
             // 不会被误当成 lease.json），留给后续的孤儿临时文件清理。
             TryDeleteTemporary(claimPath);
+        }
+    }
+
+    /// <summary>
+    /// 进入「租约变更」临界区：独占打开 <c>lease.json.lock</c>（<see cref="FileShare.None"/>）。
+    ///
+    /// 返回 <c>null</c> = 在预算内没拿到（另一个客户端正在临界区里）。
+    /// 其它 IO 故障（磁盘满 39、目录只读 5、父级是普通文件 183、路径非法 123……）
+    /// **一律原样上抛**：把「磁盘满」当成「别人占着，等会儿再试」会让故障静默，
+    /// 所以只对 <see cref="LeaseFileErrors.IsSharingViolation"/>（32/33）重试。
+    ///
+    /// 为什么用文件锁而不是「锁文件存在即被占用」：后者需要「创建即占用 + 用完删除」，
+    /// 而删除与创建之间有窗口，崩溃还会留下一个永久死锁的锁文件。
+    /// 共享模式的锁由文件系统/重定向器持有，句柄关闭（包括进程被杀）就自动释放。
+    ///
+    /// 为什么可以 <c>Thread.Sleep</c>：这里等的是**毫秒级的锁**，不是等租约过期 ——
+    /// 后者一律走注入时钟（类注释「时钟」一节）。
+    /// </summary>
+    private FileStream? TryEnterLeaseLock()
+    {
+        EnsureDirectory();
+
+        var started = Stopwatch.GetTimestamp();
+
+        while (true)
+        {
+            try
+            {
+                return new FileStream(
+                    _lockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 1,
+                    FileOptions.None);
+            }
+            catch (Exception ex) when (LeaseFileErrors.IsSharingViolation(ex))
+            {
+                // 锁在别人手里 —— 只有这种原因值得等。
+            }
+
+            if (Stopwatch.GetElapsedTime(started) >= _lockWaitBudget)
+            {
+                return null;
+            }
+
+            Thread.Sleep(LockRetryDelayMilliseconds);
+        }
+    }
+
+    /// <summary>
+    /// 把「抢错的文件」尽力放回 <c>lease.json</c>（只在目标位置仍然空着时）。
+    ///
+    /// 失败不抛也不重试：这是**尽力而为的补救**。真正的保证来自租约锁（同实现客户端之间
+    /// 的串行化）；放不回去时，那份租约的持有者会在下一次续租时发现文件不在
+    /// （<c>TryRenewAsync</c> 返回 false），从而停止破坏性操作。
+    /// </summary>
+    private void RestoreClaimedFile(string claimPath)
+    {
+        try
+        {
+            if (File.Exists(claimPath) && !File.Exists(_leasePath))
+            {
+                File.Move(claimPath, _leasePath, overwrite: false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 放不回去就留着 claim 文件（带 GUID，不会被误当成 lease.json）。
         }
     }
 

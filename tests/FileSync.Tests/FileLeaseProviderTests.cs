@@ -746,6 +746,157 @@ public sealed class FileLeaseProviderTests : IDisposable
 
     // ---------------------------------------------------------------- 辅助
 
+    // ---------------------------------------------------------------- 9. 接管锁（2026-12-14 复现的「两个成功」）
+
+    [Fact]
+    public void 锁被他人持有时_本轮不接管_给出可读原因_且不抛()
+    {
+        // 背景：没有锁时，「二次确认 → 把旧文件搬走 → 建新」是可被打断的三步，
+        // 抢到的人可能搬走的是别人**仍然有效**的租约，重试再盲 CREATE_NEW 成功
+        // → 两方同时持有（实测 12 个 testhost 并发下稳定复现）。
+        // 这条钉住底线的另一半：**拿不到锁时一个字节都不许写**。
+        var clock = new MutableTimeProvider();
+        var provider = new FileLeaseProvider(_leasePath, clock, null, TimeSpan.FromMilliseconds(50));
+
+        var seed = AwaitSync(provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+        Assert.True(seed.Acquired);
+
+        clock.Advance(Duration + FileLeaseProvider.DefaultSkewTolerance + TimeSpan.FromSeconds(1));
+
+        // 模拟「另一个客户端正在临界区里」：自己以 FileShare.None 占住锁文件。
+        using (var held = new FileStream(
+                   provider.LockPath,
+                   FileMode.OpenOrCreate,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        {
+            var result = AwaitSync(provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+
+            Assert.False(result.Acquired);
+            Assert.Null(result.Lease);
+            Assert.Contains("锁", result.Reason!);
+
+            // 拿不到锁 → 什么都没动：文件里仍是种子租约。
+            var still = AwaitSync(provider.QueryAsync(TaskId, CancellationToken.None));
+            Assert.Equal(seed.Lease!.LeaseId, still!.LeaseId);
+        }
+
+        // 锁释放后同一个 provider 可以正常完成接管（锁没有泄成永久死锁）。
+        var after = AwaitSync(provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+        Assert.True(after.Acquired);
+    }
+
+    [Fact]
+    public void 锁文件残留不阻塞_锁由共享模式而不是文件存在性表达()
+    {
+        // 锁文件**永远不删**（删锁文件与拿锁之间有窗口；崩溃时删不掉的锁文件会变成死锁）。
+        // 所以「文件存在」必须与「被占用」无关 —— 这条钉住它，防止有人把它改成
+        // 「存在即被占用」的写法。
+        var clock = new MutableTimeProvider();
+        var provider = Create(clock);
+
+        File.WriteAllText(provider.LockPath, "上一次运行留下的锁文件内容");
+
+        var result = AwaitSync(provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+
+        Assert.True(result.Acquired);
+    }
+
+    [Fact]
+    public async Task 续租与释放_拿不到锁时不改文件不删文件()
+    {
+        var clock = new MutableTimeProvider();
+        var provider = new FileLeaseProvider(_leasePath, clock, null, TimeSpan.FromMilliseconds(50));
+
+        var acquired = AwaitSync(provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+        Assert.True(acquired.Acquired);
+
+        var before = File.ReadAllText(_leasePath);
+
+        using (var held = new FileStream(
+                   provider.LockPath,
+                   FileMode.OpenOrCreate,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        {
+            // 续租：拿不到锁 → false（安全方向：调用方据此停止破坏性操作）。
+            Assert.False(AwaitSync(provider.TryRenewAsync(acquired.Lease!.LeaseId, Duration, CancellationToken.None)));
+
+            // 释放：拿不到锁 → 不删（让租约到期自然失效，比错删安全）。
+            await provider.ReleaseAsync(acquired.Lease!.LeaseId, CancellationToken.None);
+            Assert.True(File.Exists(_leasePath));
+        }
+
+        Assert.Equal(before, File.ReadAllText(_leasePath));
+    }
+
+    [Fact]
+    public async Task 并发接管_在持续IO抖动下也只有一个成功()
+    {
+        // 专题回归钉（不是性能测试）：没有锁时“两个成功”在普通并行负载下就会偶发，
+        // IO 抖动只是把时间窗放大，让它更稳定地复现。
+        // 变异检验（监督者验收时可重做）：把 TryAcquireAsync 里的 `using var leaseLock`
+        // 注释掉，这条应该变红（2026-12-14 实测：12 个 testhost 并发下 2/12 进程红）。
+        using var stop = new CancellationTokenSource();
+        var churn = Task.Run(() => ChurnFiles(stop.Token));
+
+        try
+        {
+            for (var round = 0; round < 5; round++)
+            {
+                var leasePath = Path.Combine(_root, $"churn-takeover-{round}", "lease.json");
+                var clock = new MutableTimeProvider();
+                var seeder = new FileLeaseProvider(leasePath, clock);
+
+                var seed = AwaitSync(seeder.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+                Assert.True(seed.Acquired);
+
+                clock.Advance(Duration + FileLeaseProvider.DefaultSkewTolerance + TimeSpan.FromSeconds(1));
+
+                var wins = RunConcurrently(4, () => new FileLeaseProvider(leasePath, clock), round);
+
+                Assert.True(wins <= 1, $"第 {round} 轮（IO 抖动下）有 {wins} 个成功 —— 互斥已被破坏");
+                Assert.Equal(1, wins);
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            // 超时会抛 TimeoutException（把抖动线程挂住变成一条清楚的失败，而不是一直等到总超时）。
+            await churn.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    /// <summary>持续建/改名/删同盘小文件，制造与租约目录共享的 IO 干扰（只在自己的工作目录里动）。</summary>
+    private void ChurnFiles(CancellationToken ct)
+    {
+        var dir = Path.Combine(_root, "churn");
+        Directory.CreateDirectory(dir);
+        var i = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            var path = Path.Combine(dir, $"f{i % 8}.tmp");
+
+            try
+            {
+                File.WriteAllText(path, new string('x', 512));
+                File.Move(path, path + ".moved", overwrite: true);
+                File.Delete(path + ".moved");
+            }
+            catch (IOException)
+            {
+                // 抖动本来就允许失败：它只是为了制造调度与文件系统压力。
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 同上。
+            }
+
+            i++;
+        }
+    }
+
     private FileLeaseProvider Create(TimeProvider clock, TimeSpan? skewTolerance = null) =>
         new(_leasePath, clock, skewTolerance);
 

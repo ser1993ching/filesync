@@ -28,6 +28,8 @@ public static class Program
             "memory-acceptance-worker" => await MemoryAcceptanceCommand.RunWorkerAsync(rest, Console.Out).ConfigureAwait(false),
             "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
+            "lease-file" => await LeaseFileCommand.Run(rest, Console.Out).ConfigureAwait(false),
+            "lease-file-worker" => await LeaseFileCommand.RunWorker(rest).ConfigureAwait(false),
             "commit-recovery" => await CommitRecoveryCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "commit-worker" => await CommitRecoveryCommand.RunWorker(rest, Console.Out).ConfigureAwait(false),
             "journal" => await JournalFaultCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
@@ -64,6 +66,9 @@ public static class Program
         writer.WriteLine("  memory-acceptance --root <目录> --files <N[,N...]>   低内存验收（独立进程测量引擎）");
         writer.WriteLine("  memory-acceptance-worker --spec <文件>           低内存验收的测量进程（由父进程派发）");
         writer.WriteLine("  commit-recovery --root <目录> [--mode atomic|degraded]  提交协议崩溃注入与恢复");
+        writer.WriteLine("  lease-file --root <目录> | --unc-server <主机> --unc-share <共享>");
+        writer.WriteLine("                                             产品租约实现的真机验收（并发抢占 / 过期接管 / 锁互斥）");
+        writer.WriteLine("  lease-race --root <目录> | --unc-server <主机> --unc-share <共享>  租约并发抢占（阶段 0 探针）");
         writer.WriteLine("  journal --root <路径> [--out <文件>]  Journal 半写与崩溃恢复");
     }
 }

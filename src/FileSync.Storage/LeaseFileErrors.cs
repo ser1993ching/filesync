@@ -56,6 +56,12 @@ public static class LeaseFileErrors
     /// <summary>Win32 <c>ERROR_PATH_NOT_FOUND</c>：路径（目录）不存在。</summary>
     public const int ErrorPathNotFound = 3;
 
+    /// <summary>Win32 <c>ERROR_SHARING_VIOLATION</c>：文件被另一个句柄以不兼容的共享模式打开。</summary>
+    public const int ErrorSharingViolation = 32;
+
+    /// <summary>Win32 <c>ERROR_LOCK_VIOLATION</c>：文件区域被锁住（部分 SMB 服务端用它表达共享冲突）。</summary>
+    public const int ErrorLockViolation = 33;
+
     /// <summary>
     /// 这个异常是不是「目标已经存在」（<c>ERROR_FILE_EXISTS</c> 80 / <c>ERROR_ALREADY_EXISTS</c> 183）。
     ///
@@ -72,6 +78,17 @@ public static class LeaseFileErrors
     /// </summary>
     public static bool IsPathNotFound(Exception exception) =>
         Win32Error(exception) is ErrorFileNotFound or ErrorPathNotFound;
+
+    /// <summary>
+    /// 这个异常是不是「文件正被另一个句柄占着」（<c>ERROR_SHARING_VIOLATION</c> 32 /
+    /// <c>ERROR_LOCK_VIOLATION</c> 33）。
+    ///
+    /// 用途与 <see cref="IsAlreadyExists"/> 同一条原则：**只在自己认识这个码的时候**才把异常
+    /// 降级成「等一会儿再试」。认不出（磁盘满 39、目录只读 5、路径非法 123……）一律返回 false，
+    /// 让异常照原样上抛 —— 把「磁盘满」当成「别人占着，稍后重试」会让故障静默。
+    /// </summary>
+    public static bool IsSharingViolation(Exception exception) =>
+        Win32Error(exception) is ErrorSharingViolation or ErrorLockViolation;
 
     /// <summary>
     /// 取异常里的 Win32 错误码；认不出返回 <c>null</c>。
