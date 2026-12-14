@@ -1,6 +1,7 @@
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
+using FileSync.Engine.Audit;
 using FileSync.Engine.Availability;
 using FileSync.Engine.Cleanup;
 using FileSync.Engine.Model;
@@ -87,6 +88,21 @@ public sealed record SyncEngineOptions
     /// 用户确实要清空远端时显式传 <c>--confirm-empty-side</c>。
     /// </summary>
     public bool ConfirmEmptySide { get; init; }
+
+    /// <summary>
+    /// 周期对账的判定配置（T2.6 第一刀）。
+    ///
+    /// null = **不启用**（默认）：审计什么时候触发是 Host/服务层的事（后台定时器是另一张卡），
+    /// 这里只提供「该不该审计」的判定与强制全量的接线。
+    ///
+    /// 启用后每轮开始时：读 journal 里的审计状态 → 判定「这一轮该不该做强制全量对账」→
+    /// 该做就把本轮扫描切成**不复用 checkpoint**（与 T2.3 补偿对账同一条通路），
+    /// 并在 <see cref="SyncRunResult.AuditDue"/> / <see cref="SyncRunResult.AuditForced"/> 上报出来。
+    ///
+    /// 为什么默认不启用：这一刀只交付「判定骨架」，
+    /// 在 Host 侧决定「多久跑一轮」之前，默认打开会惄惄改变每一轮同步的行为。
+    /// </summary>
+    public AuditScheduleOptions? Audit { get; init; }
 }
 
 /// <summary>
@@ -152,8 +168,24 @@ public sealed record SyncRunResult
     /// </summary>
     public required bool DestructiveAllowed { get; init; }
 
-    /// <summary>本轮是否因为上一轮断线而强制全量扫描（不信任任何 checkpoint / 已完成子树）。</summary>
+    /// <summary>本轮是否强制了全量扫描（不复用 checkpoint）。</summary>
+    /// <remarks>
+    /// 两个来源：上一轮断线（T2.3 补偿对账）与周期对账到期（T2.6）。
+    /// 两者走**同一条通路**（把扫描器切成不复用 checkpoint），因为它们要回答的是同一个问题：
+    /// 「这一轮的观察能不能信」。
+    /// </remarks>
     public bool ForcedFullScan { get; init; }
+
+    /// <summary>
+    /// 本轮是否判定为「该做强制全量对账了」（T2.6）。
+    ///
+    /// 与 <see cref="ForcedFullScan"/> 的区别：那个说「有没有强制全量」，
+    /// 这个说「是不是因为审计到期而强制」——原因要能被报出来。
+    /// </summary>
+    public bool AuditDue { get; init; }
+
+    /// <summary>本轮是否**因为审计到期**而强制了全量扫描（T2.6）。</summary>
+    public bool AuditForced { get; init; }
 
     /// <summary>本轮是否因上一轮断线而继续禁止破坏性动作（补偿对账尚未收口）。</summary>
     public bool CompensationPending { get; init; }
@@ -239,7 +271,27 @@ public sealed class SyncEngine
             .IsPendingAsync(journal, ct)
             .ConfigureAwait(false);
 
-        var context = new RoundContext(ForceFullScan: compensationPending, CompensationPending: compensationPending);
+        // 跨轮证据（T2.6 周期对账）：这一轮该不该做强制全量对账。
+        // 审计未启用时（默认）就是「不审计」，不影响任何现有行为。
+        AuditState auditState = AuditState.Never;
+        AuditDecision? auditDecision = null;
+
+        if (_options.Audit is { } auditOptions)
+        {
+            auditState = await AuditMarker
+                .ReadStateAsync(journal, ct)
+                .ConfigureAwait(false);
+
+            auditDecision = new AuditSchedule(auditOptions).Decide(auditState, Now());
+        }
+
+        var auditDue = auditDecision?.Due == true;
+
+        // 审计到期 → 与补偿对账**同一条通路**：本轮不复用 checkpoint（不信任「已完成子树」）。
+        var context = new RoundContext(
+            ForceFullScan: compensationPending || auditDue,
+            CompensationPending: compensationPending,
+            AuditDue: auditDue);
 
         var retries = 0;
 
@@ -265,12 +317,43 @@ public sealed class SyncEngine
                         .ConfigureAwait(false);
                 }
 
+                // 审计状态落库（T2.6）：审计做过了就重新起算；没到期就只推进轮次计数。
+                // 预览不算一轮：预览什么都没做，不该消耗「审计间隔」。
+                if (auditDecision is not null && !_options.PreviewOnly)
+                {
+                    if (auditDue)
+                    {
+                        await AuditMarker
+                            .MarkAuditPerformedAsync(
+                                journal,
+                                task.TaskId,
+                                Now(),
+                                auditState.RunsSinceLastAudit,
+                                auditDecision!.Reason.ToString(),
+                                ct)
+                            .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await AuditMarker
+                            .MarkDeferredAsync(
+                                journal,
+                                task.TaskId,
+                                Now(),
+                                auditState.RunsSinceLastAudit + 1,
+                                ct)
+                            .ConfigureAwait(false);
+                    }
+                }
+
                 return result with
                 {
                     AvailabilityA = availability[SideA].Snapshot(),
                     AvailabilityB = availability[SideB].Snapshot(),
                     RetryAttempts = retries,
                     CompensationCleared = compensationPending,
+                    AuditDue = auditDue,
+                    AuditForced = result.AuditForced,
                 };
             }
             catch (EndpointSideFailureException failure)
@@ -303,7 +386,8 @@ public sealed class SyncEngine
     /// <summary>一轮编排的额外上下文（跨轮证据带来的限制）。</summary>
     /// <param name="ForceFullScan">是否强制全量扫描（不信任 checkpoint）。</param>
     /// <param name="CompensationPending">是否仍在补偿对账窗口内（禁止破坏性动作）。</param>
-    private readonly record struct RoundContext(bool ForceFullScan, bool CompensationPending);
+    /// <param name="AuditDue">本轮是否因周期对账到期而应该强制全量扫描（T2.6）。</param>
+    private readonly record struct RoundContext(bool ForceFullScan, bool CompensationPending, bool AuditDue);
 
     /// <summary>
     /// 记录一次端点失败并算出下一次重试计划。
@@ -429,6 +513,8 @@ public sealed class SyncEngine
                 DestructiveAllowed = IsDestructiveAllowed(scanA, scanB, context),
                 ForcedFullScan = context.ForceFullScan,
                 CompensationPending = context.CompensationPending,
+                AuditDue = context.AuditDue,
+                AuditForced = context.ForceFullScan && context.AuditDue,
             };
         }
 
@@ -478,6 +564,8 @@ public sealed class SyncEngine
             DestructiveAllowed = destructiveAllowed,
             ForcedFullScan = context.ForceFullScan,
             CompensationPending = context.CompensationPending,
+            AuditDue = context.AuditDue,
+            AuditForced = context.ForceFullScan && context.AuditDue,
         };
     }
 

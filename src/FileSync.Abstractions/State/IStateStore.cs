@@ -60,6 +60,13 @@ public enum StateRecordType
     //   「先落审计再删」是有意的：崩溃发生在删除之后时，回收区里什么都不会有，
     //   只剩这条记录能说明「这里原来有什么」。
     PermanentDeleteRecorded,
+
+    // 周期对账（docs/任务计划.md T2.6 第一刀：何时该审计）。
+    // FullAuditPerformed：这一轮做了强制全量对账（跨轮证据：下一次从这里起算）。
+    // AuditDeferred：这一轮没到审计点，只推进「距上次审计已跑多少轮」。
+    // 这两类记录不带 OperationId，恢复器按「非操作记录」跳过，不影响 §5 七行判定。
+    FullAuditPerformed,
+    AuditDeferred,
 }
 
 /// <summary>
