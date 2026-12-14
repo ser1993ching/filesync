@@ -2133,3 +2133,128 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
 - `dotnet format --verify-no-changes` 干净；
 - 真机条件未跑：NAS 自 06:5x 起离线（§38.6 已记待办），本卡改动不碰端点/SMB 路径；
 - D2 人工验证：缺口令 → 退出码 2 + 明确提示；给口令 → 通过参数检查（随后因 NAS 离线报 53，属预期）。
+
+## 40. 2026-12-14：Card H —— T2.6 第二刀：周期对账落地到 Host（配置持久化 / 可复核报告 / status 下次到期）
+
+> 背景：§38 做完「何时该审计」的判定、§39 把结论报了出来，但 `--audit-interval` 只能**每次命令行给**，
+> 没人会记得；到期强制全量的那一轮除了一行提示什么都没留下，事后无法复核；`status` 只说「上次审计」，
+> 不说「下次什么时候」。本卡把这三块补齐，全程只动 `src/FileSync.Host/**` 与 `tests/**`，
+> 引擎判定语义零改动（`AuditSchedule` / `AuditMarker` / `SyncEngine` 一行没碰）。
+
+### 40.1 做法
+
+1. **配置持久化到任务定义**（`TaskDefinition` 新增三个字段）：
+   - `AuditIntervalTicks`（`long?`，null = 不启用）与 `AuditMaxRuns`（`int?`，null = 用默认 24）；
+   - `AuditIntervalText`（`string?`）**只用于展示与回显**。
+   为什么 Ticks 与 Text 都存：只存文本要再解析一次，「`24h` 存下来、读出来解析失败」会让配置**静默失效**；
+   只存 Ticks 则 `task list` 里看到的是 `864000000000`。两者都存，写入时一次成型，读取时永不解析。
+   `AuditMaxRuns` 在定义里**刻意不写默认值 24**：写回了就分不清「用户明确要 24」与「沿用默认」，
+   以后改默认值时老任务的行为会被静默钉在旧值上。回显时补 24（`EffectiveAuditMaxRuns`）。
+2. **共享解析/合并**：新增 `src/FileSync.Host/AuditOptions.cs`，把原来只在 `SyncCommand` 里的时长解析
+   与服务端规则搬出来，`task add` 与 `sync` 共用一份。
+   复制逻辑必然分叉成「一处认识 `7d`、另一处不认识」，那种不一致最难排查。
+   `SyncCommand.TryParseDuration`（internal）随之删除，避免两套实现并存。
+3. **优先级 = 命令行显式给 > 任务定义 > 不启用**：`AuditOptions.Resolve` 统一实现。
+   两边都给且不同**不报错**（命令行就是覆盖），但 `result.audit.overridden = true`，
+   文本输出加一行「本轮周期对账按命令行参数覆盖任务定义（任务定义本身未改变）」。
+   `result.audit.source` 取 `cli` / `task` / `none`，脚本据此判断这一轮是谁说了算。
+   **命令行绝不改写任务定义**：跑一次带参数的 sync 不该等于偷偷改了配置（有用例钉住）。
+4. **配置校验三道闸**（同一份逻辑，`TaskValidation` 与 `status` 共用 `AuditOptions.TryValidateDefinition`）：
+   - `task add` 只给 `--audit-max-runs` 不给 `--audit-interval` → 退出码 2（与 `sync` 一致）；
+   - 手改 `tasks.json` 造出「有轮数没间隔」/ 间隔 ≤ 0 / 轮数 < 1 → 退出码 3；
+   - `status` 也走这份校验。status 的契约是「端点挂了也能用」，跑不了整体 `TaskValidation`
+     （那会查 root 存在性与卷身份），但审计配置是纯数字，与端点无关，必须同样挡住。
+5. **内容审计报告**：新增 `src/FileSync.Host/AuditReportWriter.cs`，
+   落点 `<stateRoot>/reports/audit-<yyyyMMddHHmmssZ>.md`（`stateRoot` 仍用 `context.TaskStateRoot(taskId)`，
+   分端点 state root 的既有逻辑没动）。内容含：任务 id/名、开始/结束 UTC、耗时、是否到期强制全量、
+   审计配置来源与周期、两侧扫描条目（完整性/条目/文件/目录/字节/失败目录）、计划摘要
+   （合计/复制/删除/永久删除/被抑制的删除/跳过 + 需人工路径）、执行结果（合计/成功/失败/跳过/基线/熔断 +
+   失败路径）、结论（允许删除/基线推进/退出类别/计划文件路径）。
+   - **只写「因审计到期而强制全量」且 `--run` 的那一轮**：未到期不写（每天几十份会把要复核的那份埋掉），
+     预览不写（预览契约是零写操作，报告也是写）。
+   - `--json` 新增 `result.auditReportPath`，未产生时为 `null`；文本输出打印路径。
+   - 写失败（IO/权限）**不改退出码**（报告是附加品，不能让「报告写不出去」把成功同步变成失败），
+     但走 stderr 告警，不静默。
+   - 先写 `.tmp` 再 `AtomicFileReplace.Move(overwrite: false)`：写到一半断电留下「看起来存在、内容截断」
+     的审计证据，比没有报告更坏（有人会据此下结论）。
+   - **不含任何凭据/带口令 URL/原始 SMB 报文**：报告落在任务目录里、会被整体备份出去，
+     写进凭据等于换个地方泄露。只用任务定义里的路径与引擎返回的计数，不做端点交互。
+6. **status 的「下次审计」**：`result.audit` 新增 `nextDueUtc`（可为 null）/ `due` / `reason`；
+   文本按「每 24h 一次 / 最多 24 轮一次 / 上次审计 … / 预计下次 …（或已到期 + 原因）」分行。
+   判定**一律走 `AuditSchedule.Decide`**，Host 里没有一行时间比较 —— 否则会出现
+   「status 说没到期、sync 却强制全量」这种没法解释的状态。
+
+### 40.2 坑（写下来免得下次再踩）
+
+1. **「没 journal」不等于「没启用」**。原实现里 `audit == null`（journal 不存在）直接把
+   `result.audit` 整个置 null，于是**配了 24h 但还没跑过的任务**恰恰看不到最该知道的那句
+   「下次运行会强制全量」。改为：是否输出 `audit` 对象只看**有没有配周期**，`lastAuditUtc` 单独为 null。
+2. **`--audit-max-runs n` 不是「每 n 轮审计一次」的直觉公式**。审计后 `runsSinceLastAudit` 归零，
+   所以 `--audit-max-runs 1` 的实际节奏是「审计 → 跑 1 轮 → 审计 → 跑 1 轮」，
+   第 1/3/5 轮到期，第 2/4 轮不到期。第一版用例按「连续两轮都到期」写，直接红了 ——
+   红的是我的理解，不是代码。用例改成跑 5 轮、断言**报告份数 == 到期轮数**。
+3. **同秒撞名会静默丢掉一份报告**。文件名精度是秒，`--audit-max-runs 1` 连跑很容易同秒到期；
+   `overwrite: false` 的原子替换会抛，被 catch 成「警告 + 返回 null」——
+   结果是审计证据**少了一份而退出码仍是 0**。改成 `PickAvailablePath` 递增后缀（`-2`、`-3`…），
+   与 KeepBoth 冲突副本同一原则：落点被占就找空位，绝不覆盖。上限 64，超出抛出（由调用方告警）。
+4. **`FormatDuration` 的单位顺序反了**。第一版从大到小排，于是用户写的 `24h` 回显成 `1d`——
+   等价但**对不上他手里的配置**，「我配的 24h 去哪了」本身就是噪声。改为「小时 → 天 → 分钟 → 秒」，
+   只有超过 1 天且整天才用 `d`。
+5. **新文件默认是 LF**。本机 `core.autocrlf=true`，但用 write 工具新建的文件不会自动转；
+   `dotnet format --verify-no-changes` 只查 C# 空白不管行尾，所以**它不会红**，
+   但仓库里会混进 LF 文件。交付前必须逐个 `od -c` 确认（`grep -c $'\r'` 数不可靠，会给出假阳性）。
+6. **一次误编辑吃掉了换行**（`TaskCommands.cs` 里 `lines.Add(...)` 与 `}` 挤到一行），
+   被 `dotnet format` 的 WHITESPACE 检查抓到。format 门禁确实在干活。
+
+### 40.3 用例（+22：HostCliTests +14 / AuditReportTests +8）
+
+`HostCliTests.cs`（14）：
+- `task add --audit-interval 90m --audit-max-runs 7` → JSON 回显、`tasks.json` 里真有这两个字段、`list`/`status` 也回显；
+- 不给审计选项 → `auditInterval`/`auditMaxRuns` 均为 null，文本说「周期对账：未启用」；
+- 只靠任务定义（命令行不给）→ `sync` 仍到期强制全量，`source = "task"`，且定义里没有写死 24；
+- 命令行覆盖 → 不报错，`source = "cli"`、`overridden = true`，**任务定义不变**，文本说明覆盖；
+- `task add` 只给轮数 → 退出码 2 且不落盘；
+- 三个非法时长 → 退出码 2；轮数 0 → 退出码 2；
+- 手改 `tasks.json` 造出「有轮数没间隔」→ `status` 退出码 3（这道闸以前是缺的）；
+- `status` 预计下次（`due=false`、`NotYetDue`、`nextDueUtc ≈ 上次+24h`、文本有「预计下次」无「已到期」）；
+- 轮数超限真实到期（`--audit-max-runs 1` 跑两轮）→ `due=true`、`reason=MaxRunsExceeded`、文本「已到期」；
+- 未启用 → `result.audit` 整体为 null；
+- 配了周期但从未跑过 → `due=true`、`reason=NeverAudited`、`lastAuditUtc=null`。
+
+`AuditReportTests.cs`（8，新文件 / 新类）：
+- 到期那轮写出报告：路径形状 `<stateRoot>/reports/audit-\d{14}Z.md`、六个章节齐全、复制/成功数字是真实值；
+- 文本输出的报告路径**真的能打开**（不只是好看）；
+- 未到期的一轮不写（`auditReportPath` 为 null 且目录里份数不变）；
+- 预览不写（连 `reports/` 目录都不留文件）；
+- 未启用周期不写；
+- 报告里不含 `password`/`credential` 等字样；
+- 跑 5 轮：**报告份数严格等于强制全量轮数**（撞名时旧行为会少一份 → 这条会红）；
+- `PickAvailablePath` 穷举：空 → 基名，占住 → `-2`，再占住 → `-3`，且既有文件内容原封不动。
+
+既有用例 `status能看到上次审计时间与已跑轮数` 的场景改为「任务定义里带 `--audit-interval 24h`」
+（原来只靠命令行给）。**断言一行没改、没有放宽**：改的是测试场景 —— 新语义下 status 的周期对账行
+本来就该来自任务定义，靠命令行给完就丢的配置本来就看不到「每 24h 一次」。
+
+### 40.4 门禁
+
+- Build 0 warning / 0 error（11 projects）；
+- Test **695 项 = 683 通过 / 12 跳过 / 0 失败**（基线 673 → 695，+22）；
+- `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净；
+- 全部改动/新增文件确认 CRLF（逐个 `od -c` 核对过）；
+- **NAS 离线（`\192.168.1.101` 不可达），12 项 SMB 用例跳过是预期的，本卡不构成 NAS 验收**；
+  本卡所有用例只用本机临时目录，没有一条依赖网络共享。
+
+### 40.5 仍然存在的风险 / 没做的事
+
+1. **报告没有保留策略**：`reports/` 只增不删，长期跑（尤其 `--audit-max-runs` 很小）会堆积。
+   现在没做清理是因为「删审计证据」需要用户明确授权，不能由工具自作主张。需要一张卡定策略
+   （按份数 / 按时间 / 只在用户显式请求时清理）。
+2. **报告里没有「与上一份报告的差异」**：内容审计的下一层价值是「这次比上次多扫到/少扫到什么」，
+   本卡只交付单轮快照。要做差异得先把报告读回来解析，属于另一张卡。
+3. **`status` 的 `nextDueUtc` 是「最早可能」**，不是保证：轮数上限可能让它更早（引擎语义如此，文本里已注明）。
+4. **没有定时器**：周期对账仍然是「每次 `sync` 时判定」，不是后台定时任务。
+   「空闲时段审计」与「按计划自动跑」是 Host 服务层的活（任务计划里还没拆卡）。
+5. **同秒撞名只在命名层验证**：自动化里无法稳定造出「两轮在同一秒到期」，
+   所以 `PickAvailablePath` 用穷举单测覆盖，端到端只用「份数 == 到期轮数」兜底。
+6. `AuditOptions.PickAvailablePath` 是 `public`（为了可单测），它不是测试钩子（无开关、不改行为），
+   但确实扩大了 Host 的公开面；如果以后要收紧，得先给测试工程加 `InternalsVisibleTo`。

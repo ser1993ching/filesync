@@ -372,10 +372,12 @@ public static class CommandLine
         writer.WriteLine("              [--recycle-a recycle|permanent] [--recycle-b recycle|permanent]");
         writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
         writer.WriteLine("              [--state-root-a <目录>] [--state-root-b <目录>]  该侧数据目录（回收区落点，须与 root 同卷）");
+        writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭，写进任务定义）");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
         writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭）");
+        writer.WriteLine("              优先级：命令行显式给 > 任务定义 > 不启用；到期强制全量那轮写 reports/audit-<UTC>.md");
         writer.WriteLine("  status      --task-id <id>");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  doctor      [--probe <目录>]  环境自检；带 --probe 时额外输出「能力 → 允许/降级/拒绝」表");

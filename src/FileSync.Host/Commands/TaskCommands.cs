@@ -17,6 +17,7 @@ public static class TaskCommands
         [
             "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
+            "audit-interval", "audit-max-runs",
         ],
         ["no-recycle", "i-accept-unrecoverable-deletes"]);
 
@@ -137,6 +138,18 @@ public static class TaskCommands
                 "--recycle-a / --recycle-b 取值非法（可用：recycle / permanent）。");
         }
 
+        // 周期对账（T2.6）：与 sync 同一套解析与校验 ——
+        // 只给 --audit-max-runs 不给间隔同样是用法错误（退出码 2），不许静默忽略。
+        if (!AuditOptions.TryParseCli(
+                parsed.Value("audit-interval"),
+                parsed.Value("audit-max-runs"),
+                out var auditInterval,
+                out var auditMaxRuns,
+                out var auditError))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, auditError!);
+        }
+
         var taskId = parsed.Value("task-id") ?? GenerateTaskId(name);
 
         var definition = new TaskDefinition
@@ -153,6 +166,11 @@ public static class TaskCommands
             DeleteModeB = deleteModeB,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
+            AuditIntervalTicks = auditInterval?.Ticks,
+            AuditIntervalText = auditInterval is { } parsedInterval
+                ? AuditOptions.FormatDuration(parsedInterval)
+                : null,
+            AuditMaxRuns = auditMaxRuns,
         };
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
@@ -199,20 +217,39 @@ public static class TaskCommands
                 ["b"] = definition.StateRootB,
             },
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
+            ["auditInterval"] = definition.AuditIntervalText,
+            ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
         };
+
+        var lines = new List<string>
+        {
+            $"已添加任务 {definition.TaskId}（{definition.Name}）",
+            $"  A: {definition.RootA}",
+            $"  B: {definition.RootB}",
+        };
+
+        lines.Add(definition.AuditIntervalText is { } configuredInterval
+            ? $"  周期对账：每 {configuredInterval} 一次 / 最多 {EffectiveAuditMaxRuns(definition)} 轮一次"
+            : "  周期对账：未启用（可用 --audit-interval 开启）");
 
         return CommandOutput.Succeed(
             context,
             "task.add",
             result,
             diagnostics: new JsonObject { ["stateRoot"] = stateRoot },
-            lines:
-            [
-                $"已添加任务 {definition.TaskId}（{definition.Name}）",
-                $"  A: {definition.RootA}",
-                $"  B: {definition.RootB}",
-            ]);
+            lines: lines);
     }
+
+    /// <summary>
+    /// 任务定义里生效的轮数上限（null = 尚未启用 / 用默认值）。
+    ///
+    /// 不把默认值写回定义：写回了就分不清「用户明确要 24」与「默认 24」，
+    /// 以后改默认值时老任务的行为会被静默钉在旧值上。
+    /// </summary>
+    private static int? EffectiveAuditMaxRuns(TaskDefinition definition) =>
+        definition.AuditIntervalTicks is null
+            ? null
+            : definition.AuditMaxRuns ?? AuditOptions.DefaultMaxRuns;
 
     private static int List(CliContext context, string[] tokens)
     {
@@ -253,6 +290,8 @@ public static class TaskCommands
                     ["b"] = task.DeleteModeB.ToString(),
                 },
                 ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
+                ["auditInterval"] = task.AuditIntervalText,
+                ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
             });
         }
 

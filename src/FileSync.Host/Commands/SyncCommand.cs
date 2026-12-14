@@ -72,12 +72,25 @@ public static class SyncCommand
         {
             await workspace.InitializeAsync(ct).ConfigureAwait(false);
 
-            // 周期对账（T2.6）：只有显式给 --audit-interval 才启用，默认关闭
-            // （引擎默认也是关 —— 判定做完了但「多久跑一轮」是使用者的决定）。
-            if (!TryParseAudit(parsed, out var audit, out var auditError))
+            // 周期对账（T2.6）：优先级 = 命令行显式给 > 任务定义 > 不启用。
+            // 两边都给了且不同不报错（命令行就是覆盖），但文本输出会说明「本轮按命令行覆盖」。
+            if (!AuditOptions.TryParseCli(
+                    parsed.Value("audit-interval"),
+                    parsed.Value("audit-max-runs"),
+                    out var cliAuditInterval,
+                    out var cliAuditMaxRuns,
+                    out var auditError))
             {
                 return CommandOutput.Fail(context, "sync", ExitCodes.UsageError, auditError!);
             }
+
+            AuditOptions.Resolve(
+                definition,
+                cliAuditInterval,
+                cliAuditMaxRuns,
+                out var audit,
+                out var auditSource,
+                out var auditOverridden);
 
             var options = workspace.BuildEngineOptions(
                 previewOnly: preview,
@@ -85,6 +98,7 @@ public static class SyncCommand
                 audit: audit);
             var engine = new SyncEngine(options);
 
+            var startedUtc = DateTimeOffset.UtcNow;
             var stopwatch = Stopwatch.StartNew();
             SyncRunResult result;
             try
@@ -126,6 +140,24 @@ public static class SyncCommand
 
             stopwatch.Stop();
 
+            var finishedUtc = DateTimeOffset.UtcNow;
+            var exitCode = DecideExitCode(result);
+
+            // 内容审计报告（T2.6）：只有**到期强制全量**的那一轮、且确实执行了，才落一份人可复核的报告。
+            // 预览不写：预览的契约是「不产生任何写操作」，报告也是写。
+            // 未到期的一轮也不写：每天几十轮都落一份报告只会把真正要复核的那份埋掉。
+            var auditReportPath = TryWriteAuditReport(
+                context,
+                stateRoot,
+                definition,
+                result,
+                preview,
+                startedUtc,
+                finishedUtc,
+                exitCode,
+                audit,
+                auditSource);
+
             var payload = new JsonObject
             {
                 ["taskId"] = definition.TaskId,
@@ -143,7 +175,11 @@ public static class SyncCommand
                 {
                     ["due"] = result.AuditDue,
                     ["forced"] = result.AuditForced,
+                    ["source"] = auditSource,
+                    ["overridden"] = auditOverridden,
                 },
+                // 未产生报告时为 null（脚本据此判断「这一轮有没有报告要看」）。
+                ["auditReportPath"] = auditReportPath,
                 ["plan"] = new JsonObject
                 {
                     ["itemCount"] = result.Plan.ItemCount,
@@ -175,8 +211,6 @@ public static class SyncCommand
                 ["elapsedSeconds"] = Math.Round(stopwatch.Elapsed.TotalSeconds, 3),
             };
 
-            var exitCode = DecideExitCode(result);
-
             if (exitCode != ExitCodes.Success)
             {
                 return CommandOutput.Fail(
@@ -193,7 +227,7 @@ public static class SyncCommand
                 "sync",
                 payload,
                 diagnostics,
-                lines: DescribeLines(result));
+                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath));
         }
     }
 
@@ -219,6 +253,56 @@ public static class SyncCommand
         result.Execution?.RequiresConfirmation == true,
         result.Execution?.FailedCount ?? 0);
 
+    /// <summary>
+    /// 到期强制全量的那一轮写一份人可复核的审计报告；不满足条件时返回 null。
+    ///
+    /// 三个条件同时成立才写：
+    /// <list type="number">
+    /// <item>启用了周期对账且**本轮确实因审计到期而强制全量**（未到期不写 —— 否则日报会把要复核的那份埋掉）；</item>
+    /// <item>不是预览（预览的契约是「不产生任何写操作」，报告也是写）；</item>
+    /// <item>确实跑到了计划与执行阶段（有结果）。</item>
+    /// </list>
+    ///
+    /// 报告写失败**不改退出码**：它是附加品，不能让「报告写不出去」把一次已经成功的同步
+    /// 变成失败。但也不能静默 —— 走 stderr 告警（JSON 模式下 stdout 仍是合法信封）。
+    /// </summary>
+    private static string? TryWriteAuditReport(
+        CliContext context,
+        string stateRoot,
+        TaskDefinition definition,
+        SyncRunResult result,
+        bool preview,
+        DateTimeOffset startedUtc,
+        DateTimeOffset finishedUtc,
+        int exitCode,
+        FileSync.Engine.Audit.AuditScheduleOptions? audit,
+        string auditSource)
+    {
+        if (preview || audit is null || !result.AuditForced)
+        {
+            return null;
+        }
+
+        try
+        {
+            return AuditReportWriter.Write(
+                stateRoot,
+                definition,
+                result,
+                startedUtc,
+                finishedUtc,
+                exitCode,
+                auditSource,
+                AuditOptions.FormatDuration(audit.Interval),
+                audit.MaxRunsBetweenAudits);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            context.Error.WriteLine($"警告：审计报告写入失败（不影响本轮同步结果）：{ex.Message}");
+            return null;
+        }
+    }
+
     private static string Describe(SyncRunResult result)
     {
         if (result.Execution?.RequiresConfirmation == true)
@@ -239,113 +323,37 @@ public static class SyncCommand
         return "同步失败。";
     }
 
-    /// <summary>
-    /// 解析周期对账的两个选项。
-    ///
-    /// 只给 <c>--audit-max-runs</c> 而不给间隔是**用法错误**：没有周期就没有「审计」这件事，
-    /// 静默忽略一个选项比报错更容易骗人。
-    /// </summary>
-    private static bool TryParseAudit(
-        CliParseResult parsed,
-        out FileSync.Engine.Audit.AuditScheduleOptions? audit,
-        out string? error)
-    {
-        audit = null;
-        error = null;
-
-        var intervalText = parsed.Value("audit-interval");
-        var maxRunsText = parsed.Value("audit-max-runs");
-
-        if (string.IsNullOrWhiteSpace(intervalText))
-        {
-            if (!string.IsNullOrWhiteSpace(maxRunsText))
-            {
-                error = "--audit-max-runs 必须与 --audit-interval 一起用（没有周期就没有审计）。";
-                return false;
-            }
-
-            return true;
-        }
-
-        if (!TryParseDuration(intervalText, out var interval) || interval <= TimeSpan.Zero)
-        {
-            error = $"--audit-interval 取值非法：「{intervalText}」（可用 24h / 90m / 7d，必须大于 0）。";
-            return false;
-        }
-
-        var maxRuns = AuditScheduleDefaultMaxRuns;
-        if (!string.IsNullOrWhiteSpace(maxRunsText))
-        {
-            if (!int.TryParse(
-                    maxRunsText,
-                    System.Globalization.NumberStyles.Integer,
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    out maxRuns)
-                || maxRuns < 1)
-            {
-                error = $"--audit-max-runs 必须是 ≥ 1 的整数：「{maxRunsText}」。";
-                return false;
-            }
-        }
-
-        audit = new FileSync.Engine.Audit.AuditScheduleOptions
-        {
-            Interval = interval,
-            MaxRunsBetweenAudits = maxRuns,
-        };
-
-        return true;
-    }
-
-    /// <summary>默认轮数兜底（与 <see cref="FileSync.Engine.Audit.AuditScheduleOptions"/> 一致）。</summary>
-    private const int AuditScheduleDefaultMaxRuns = 24;
-
-    /// <summary>解析 <c>24h</c> / <c>90m</c> / <c>7d</c>（也接受 <c>30s</c>，主要给测试用）。</summary>
-    internal static bool TryParseDuration(string text, out TimeSpan duration)
-    {
-        duration = default;
-
-        if (text.Length < 2)
-        {
-            return false;
-        }
-
-        var unit = char.ToLowerInvariant(text[^1]);
-        var number = text[..^1];
-
-        if (!double.TryParse(
-                number,
-                System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture,
-                out var value)
-            || value <= 0)
-        {
-            return false;
-        }
-
-        duration = unit switch
-        {
-            's' => TimeSpan.FromSeconds(value),
-            'm' => TimeSpan.FromMinutes(value),
-            'h' => TimeSpan.FromHours(value),
-            'd' => TimeSpan.FromDays(value),
-            _ => TimeSpan.Zero,
-        };
-
-        return duration > TimeSpan.Zero;
-    }
-
-    private static List<string> DescribeLines(SyncRunResult result)
+    private static List<string> DescribeLines(
+        SyncRunResult result,
+        string auditSource,
+        bool auditOverridden,
+        string? auditReportPath)
     {
         var lines = new List<string>
         {
             $"计划：{result.Plan.ItemCount} 项（复制 {result.Plan.CopyCount}、删除 {result.Plan.DeleteCount}、无需处理或跳过 {result.Plan.SkippedCount}）",
         };
 
+        // 命令行覆盖了任务定义里的审计配置：必须说出来，否则用户会以为改的是任务配置。
+        if (auditOverridden)
+        {
+            lines.Add("本轮周期对账按命令行参数覆盖任务定义（任务定义本身未改变）。");
+        }
+        else if (auditSource == "task" && result.AuditDue)
+        {
+            lines.Add("本轮按任务定义的周期对账到期，强制全量扫描。");
+        }
+
         // 周期对账到期强制全量时必须说出来：用户看到「这轮慢了很多」要有解释。
         if (result.AuditForced)
         {
             lines.Add("本轮为周期对账强制全量扫描（距上次审计已到期；用 status 可看上次审计时间）。");
+        }
+
+        // 报告路径必须打出来：报告的价值在于「事后有人能找到它」，藏在 stateRoot 里等于没有。
+        if (auditReportPath is not null)
+        {
+            lines.Add($"审计报告：{auditReportPath}");
         }
 
         // 不可恢复的删除必须在文本输出里单独点名：数字混在 deleteCount 里等于没告知。

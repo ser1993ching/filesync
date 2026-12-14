@@ -73,6 +73,26 @@ public sealed record TaskDefinition
     public int MaxTransferConcurrency { get; init; } = 1;
 
     /// <summary>
+    /// 周期对账间隔（T2.6），以 <see cref="TimeSpan.Ticks"/> 保存；null = **不启用**。
+    ///
+    /// 为什么存 Ticks 而不是文本：文本要再解析一次，「<c>24h</c> 存下来、读出来解析失败」
+    /// 会让配置静默失效 —— 正是这个项目最不能接受的那种错。
+    /// 可读文本另存 <see cref="AuditIntervalText"/>，只用于展示。
+    /// </summary>
+    public long? AuditIntervalTicks { get; init; }
+
+    /// <summary>周期对账间隔的原始文本（<c>24h</c> / <c>90m</c> / <c>7d</c>），只用于展示与回显。</summary>
+    public string? AuditIntervalText { get; init; }
+
+    /// <summary>
+    /// 距上次审计最多允许跑多少轮（T2.6）；null = 用默认值（24）。
+    ///
+    /// 只有给了 <see cref="AuditIntervalTicks"/> 才可能非 null：
+    /// 「只给轮数不给间隔」是用法错误（没有周期就没有审计）。
+    /// </summary>
+    public int? AuditMaxRuns { get; init; }
+
+    /// <summary>
     /// 预留字段：排除规则（过滤功能**尚未实现**，见任务计划 T4.5）。
     ///
     /// CLI **不接受写入**（<c>task add --exclude</c> 直接返回退出码 2），

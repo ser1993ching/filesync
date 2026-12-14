@@ -1,7 +1,7 @@
-using FileSync.Storage.Layout;
 using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
 using FileSync.Platform.Windows.Endpoints;
+using FileSync.Storage.Layout;
 
 namespace FileSync.Host;
 
@@ -77,6 +77,13 @@ public static class TaskValidation
         {
             throw new TaskConfigurationException(
                 "该任务配置了排除规则，但排除规则过滤尚未实现（见任务计划 T4.5），拒绝运行。");
+        }
+
+        // 周期对账（T2.6）：手改 tasks.json 能造出 CLI 拒绝写入的形状，这里照样挡住。
+        // 判定与 status 共用 AuditOptions.TryValidateDefinition，不在这边再写一份。
+        if (!AuditOptions.TryValidateDefinition(definition, out var auditError))
+        {
+            throw new TaskConfigurationException(auditError!);
         }
 
         var rootA = NormalizeRoot(definition.RootA, "A", resolver);

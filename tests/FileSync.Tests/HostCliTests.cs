@@ -290,7 +290,7 @@ public sealed class HostCliTests : IDisposable
 
         Assert.Equal(ExitCodes.Success, Run(
             "task", "add", "--task-id", "audit-status", "--name", "审计状态",
-            "--root-a", _rootA, "--root-b", _rootB).Code);
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", "24h").Code);
         Assert.Equal(ExitCodes.Success, Run(
             "sync", "--task-id", "audit-status", "--run", "--audit-interval", "24h").Code);
 
@@ -734,6 +734,269 @@ public sealed class HostCliTests : IDisposable
 
         Assert.Equal(ExitCodes.UsageError, Run("sync", "--task-id", "mode").Code);
         Assert.Equal(ExitCodes.UsageError, Run("sync", "--task-id", "mode", "--preview", "--run").Code);
+    }
+
+    // ---------------------------------------------------------------- 周期对账配置持久化（Card H）
+
+    [Fact]
+    public void 审计配置能写进任务定义并回显()
+    {
+        var add = Run(
+            "--json", "task", "add", "--task-id", "cfg", "--name", "配审计",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--audit-interval", "90m", "--audit-max-runs", "7");
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var result = JsonNode.Parse(add.Output)!["result"]!;
+        Assert.Equal("90m", result["auditInterval"]!.GetValue<string>());
+        Assert.Equal(7, result["auditMaxRuns"]!.GetValue<int>());
+
+        // 落到了任务清单里（不是只写在内存里）。
+        var tasksJson = File.ReadAllText(Path.Combine(_dataRoot, "tasks.json"));
+        Assert.Contains("\"auditIntervalText\": \"90m\"", tasksJson, StringComparison.Ordinal);
+        Assert.Contains("\"auditMaxRuns\": 7", tasksJson, StringComparison.Ordinal);
+
+        // list / status 也回显。
+        var list = JsonNode.Parse(Run("--json", "task", "list").Output)!["result"]!["tasks"]!.AsArray();
+        Assert.Equal("90m", list[0]!["auditInterval"]!.GetValue<string>());
+
+        var status = JsonNode.Parse(Run("--json", "status", "--task-id", "cfg").Output)!["result"]!;
+        Assert.Equal("90m", status["auditInterval"]!.GetValue<string>());
+        Assert.Equal(7, status["auditMaxRuns"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void 未给审计选项时任务定义里不启用_字段为null()
+    {
+        var add = Run(
+            "--json", "task", "add", "--task-id", "no-audit-cfg", "--name", "不开审计",
+            "--root-a", _rootA, "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var result = JsonNode.Parse(add.Output)!["result"]!;
+        Assert.Null(result["auditInterval"]);
+        Assert.Null(result["auditMaxRuns"]);
+
+        // 文本也要明说「未启用」：用户得知道审计现在没在跑。
+        var text = Run("task", "add", "--task-id", "no-audit-cfg-2", "--name", "不开审计",
+            "--root-a", _rootA, "--root-b", _rootB);
+        Assert.Contains("周期对账：未启用", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 任务定义里的审计配置在sync时生效_不需要命令行再给()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "task-audit", "--name", "定义里配",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", "24h").Code);
+
+        // 命令行一个审计选项都没给，依然因为任务定义而启用 → 首轮 = 从未审计 → 强制全量。
+        var run = Run("--json", "sync", "--task-id", "task-audit", "--run");
+        Assert.Equal(ExitCodes.Success, run.Code);
+
+        var audit = JsonNode.Parse(run.Output)!["result"]!["audit"]!;
+        Assert.True(audit["due"]!.GetValue<bool>());
+        Assert.True(audit["forced"]!.GetValue<bool>());
+        Assert.Equal("task", audit["source"]!.GetValue<string>());
+        Assert.False(audit["overridden"]!.GetValue<bool>());
+
+        // JSON 里能看出默认轮数被补上（24），而任务定义本身没写死 24。
+        var status = JsonNode.Parse(Run("--json", "status", "--task-id", "task-audit").Output)!["result"]!;
+        Assert.Equal(24, status["auditMaxRuns"]!.GetValue<int>());
+        Assert.Null(JsonNode.Parse(File.ReadAllText(Path.Combine(_dataRoot, "tasks.json")))
+            !["tasks"]![0]!["auditMaxRuns"]);
+    }
+
+    [Fact]
+    public void 命令行覆盖任务定义_不报错但文本要说明()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "override", "--name", "覆盖",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", "24h").Code);
+
+        // 命令行给不同的间隔：不报错，但 source=cli、overridden=true。
+        var run = Run("--json", "sync", "--task-id", "override", "--run", "--audit-interval", "1h");
+        Assert.Equal(ExitCodes.Success, run.Code);
+
+        var audit = JsonNode.Parse(run.Output)!["result"]!["audit"]!;
+        Assert.Equal("cli", audit["source"]!.GetValue<string>());
+        Assert.True(audit["overridden"]!.GetValue<bool>());
+
+        // 任务定义**不能被命令行改掉**：改了就变成「跑一次命令改了配置」。
+        var status = JsonNode.Parse(Run("--json", "status", "--task-id", "override").Output)!["result"]!;
+        Assert.Equal("24h", status["auditInterval"]!.GetValue<string>());
+
+        var text = Run("sync", "--task-id", "override", "--run", "--audit-interval", "1h");
+        Assert.Equal(ExitCodes.Success, text.Code);
+        Assert.Contains("命令行参数覆盖任务定义", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 只给轮数不给间隔_在task_add阶段就拒绝()
+    {
+        var result = Run(
+            "task", "add", "--task-id", "half-cfg", "--name", "半个配置",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-max-runs", "5");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--audit-interval", result.Error, StringComparison.Ordinal);
+
+        // 无论如何不能把它存下来（存了不生效 = 骗人）。
+        Assert.DoesNotContain("half-cfg", Run("--json", "task", "list").Output);
+    }
+
+    [Theory]
+    [InlineData("garbage")]
+    [InlineData("0h")]
+    [InlineData("24x")]
+    public void 任务定义里的审计间隔非法_返回2(string value)
+    {
+        var result = Run(
+            "task", "add", "--task-id", "bad-cfg", "--name", "坏配置",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", value);
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--audit-interval", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 任务定义里轮数小于1_返回2()
+    {
+        var result = Run(
+            "task", "add", "--task-id", "bad-runs", "--name", "坏轮数",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--audit-interval", "24h", "--audit-max-runs", "0");
+
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--audit-max-runs", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 手改的残缺审计配置被配置校验挡住_返回3()
+    {
+        // CLI 不会写出这种形状，但 tasks.json 是人能改的 —— 「配了轮数没有间隔」
+        // 等于宣告一个永远不触发的审计，必须拒绝运行而不是静默忽略。
+        Assert.Equal(ExitCodes.Success, Run(
+            "--json", "task", "add", "--task-id", "hand-edited", "--name", "手改",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var storePath = Path.Combine(_dataRoot, "tasks.json");
+        var document = JsonNode.Parse(File.ReadAllText(storePath))!;
+        document["tasks"]![0]!["auditMaxRuns"] = 5;
+        File.WriteAllText(storePath, document.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+        var status = Run("status", "--task-id", "hand-edited");
+        Assert.Equal(ExitCodes.ConfigurationInvalid, status.Code);
+        Assert.Contains("audit-interval", status.Error, StringComparison.Ordinal);
+    }
+
+    // ---------------------------------------------------------------- status 的「下次审计」（Card H）
+
+    [Fact]
+    public void status给出预计下次审计时间_不是到期时()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "next-due", "--name", "下次到期",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", "24h").Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "next-due", "--run").Code);
+
+        var audit = JsonNode.Parse(Run("--json", "status", "--task-id", "next-due").Output)!
+            ["result"]!["audit"]!;
+
+        Assert.False(audit["due"]!.GetValue<bool>());
+        Assert.Equal("NotYetDue", audit["reason"]!.GetValue<string>());
+
+        // 下次到期 = 上次审计 + 24h（向至少 23.9 小时之后，容得下一次执行耗时）。
+        var nextDue = DateTimeOffset.Parse(
+            audit["nextDueUtc"]!.GetValue<string>(),
+            System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(
+            nextDue - DateTimeOffset.UtcNow > TimeSpan.FromHours(23.9),
+            $"下次到期应该是约 24 小时后，实际 {(nextDue - DateTimeOffset.UtcNow)}");
+
+        var text = Run("status", "--task-id", "next-due");
+        Assert.Contains("周期对账：每 24h 一次 / 最多 24 轮一次", text.Output, StringComparison.Ordinal);
+        Assert.Contains("预计下次", text.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("已到期", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status在轮数超限时显示已到期()
+    {
+        // 用轮数上限造出真实到期（不需要注入时钟）：--audit-max-runs 1 时，
+        // 首轮审计后跑满 1 轮，第三轮的判定就是「已跑满轮数上限」→ 到期。
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "due-now", "--name", "已到期",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--audit-interval", "24h", "--audit-max-runs", "1").Code);
+
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "due-now", "--run").Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "due-now", "--run").Code);
+
+        var audit = JsonNode.Parse(Run("--json", "status", "--task-id", "due-now").Output)!
+            ["result"]!["audit"]!;
+
+        Assert.True(audit["due"]!.GetValue<bool>());
+        Assert.Equal("MaxRunsExceeded", audit["reason"]!.GetValue<string>());
+
+        // 到期时 nextDueUtc 不是 null 而是「立即」（引擎在三种硬触发下都给 now）——
+        // Host 不另外定一套语义，直接跟引擎走。
+        Assert.NotNull(audit["nextDueUtc"]);
+        var nextDue = DateTimeOffset.Parse(
+            audit["nextDueUtc"]!.GetValue<string>(),
+            System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(DateTimeOffset.UtcNow - nextDue < TimeSpan.FromMinutes(1), "到期时 nextDueUtc 应该是「现在」");
+
+        var text = Run("status", "--task-id", "due-now");
+        Assert.Contains("已到期", text.Output, StringComparison.Ordinal);
+        Assert.Contains("已跑满轮数上限", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status未启用周期对账时_audit对象为null()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "audit-off", "--name", "不开",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = JsonNode.Parse(Run("--json", "status", "--task-id", "audit-off").Output)!["result"]!;
+
+        Assert.Null(result["audit"]);
+        Assert.Null(result["auditInterval"]);
+
+        var text = Run("status", "--task-id", "audit-off");
+        Assert.Contains("周期对账：未启用", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status配置了周期但从未跑过_status要给出due_true与原因()
+    {
+        // 没 journal 不等于「没启用」：用户配了 24h，第一次运行一定会全量，
+        // status 必须现在就说出来（否则下一次同步突然变慢又没有解释）。
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "never-run", "--name", "没跑过",
+            "--root-a", _rootA, "--root-b", _rootB, "--audit-interval", "24h").Code);
+
+        var audit = JsonNode.Parse(Run("--json", "status", "--task-id", "never-run").Output)!
+            ["result"]!["audit"]!;
+
+        Assert.True(audit["due"]!.GetValue<bool>());
+        Assert.Equal("NeverAudited", audit["reason"]!.GetValue<string>());
+        Assert.Null(audit["lastAuditUtc"]);
+        Assert.Equal(0, audit["runsSinceLastAudit"]!.GetValue<int>());
+
+        var text = Run("status", "--task-id", "never-run");
+        Assert.Contains("尚未审计过", text.Output, StringComparison.Ordinal);
     }
 
     // ---------------------------------------------------------------- 辅助
