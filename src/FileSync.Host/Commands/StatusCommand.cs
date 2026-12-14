@@ -66,6 +66,13 @@ public static class StatusCommand
         var journalPath = Path.Combine(stateRoot, "journal", "state.log");
         var journalBytes = File.Exists(journalPath) ? new FileInfo(journalPath).Length : 0;
 
+        // 分端点 journal（Card J）：
+        // null 一律表示「这一侧没有这份 journal」（没配数据目录，或配了但引擎还没写过）。
+        // **不是 0**：0 会跟「有这份 journal 且它是空文件」混成一囘事，两者处置不同
+        // （前者要配 --state-root-{side}，后者无事可做）。文本里再把两种 null 分开说。
+        var journalBytesA = SideJournalBytes(definition.StateRootA);
+        var journalBytesB = SideJournalBytes(definition.StateRootB);
+
         // 周期对账状态（T2.6）：只读 journal，不碰端点 —— status 的契约是「端点挂了也能用」。
         var audit = await ReadAuditStateAsync(stateRoot, ct).ConfigureAwait(false);
 
@@ -102,7 +109,15 @@ public static class StatusCommand
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,
             ["failureLedgerEntryCount"] = failureCount,
+            // journalBytes 是既有稳定字段（默认那份），**保留不改**：破坏既有 --json 字段等于破坏契约。
+            // journals 是 Card J 新增的三份字节，default 与 journalBytes 恒相等。
             ["journalBytes"] = journalBytes,
+            ["journals"] = new JsonObject
+            {
+                ["default"] = journalBytes,
+                ["a"] = journalBytesA,
+                ["b"] = journalBytesB,
+            },
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = definition.AuditIntervalTicks is null
                 ? null
@@ -148,8 +163,58 @@ public static class StatusCommand
                 $"  计划文件：{planFileCount} 个",
                 $"  连续失败台账：{failureCount} 条",
                 $"  journal：{journalBytes / 1024d:0.0} KB（只增不减；可用 journal --compact 压缩）",
+                .. DescribeJournalLines(definition, journalBytesA, journalBytesB),
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
             ]);
+    }
+
+    /// <summary>
+    /// 分端点 journal 的文本展示（Card J）：固定三行，看得见的空位比「少了一行」更说明问题。
+    /// </summary>
+    /// <remarks>
+    /// 三种情形分开说：①这一侧没配数据目录（不可用）；②配了但还没跑过（没有 journal）；
+    /// ③有 journal（给大小 + 怎么压这一份）。只说「0.0 KB」会把①②糊成③。
+    /// </remarks>
+    private static List<string> DescribeJournalLines(TaskDefinition definition, long? journalBytesA, long? journalBytesB)
+    {
+        string Line(string side, string? stateRoot, long? bytes)
+        {
+            var label = side.ToUpperInvariant();
+            if (string.IsNullOrWhiteSpace(stateRoot))
+            {
+                return $"  journal({label})：未配置该侧数据目录（--state-root-{side}），没有这一份";
+            }
+
+            return bytes is { } length
+                ? $"  journal({label})：{length / 1024d:0.0} KB（{stateRoot}；用 journal --compact --side {side} 压缩）"
+                : $"  journal({label})：该侧尚无 journal（{stateRoot}）";
+        }
+
+        return
+        [
+            Line("a", definition.StateRootA, journalBytesA),
+            Line("b", definition.StateRootB, journalBytesB),
+        ];
+    }
+
+    /// <summary>
+    /// 某一侧端点数据目录下 journal 的字节数；**这一侧没有 journal 时返回 null**。
+    /// 「没有」包含两种：没配数据目录、配了但文件还不存在（引擎尚未写过）。
+    /// </summary>
+    /// <remarks>
+    /// 路径规则必须与引擎一致（<c>TaskLoader.ResolveEndpointStateRoot</c> + <c>StateLayout.JournalDirectory</c>
+    /// 两条合起来 = <c>&lt;state root&gt;/journal/state.log</c>）。这里**不**调 ResolveEndpointStateRoot，
+    /// 因为它会 <c>Directory.CreateDirectory</c> —— status 是只读命令，不能因为读一下就替用户建目录。
+    /// </remarks>
+    private static long? SideJournalBytes(string? configuredStateRoot)
+    {
+        if (string.IsNullOrWhiteSpace(configuredStateRoot))
+        {
+            return null;
+        }
+
+        var path = Path.Combine(Path.GetFullPath(configuredStateRoot), "journal", "state.log");
+        return File.Exists(path) ? new FileInfo(path).Length : null;
     }
 
     /// <summary>

@@ -316,6 +316,285 @@ public sealed class HostCliTests : IDisposable
         Assert.Contains("没有可压缩", result.Error, StringComparison.Ordinal);
     }
 
+    // ---------------------------------------------------------------- journal 压缩第二刀（Card J）
+
+    [Fact]
+    public void journal压缩_低于阈值_跳过且不动文件()
+    {
+        // 真实跑一轮产生 journal（几百条记录），再用一个远高于它的阈值让压缩跳过。
+        for (var i = 0; i < 100; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"t{i}.txt"), new string('y', 100));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "th1", "--name", "阈值",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "th1", "--run").Code);
+
+        var journalPath = Path.Combine(_dataRoot, "tasks", "th1", "journal", "state.log");
+        Assert.True(File.Exists(journalPath), "跑过一轮之后 journal 必须存在");
+        var bytesBefore = new FileInfo(journalPath).Length;
+        Assert.True(bytesBefore > 0);
+
+        var skipped = Run("--json", "journal", "--task-id", "th1", "--compact", "--if-larger-than", "1GB");
+        Assert.Equal(ExitCodes.Success, skipped.Code);
+
+        var result = JsonNode.Parse(skipped.Output)!["result"]!;
+        Assert.False(result["performed"]!.GetValue<bool>(), "低于阈值不许压缩");
+        Assert.True(result["skipped"]!.GetValue<bool>());
+        Assert.Equal(1024L * 1024 * 1024, result["thresholdBytes"]!.GetValue<long>());
+        Assert.Equal(bytesBefore, result["journalBytes"]!.GetValue<long>());
+
+        // 跳过的语义是「什么都不动」：字节数一个不变。
+        Assert.Equal(bytesBefore, new FileInfo(journalPath).Length);
+
+        // 文本输出必须说清「为什么没做」。
+        var text = Run("journal", "--task-id", "th1", "--compact", "--if-larger-than", "1GB");
+        Assert.Equal(ExitCodes.Success, text.Code);
+        Assert.Contains("跳过", text.Output, StringComparison.Ordinal);
+        Assert.Contains("阈值", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void journal压缩_达到阈值_照常压缩()
+    {
+        for (var i = 0; i < 100; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"t{i}.txt"), new string('y', 100));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "th2", "--name", "阈值触发",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "th2", "--run").Code);
+
+        var journalPath = Path.Combine(_dataRoot, "tasks", "th2", "journal", "state.log");
+        var bytesBefore = new FileInfo(journalPath).Length;
+        Assert.True(bytesBefore > 1024, $"journal 应该大于 1KB（实际 {bytesBefore}）");
+
+        // 阈值 1KB，远低于当前大小 → 必须真压缩（不是「有阈值就当跳过」）。
+        var compact = Run("--json", "journal", "--task-id", "th2", "--compact", "--if-larger-than", "1KB");
+        Assert.Equal(ExitCodes.Success, compact.Code);
+
+        var result = JsonNode.Parse(compact.Output)!["result"]!;
+        Assert.True(result["performed"]!.GetValue<bool>(), "达到阈值就必须压缩");
+        Assert.False(result["skipped"]!.GetValue<bool>());
+        Assert.Equal(1024L, result["thresholdBytes"]!.GetValue<long>());
+        Assert.True(
+            result["bytesAfter"]!.GetValue<long>() < bytesBefore,
+            "压缩后字节数必须下降");
+        Assert.True(new FileInfo(journalPath).Length < bytesBefore);
+    }
+
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("0")]
+    [InlineData("-1MB")]
+    [InlineData("1.5MB")]
+    [InlineData("64TB")]
+    [InlineData("64MBps")]
+    public void journal命令_if_larger_than非法值_返回2(string threshold)
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "th3", "--name", "非法阈值",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("journal", "--task-id", "th3", "--compact", "--if-larger-than", threshold);
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--if-larger-than", result.Error, StringComparison.Ordinal);
+
+        // 非法阈值绝不能静默当成「没给」：不许留下任何 journal 痕迹。
+        Assert.False(File.Exists(Path.Combine(_dataRoot, "tasks", "th3", "journal", "state.log")));
+    }
+
+    [Fact]
+    public void journal命令_if_larger_than接受纯字节数()
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"b{i}.txt"), new string('q', 80));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "th4", "--name", "纯字节",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "th4", "--run").Code);
+
+        // 不带单位 = 字节数（合法输入，不是非法值）。阈值 1 字节 → 必压。
+        var compact = Run("--json", "journal", "--task-id", "th4", "--compact", "--if-larger-than", "1");
+        Assert.Equal(ExitCodes.Success, compact.Code);
+
+        var result = JsonNode.Parse(compact.Output)!["result"]!;
+        Assert.Equal(1L, result["thresholdBytes"]!.GetValue<long>());
+        Assert.True(result["performed"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void journal命令_side_a_压的是端点root那一份()
+    {
+        // A 侧单独配置端点数据目录：journal 必须落在**它**下面，而不是任务数据目录。
+        var sideRootA = Path.Combine(_root, "state-a");
+        Directory.CreateDirectory(sideRootA);
+
+        for (var i = 0; i < 100; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"s{i}.txt"), new string('z', 100));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "sd1", "--name", "分端点",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--state-root-a", sideRootA).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "sd1", "--run").Code);
+
+        // 默认那份也在（引擎的 journal 仍在任务数据目录）：用来证明 --side 没有压错文件。
+        var defaultPath = Path.Combine(_dataRoot, "tasks", "sd1", "journal", "state.log");
+        var defaultBytesBefore = new FileInfo(defaultPath).Length;
+
+        // 按引擎的路径规则造出 A 侧端点 journal（引擎目前只在端点 root 下建回收/隔离区，
+        // 不写 journal；这条用例检查的是「CLI 指向哪里」，所以在这里按同一规则放一份）。
+        var sideJournalPath = Path.Combine(sideRootA, "journal", "state.log");
+        Directory.CreateDirectory(Path.GetDirectoryName(sideJournalPath)!);
+        File.Copy(defaultPath, sideJournalPath, overwrite: true);
+        Assert.True(new FileInfo(sideJournalPath).Length > 0);
+
+        var compact = Run("--json", "journal", "--task-id", "sd1", "--compact", "--side", "a");
+        Assert.Equal(ExitCodes.Success, compact.Code);
+
+        var result = JsonNode.Parse(compact.Output)!["result"]!;
+        Assert.Equal("a", result["side"]!.GetValue<string>());
+        Assert.True(
+            string.Equals(
+                Path.GetFullPath(sideJournalPath),
+                Path.GetFullPath(result["journalPath"]!.GetValue<string>()),
+                StringComparison.OrdinalIgnoreCase),
+            "--side a 必须指向 <state-root-a>/journal/state.log");
+        Assert.True(result["performed"]!.GetValue<bool>(), "A 侧那份有已完成操作，应当被压缩");
+
+        // 默认那份一个字节都不许动：这正是「指定了哪一份就压哪一份」。
+        Assert.Equal(defaultBytesBefore, new FileInfo(defaultPath).Length);
+        Assert.True(new FileInfo(sideJournalPath).Length < defaultBytesBefore);
+    }
+
+    [Fact]
+    public void journal命令_side未配置_返回3且不静默退回默认那份()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "sd2", "--name", "无端点目录",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "sd2", "--run").Code);
+
+        var defaultPath = Path.Combine(_dataRoot, "tasks", "sd2", "journal", "state.log");
+        var bytesBefore = new FileInfo(defaultPath).Length;
+
+        var result = Run("--json", "journal", "--task-id", "sd2", "--compact", "--side", "b");
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+
+        // --json 模式下 message 在信封里（stdout），stderr 是空的。
+        var message = JsonNode.Parse(result.Output)!["error"]!["message"]!.GetValue<string>();
+        Assert.Contains("--state-root-b", message, StringComparison.Ordinal);
+        Assert.Contains("不会退回去压默认那份", message, StringComparison.Ordinal);
+
+        // 关键：不许顺势把默认那份压了。
+        Assert.Equal(bytesBefore, new FileInfo(defaultPath).Length);
+    }
+
+    [Theory]
+    [InlineData("x")]
+    [InlineData("c")]
+    [InlineData("ab")]
+    public void journal命令_side非法值_返回2(string side)
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "sd3", "--name", "非法侧",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("journal", "--task-id", "sd3", "--compact", "--side", side);
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--side", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status_journals三份字节_默认那份大于0且既有journalBytes仍在()
+    {
+        var sideRootB = Path.Combine(_root, "state-b");
+        Directory.CreateDirectory(sideRootB);
+
+        File.WriteAllText(Path.Combine(_rootA, "n.txt"), "x");
+
+        // 只配 B 侧数据目录（A 侧不配 → journals.a 必须是 null 而不是 0）。
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "st1", "--name", "三份字节",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--state-root-b", sideRootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "st1", "--run").Code);
+
+        var status = Run("--json", "status", "--task-id", "st1");
+        Assert.Equal(ExitCodes.Success, status.Code);
+
+        var result = JsonNode.Parse(status.Output)!["result"]!;
+
+        // 既有稳定字段必须还在（破坏它等于破坏契约）。
+        var legacy = result["journalBytes"]!.GetValue<long>();
+        Assert.True(legacy > 0, "跑过一轮之后默认那份 journal 必须大于 0");
+
+        var journals = result["journals"]!.AsObject();
+        Assert.True(journals.ContainsKey("default"), "journals 必须有三份：default / a / b");
+        Assert.True(journals.ContainsKey("a"));
+        Assert.True(journals.ContainsKey("b"));
+
+        Assert.Equal(legacy, journals["default"]!.GetValue<long>());
+        Assert.True(journals["a"] is null, "A 侧没配数据目录 → null（不是 0）");
+        Assert.True(journals["b"] is null, "B 侧配了但引擎尚未写过该侧 journal → null（不是 0）");
+
+        // 文本必须把两种 null 分开说：「未配置」与「尚无」处置完全不同。
+        var text = Run("status", "--task-id", "st1");
+        Assert.Equal(ExitCodes.Success, text.Code);
+        Assert.Contains("journal(A)：未配置该侧数据目录（--state-root-a）", text.Output, StringComparison.Ordinal);
+        Assert.Contains("journal(B)：该侧尚无 journal", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status_journals_端点侧压缩后能看到该侧字节()
+    {
+        var sideRootA = Path.Combine(_root, "state-a2");
+        Directory.CreateDirectory(sideRootA);
+
+        for (var i = 0; i < 50; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"j{i}.txt"), new string('k', 80));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "st2", "--name", "分端点字节",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--state-root-a", sideRootA).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "st2", "--run").Code);
+
+        // 把默认那份复制成 A 侧 journal（引擎目前只在端点 root 下建回收/隔离区）。
+        var defaultPath = Path.Combine(_dataRoot, "tasks", "st2", "journal", "state.log");
+        var sideJournalPath = Path.Combine(sideRootA, "journal", "state.log");
+        Directory.CreateDirectory(Path.GetDirectoryName(sideJournalPath)!);
+        File.Copy(defaultPath, sideJournalPath, overwrite: true);
+
+        var beforeBytes = new FileInfo(sideJournalPath).Length;
+        Assert.True(beforeBytes > 0);
+
+        var before = JsonNode.Parse(Run("--json", "status", "--task-id", "st2").Output)!["result"]!;
+        Assert.Equal(beforeBytes, before["journals"]!["a"]!.GetValue<long>());
+
+        // 压 A 侧那一份 → status 的 journals.a 必须跟着变小，default 不动。
+        var defaultBefore = before["journals"]!["default"]!.GetValue<long>();
+        Assert.Equal(ExitCodes.Success, Run(
+            "journal", "--task-id", "st2", "--compact", "--side", "a").Code);
+
+        var after = JsonNode.Parse(Run("--json", "status", "--task-id", "st2").Output)!["result"]!;
+        Assert.True(after["journals"]!["a"]!.GetValue<long>() < beforeBytes, "A 侧那份必须变小");
+        Assert.Equal(defaultBefore, after["journals"]!["default"]!.GetValue<long>());
+        Assert.True(after["journals"]!["b"] is null, "B 侧没配数据目录 → null");
+    }
+
     [Fact]
     public void 周期对账到期_sync输出里必须说明为什么这轮是全量()
     {

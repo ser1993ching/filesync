@@ -25,7 +25,7 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - 真实 NAS 已接入（`\192.168.1.101ilesync`，见 §34 与 `docs/experiments/10-*.md`）；真实断联标定仍缺一次管理员会话。
   12 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.3
+## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.4
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -71,8 +71,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
     端点不可达退出码矩阵（共享不存在 67 / 主机不存在 53 / 目录不存在 3，统统 6 且提示分开说）。
     探测层不再替用户建远端目录；`task add` 仍只管配置。详见 §36 与
     `docs/experiments/11-smb-异常诊断矩阵.md`。
+17. **Card J（journal 压缩第二刀）✅**：`journal --compact --if-larger-than 64MB`（低于阈值跳过，
+    `performed=false` + `skipped=true` + `thresholdBytes`/`journalBytes`）、`--side a|b` 压该侧端点
+    state root 下的 journal（未配置退 3，**不静默退回默认那份**）、`status` 新增
+    `journals: {default,a,b}` 并**保留** `journalBytes`。自动阈值触发**仍未做**（有意）。详见 §43。
 
-最新本地门禁：**635 项测试**，623 passed、12 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
+最新本地门禁：**745 项测试**，733 passed、12 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
 
 ## 3. 里程碑进度
@@ -2641,7 +2645,7 @@ Build 0/0、Test **729 = 717 通过 / 12 跳过 / 0 失败**、Format 干净。
 纯字节数合法、`--side a` 指向 `<state-root-a>/journal/state.log` 且**默认那份一个字节没动**、
 `--side` 未配置退 3 且不压默认那份、`--side` 非法值 3 种退 2、
 `status` 三份字节（`journals.default == journalBytes > 0`、未配的侧为 null、文本区分「未配置」与「尚无」）、
-端点侧压缩后 `status.journals.a` 跟着变小而 `default` 不变、view 端点侧压缩能看到该侧字节。
+端点侧压缩后 `status.journals.a` 跟着变小而 `default` 不变；`--side` 未配置时文本与 `error.message` 都点名 `--state-root-{side}`。
 
 既有断言**一条没放宽**：`journal压缩_丢过程记录但保住恢复证据_且后续轮次照常` 与 `journalBytes` 原样保留。
 

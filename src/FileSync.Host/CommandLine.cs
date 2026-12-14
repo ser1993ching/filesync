@@ -380,7 +380,9 @@ public static class CommandLine
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭，写进任务定义）");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
-        writer.WriteLine("  journal     --task-id <id> --compact                压缩 journal（丢弃已完成操作的过程记录）");
+        writer.WriteLine("  journal     --task-id <id> --compact [--if-larger-than 64MB] [--side a|b]");
+        writer.WriteLine("              压缩 journal（丢弃已完成操作的过程记录；--if-larger-than 是使用者的跳过条件，");
+        writer.WriteLine("              不是自动阈值：低于它就不压。--side 压该侧端点数据目录下那一份，未配置退 3）");
         writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭）");
         writer.WriteLine("              优先级：命令行显式给 > 任务定义 > 不启用；到期强制全量那轮写 reports/audit-<UTC>.md");
