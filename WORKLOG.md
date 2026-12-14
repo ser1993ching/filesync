@@ -2324,3 +2324,142 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
   快照要改全部 7 个消费者的读取路径，收益不足以承担这个改动面；
 - 不压缩「每端点 state root」下的多个 journal（当前每任务一份；分端点时各自压缩即可，
   但 CLI 只处理默认那份，多份需要 `--side a|b`，留到有真机需求时再做）。
+
+## 42. 2026-12-14：Card I —— T2.4 第一刀：`ILeaseProvider` 的文件实现（本地互斥，真机未验收）
+
+> 背景：`ILeaseProvider` 契约（`src/FileSync.Abstractions/Leases/ILeaseProvider.cs`）早就定好了，
+> 但**全仓没有一个实现**：`grep ILeaseProvider src/` 只命中接口本身与 Engine 里两个消费点。
+> 多客户端防护（NAS §8）因此完全悬空。本卡只做**实现 + 本地用例**，不接进 `SyncEngine`
+> （接线是第二刀），不看 NAS 是否可达 —— 真机多客户端验收留给 NAS 恢复后。
+
+### 42.1 做法
+
+新增 `src/FileSync.Storage/Leases/FileLeaseProvider.cs`（`FileSync.Storage`，只依赖 Abstractions，未动 Engine）。
+
+1. **落点由调用方给绝对路径**：构造参数是 `<stateRoot>/lease.json` 的完整路径，
+   **不自己拼 stateRoot**。理由：任务数据目录可能是分端点的（`--state-root-a/b`，WORKLOG §34），
+   「用哪一份 stateRoot」是 Host/Engine 的决定，Storage 层不该替它选。相对路径在构造时直接拒绝。
+2. **Acquire = CREATE_NEW 优先**：`FileMode.CreateNew` 是唯一带原子性承诺的路径。
+   已存在 → 读 → 未过期拒绝（带持有者 + 到期时间 + 容差分钟数的中文原因）；
+   已过期 → 二次确认 → 接管。
+3. **过期的判定带时钟容差**（`SkewTolerance`，默认 5 分钟）：
+   `ExpiresAtUtc + SkewTolerance < now` 才算过期。刚过期但在容差内**仍视为被持有** ——
+   跨机时钟漂移与 SMB 时间截断下，宁可多等 5 分钟，也不抢一个可能还活着的持有者。
+4. **时钟一律注入**（`TimeProvider`，默认 `TimeProvider.System`）。
+   生产代码里**没有一处 `Thread.Sleep`/`Task.Delay` 用于等过期** —— 过期是时间的函数。
+5. **Renew**：LeaseId 不匹配 → false（**一字不改**）；已过期 → false；否则只改 `ExpiresAtUtc`，
+   其余字段用 `with` 表达式原样保留（`AcquiredAtUtc` 不变：续租不是重新获取）。
+6. **Release**：LeaseId 不匹配 → **不删**（规范原话「仅允许删除 LeaseId 匹配的文件」）；
+   匹配 → **删前复核一次**再删。
+7. **Query**：不存在 → null；读不懂 → 抛 `InvalidDataException`（诊断入口不静默）。
+   Acquire/Renew/Release 遇到读不懂则**不接管、不改写、不删除**。
+8. `LeaseId` 的 JSON 表示用**裸字符串**：转换器只注册在本实现的 `JsonSerializerOptions` 里，
+   没有给 `LeaseId` 加 `[JsonConverter]` —— 那会让契约层依赖一种具体落盘格式（契约不动）。
+9. `OwnerId = 机器名\用户名`；`ProcessInstanceId` 是**静态只读字段**（每进程一次），
+   不是每租约一个新 GUID —— 否则「同一进程的第 N 个租约」与「重启后第一个租约」无法区分，
+   失活判定失去依据。
+
+### 42.2 坑（这张卡的实质内容，前三条都是「注释先撒谎、测出来再说」）
+
+1. **「二次确认 + 覆盖替换」的接管会四路全赢。** 第一版按「重读确认 LeaseId 未变 → 
+   `Move(tmp, lease.json, overwrite: true)`」实现，注释里写着「最多一个赢、可能都输」。
+   用真线程一测：**4 个竞争者全部 `Acquired=true`**。原因是覆盖替换是无条件的 ——
+   四个线程依次把自己的内容写进去，各自读回自己的 LeaseId，于是都认为持有。互斥直接失效。
+   自测之所以没抓到，是因为一开始用 `Task.WhenAll`：本实现的 `ValueTask` 内部全是同步 IO，
+   多个 task 被同一个线程**串行**执行，竞态根本没发生 —— 那是个假绿。
+
+   **修正**：把接管拆成「先抢走旧文件，再建新文件」。
+   `File.Move(lease.json → lease.json.claim.<guid>)` 这一步，同一源文件**只能被成功移走一次**
+   （文件系统对 rename 的原子性），这就是可用的比较并交换近似。抢到者校验 claim 内容 =
+   二次确认时看到的那份，再 `CreateNew` 写新租约（**不用覆盖**，若别人抢先建了就必须失败）；
+   抢不到者直接放弃。
+
+2. **接管会「经常全输」，可用性不可接受。** 上面的抢占方案正确性没问题，但实测 6 次里有 4 次
+   是「四个全输」（抢到者校验/写入之前又被别人拿走了）。一个「大多数时候都拿不到租约」的实现，
+   接进引擎就是「大多数时候都不同步」。
+   **修正**：`TryAcquireAsync` 加**有界重试（4 次）**，只对「并发竞争」类失败重试
+   （抢占失败 / 二次确认发现换人 / 抢占校验不符），对「已被持有且未过期」「已被续租」这类
+   **确定性结论一票否决、不重试**。改完探针连跑 8 次、用例连跑 10 次都是「恰好一个赢」。
+   「要不要重试」用私有 `TakeoverOutcome` 承载，**没有扩 `LeaseAcquireResult` 契约**（扩契约要报 t34）。
+
+3. **并发 rename 抛的是 `UnauthorizedAccessException`，不是 `IOException`。**
+   只 `catch (IOException)` 时并发用例随机红（`Access to the path is denied`）。
+   在 Windows 上同一源文件被并发 rename 时抛的是 ACCESS_DENIED，而它**不是** `IOException` 的子类。
+   两个都要抓，且都按「可重试、不降级」处理。（同一条经验对 `AtomicFileReplace.IsTransient` 也成立：
+   它把 `UnauthorizedAccessException` 单列一类，原因相同。）
+
+4. **`Barrier` 做起跑信号会让测试进程随机「中止」。** 参与者线程一旦抛异常就不再到达 barrier，
+   其余线程永远等下去（`Barrier` 不会因参与者异常自动降参），表现为「跑了 9/26 项就中止」，
+   而不是一条清楚的失败。换成 `ManualResetEventSlim`（起跑信号不需要全员到齐）
+   + `CountdownEvent` 等就位，并在主线程 join 后**重新抛出**线程里收集到的异常。
+   线程设为 `IsBackground = true` 作为兜底，避免残留线程挂住测试进程。
+
+5. **`FileStream.Flush(bool)` 只有 `FileStream` 有**，写成 `Stream` 参数编译不过。
+   顺带确认了写租约要 `Flush(flushToDisk: true)`：租约是互斥的唯一依据，
+   「写进 OS 缓存就报成功」而进程随后崩溃，会让持有者以为自己拿到了。
+
+6. **`LeaseId` 默认序列化成 `{"value":"…"}`**。`lease.json` 是排障时要人眼看的第一手证据，
+   嵌套对象只是噪声；但也不能给它加契约层特性（见 42.1 第 8 条）。
+
+### 42.3 用例（+26，全部在 `tests/FileSync.Tests/FileLeaseProviderTests.cs`）
+
+卡片要求的 7 条全覆盖，另外补了 19 条边界：
+
+1. 首次获取成功（字段逐项断言）/ 第二次被拒绝且 `ExistingLease` 是第一个持有者 / 被拒绝时文件字节不变；
+2. 续租延长到期时间且 `AcquiredAtUtc` 不变；**错误 LeaseId 续租返回 false 且文件字节不变**；已过期无法续租；
+3. 过期后接管成功且 LeaseId 变化；
+4. **过期但在 5 分钟容差内 → 仍视为被持有**；容差配 0 时到期即可接管（正反两面）；
+5. 错误 LeaseId 释放 → 文件必须还在；匹配才删；释放后别人能立刻拿到；释放不存在的租约不抛；
+6. **损坏文件 5 种形态**（非 JSON / 缺字段 / 空串 / `null` / 未知 formatVersion）→
+   `Acquired=false` 且**原文件字节一模一样**；Query 抛 `InvalidDataException`；损坏时续租/释放都不动文件；
+7. **并发接管：恰好一个成功**（真线程 + 10 轮）；**并发首次获取：恰好一个成功**（8 竞争者 + 10 轮）。
+
+其它：不存在的租约 Query 返回 null；非绝对路径被拒绝；负容差被拒绝；时长必须 > 0；
+`lease.json` 是合法 JSON 且字段可读；**分端点各自一份租约互不干扰**。
+
+### 42.4 门禁
+
+- Build 0 warning / 0 error（11 projects）；
+- Test **729 项 = 717 通过 / 12 跳过 / 0 失败**（基线 703 → 729，+26）；
+- `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净；
+- 两个新文件均 CRLF（逐个 `od -c` 核对）；只新增 `src/FileSync.Storage/Leases/` 与
+  `tests/FileSync.Tests/FileLeaseProviderTests.cs`，**未改 Engine/Journal/docs 任何既有文件**；
+- `FileLeaseProviderTests` 连跑 10 次全绿、无中止（并发用例的 flake 是靠这个发现的）；
+- **NAS 离线，12 项 SMB 跳过是预期；本卡不构成 NAS 验收。**
+
+### 42.5 这个实现对「网络文件系统上 CREATE_NEW 是否原子」的依赖程度（**必须读到这一条**）
+
+**完全依赖，而且是整个互斥的唯一基石。**
+
+- `TryAcquireAsync` 的互斥**只有一条腿**：`FileMode.CreateNew`。所有「未过期 → 拒绝」的路径
+  都以「我创建失败 = 有人持有」为前提。若某个服务端把 CREATE_NEW 退化成「先 stat 再 create」，
+  两个客户端就可能**都**创建成功，「谁持有一致性」当场失效。
+- 接管路径用的是**第二条假设**：`File.Move(src, dst)`（src 不存在则失败）对同一源文件只能成功一次。
+  这在 NTFS 上成立；SMB 上 rename 的原子性**同样未经本项目验证**
+  （已知 SMB 上「原子替换」是不可用能力，实测 Win32 87 —— 见 `CommitProtocol` / `AtomicFileReplace` 注释）。
+- 刻意**没有**做的事：替换不可用时**不降级**成「删除再写」。降级会制造「租约文件不存在」的瞬间，
+  另一个客户端正好此刻 CREATE_NEW 成功 → 两个持有者。宁可报失败。
+- 因此本实现的**可信范围目前只有本机 NTFS**。接进引擎（第二刀）时必须：
+  1. 在真实 NAS 上验「N 个客户端同时 Acquire 是否恰好一个成功」与「并发接管是否最多一个成功」，
+     样本要够大（不是跑一次通过就算）；
+  2. 若服务端不支持可靠锁文件语义，按规范**强制单客户端并在 UI 明确告知**，
+     而不是继续用这个实现假装有互斥；
+  3. 端点能力档案里需要新增一条「可靠锁文件语义」，由 `CapabilityPolicy` 决定允许/降级/拒绝。
+
+### 42.6 仍然存在的风险 / 没做的事
+
+1. **Release 的窄窗口**：复核 LeaseId 与真正 `File.Delete` 之间，别的客户端可能刚好接管。
+   最坏后果是「删掉一个刚被接管的新租约」→ 新持有者失去互斥；但它下次 `Renew` 会返回 false，
+   据此停止破坏性操作。要彻底关闭这个窗口，需要「按内容比对删除」的原子原语，文件系统没有，
+   只能在协议上层加两阶段确认（第二刀 + 真机验收之后）。
+2. **接管会留下 `.claim.<guid>.json` 临时文件**（删不掉时）。它们不会被误认成租约
+   （文件名不同），但需要孤儿清理覆盖；`TemporaryFileCleaner` 目前只清已知的临时文件模式。
+3. **没有租约「有效期自动续期」的守护线程**：`TryRenewAsync` 是纯手动调用，
+   谁负责按心跳周期调用它是接线层的事（第二刀）。
+4. **`ProcessInstanceId` 是静态字段**：同一进程内所有 provider 实例共用。
+   这正是想要的（能识别进程重启），但如果同一进程要开多个**独立**租约客户端，
+   就没法区分 —— 目前没有这个需求。
+5. **心跳时间没写进 Lease**：契约里只有 `AcquiredAtUtc` / `ExpiresAtUtc`（规范提到「心跳时间」）。
+   续租时 `AcquiredAtUtc` 保持首次获取时间，所以「最后一次续租是什么时候」看不出来。
+   要加得改 `TaskLease` 契约（报 t34），本卡没动。
+6. **未做优先级/公平性**：并发接管纯粹「抢」，快的赢，没有队列。
