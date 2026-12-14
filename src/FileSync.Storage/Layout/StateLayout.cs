@@ -27,6 +27,18 @@ public sealed record StateLayout
     /// <summary>扫描索引目录（扫描结果落盘处）。</summary>
     public string ScanDirectory => Path.Combine(DataRoot, "scans");
 
+    /// <summary>监控状态目录（变化提示 → 需要对账的标记）。</summary>
+    public string MonitorDirectory => Path.Combine(DataRoot, "monitor");
+
+    /// <summary>
+    /// 「需要对账」标记文件（跨轮证据）。
+    ///
+    /// 独立于 journal：变化提示的频率远高于同步轮次，
+    /// 写进 journal 只会把日志撑大；而且这里需要的是**可覆盖的状态**（脏位 + 代数），
+    /// 追加式日志表达不了「清脏」。
+    /// </summary>
+    public string MonitorStatePath => Path.Combine(MonitorDirectory, "dirty.json");
+
     /// <summary>扫描外部排序的临时段目录（用完即清）。</summary>
     public string ScanSpillDirectory => Path.Combine(DataRoot, "scans", "spill");
 
