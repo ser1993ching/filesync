@@ -5,6 +5,7 @@ using FileSync.Engine.Audit;
 using FileSync.Engine.Availability;
 using FileSync.Engine.Cleanup;
 using FileSync.Engine.Model;
+using FileSync.Engine.Monitoring;
 using FileSync.Engine.Plan;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Recovery;
@@ -103,6 +104,17 @@ public sealed record SyncEngineOptions
     /// 在 Host 侧决定「多久跑一轮」之前，默认打开会惄惄改变每一轮同步的行为。
     /// </summary>
     public AuditScheduleOptions? Audit { get; init; }
+
+    /// <summary>
+    /// 「需要对账」标记文件路径（阶段 3 T3.4）。
+    ///
+    /// 监控层（FSW/USN/SMB CN）收到变化提示或发生事件溢出时，会把这里指向的文件标脏；
+    /// 引擎每轮开头读一次：脏 → 本轮**强制全量扫描**（不复用 checkpoint），
+    /// 因为「上一轮之后文件可能变过」这件事必须由完整观察来回答。
+    ///
+    /// null = 不接入监控（默认）：行为与阶段 2 完全一致。
+    /// </summary>
+    public string? MonitorStatePath { get; init; }
 }
 
 /// <summary>
@@ -189,6 +201,20 @@ public sealed record SyncRunResult
 
     /// <summary>本轮是否因上一轮断线而继续禁止破坏性动作（补偿对账尚未收口）。</summary>
     public bool CompensationPending { get; init; }
+
+    /// <summary>
+    /// 本轮开始时监控层是否标记了「需要对账」（T3.4）。
+    ///
+    /// 与 <see cref="AuditDue"/> 的区别：那个是「周期到了所以查一遍」，
+    /// 这个是「**外面发生了变化**（或者我们可能漏了变化），所以这一轮的观察不能从 checkpoint 接着来」。
+    /// </summary>
+    public bool ReconcileRequired { get; init; }
+
+    /// <summary>本轮是否**因为监控层标记**而强制了全量扫描（T3.4）。</summary>
+    public bool ReconcileForced { get; init; }
+
+    /// <summary>监控层置脏的原因（可观测：用户要能知道这一轮为什么变慢）。</summary>
+    public string? ReconcileReason { get; init; }
 
     /// <summary>本轮是否收口了上一轮留下的可用性丢失（健康扫描完成；删除权限在再下一轮恢复）。</summary>
     public bool CompensationCleared { get; init; }
@@ -287,11 +313,28 @@ public sealed class SyncEngine
 
         var auditDue = auditDecision?.Due == true;
 
+        // 跨轮证据（阶段 3 T3.4）：监控层标记了「需要对账」。
+        // 脏 → 本轮不复用 checkpoint（不信任「上次扫过的子树没变」）。
+        // 文件不存在 = 从来没脏过 = 行为与阶段 2 一模一样。
+        DirtyFlagState? dirty = null;
+
+        if (!string.IsNullOrEmpty(_options.MonitorStatePath))
+        {
+            dirty = await DirtyFlag
+                .ReadAsync(_options.MonitorStatePath!, ct)
+                .ConfigureAwait(false);
+        }
+
+        var reconcilePending = dirty is { Dirty: true };
+
         // 审计到期 → 与补偿对账**同一条通路**：本轮不复用 checkpoint（不信任「已完成子树」）。
         var context = new RoundContext(
-            ForceFullScan: compensationPending || auditDue,
+            ForceFullScan: compensationPending || auditDue || reconcilePending,
             CompensationPending: compensationPending,
-            AuditDue: auditDue);
+            AuditDue: auditDue,
+            ReconcilePending: reconcilePending,
+            ReconcileGeneration: dirty?.Generation ?? 0,
+            ReconcileReason: dirty?.Reason);
 
         var retries = 0;
 
@@ -346,6 +389,11 @@ public sealed class SyncEngine
                     }
                 }
 
+                // 监控层置脏的收口（T3.4）：两侧都完整扫完 → 本轮的观察是权威的，
+                // 「可能漏了变化」这件事已经消除，可以清掉标记。
+                // 期间又来了新变化的话，比较并交换会失配 → 不清（宁可多一轮全量）。
+                await TryClearDirtyAsync(context, result, ct).ConfigureAwait(false);
+
                 return result with
                 {
                     AvailabilityA = availability[SideA].Snapshot(),
@@ -354,6 +402,8 @@ public sealed class SyncEngine
                     CompensationCleared = compensationPending,
                     AuditDue = auditDue,
                     AuditForced = result.AuditForced,
+                    ReconcileRequired = context.ReconcilePending,
+                    ReconcileForced = result.ReconcileForced,
                 };
             }
             catch (EndpointSideFailureException failure)
@@ -383,11 +433,60 @@ public sealed class SyncEngine
 
     private DateTimeOffset Now() => _options.Clock?.Invoke() ?? DateTimeOffset.UtcNow;
 
+    /// <summary>
+    /// 清掉监控层的「需要对账」标记（T3.4）。
+    ///
+    /// 三个条件同时成立才清：
+    /// <list type="number">
+    /// <item>本轮开始时确实是脏的（没脏就没东西要清）；</item>
+    /// <item>两侧扫描都**完整** —— 不完整的观察不能用来宣布「变化已经看过了」；</item>
+    /// <item>比较并交换失配（期间又来了新变化）时**不清**。</item>
+    /// </list>
+    ///
+    /// 清不掉（IO 失败）**不影响本轮结论**：标记还在 → 下一轮再全量一次而已。
+    /// 把已经成功的同步变成失败才是真事故。
+    /// </summary>
+    private async Task<bool> TryClearDirtyAsync(
+        RoundContext context,
+        SyncRunResult result,
+        CancellationToken ct)
+    {
+        if (!context.ReconcilePending || string.IsNullOrEmpty(_options.MonitorStatePath))
+        {
+            return false;
+        }
+
+        if (!result.ScanA.IsComplete || !result.ScanB.IsComplete)
+        {
+            return false;
+        }
+
+        try
+        {
+            return await DirtyFlag
+                .ClearIfUnchangedAsync(_options.MonitorStatePath!, context.ReconcileGeneration, ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>一轮编排的额外上下文（跨轮证据带来的限制）。</summary>
     /// <param name="ForceFullScan">是否强制全量扫描（不信任 checkpoint）。</param>
     /// <param name="CompensationPending">是否仍在补偿对账窗口内（禁止破坏性动作）。</param>
     /// <param name="AuditDue">本轮是否因周期对账到期而应该强制全量扫描（T2.6）。</param>
-    private readonly record struct RoundContext(bool ForceFullScan, bool CompensationPending, bool AuditDue);
+    /// <param name="ReconcilePending">本轮是否因监控层标记而必须强制全量扫描（T3.4）。</param>
+    /// <param name="ReconcileGeneration">监控层标记的代数（清脏时做比较并交换）。</param>
+    /// <param name="ReconcileReason">监控层置脏原因（可观测）。</param>
+    private readonly record struct RoundContext(
+        bool ForceFullScan,
+        bool CompensationPending,
+        bool AuditDue,
+        bool ReconcilePending,
+        long ReconcileGeneration,
+        string? ReconcileReason);
 
     /// <summary>
     /// 记录一次端点失败并算出下一次重试计划。
@@ -515,6 +614,9 @@ public sealed class SyncEngine
                 CompensationPending = context.CompensationPending,
                 AuditDue = context.AuditDue,
                 AuditForced = context.ForceFullScan && context.AuditDue,
+                ReconcileRequired = context.ReconcilePending,
+                ReconcileForced = context.ForceFullScan && context.ReconcilePending,
+                ReconcileReason = context.ReconcileReason,
             };
         }
 
@@ -566,6 +668,9 @@ public sealed class SyncEngine
             CompensationPending = context.CompensationPending,
             AuditDue = context.AuditDue,
             AuditForced = context.ForceFullScan && context.AuditDue,
+            ReconcileRequired = context.ReconcilePending,
+            ReconcileForced = context.ForceFullScan && context.ReconcilePending,
+            ReconcileReason = context.ReconcileReason,
         };
     }
 

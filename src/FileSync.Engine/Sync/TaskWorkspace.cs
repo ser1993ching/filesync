@@ -85,6 +85,7 @@ public sealed class TaskWorkspace : IDisposable
         Directory.CreateDirectory(layout.JournalDirectory);
         Directory.CreateDirectory(layout.OperationsDirectory);
         Directory.CreateDirectory(layout.LogsDirectory);
+        Directory.CreateDirectory(layout.MonitorDirectory);
         Directory.CreateDirectory(Path.Combine(layout.DataRoot, "plans"));
 
         var comparison = ComparisonOf(task);
@@ -145,6 +146,11 @@ public sealed class TaskWorkspace : IDisposable
             // 连续永久失败台账：同一键连续永久失败 3 次后，该路径不再进计划
             // （WORKLOG §21.3 遗留债）。
             PermanentFailureLedgerPath = Layout.FailureLedgerPath,
+
+            // 阶段 3 T3.4：监控层置脏的标记文件。引擎每轮开头读它：
+            // 脏 → 本轮强制全量扫描（不复用 checkpoint）。
+            // 文件不存在 = 从来没脏过 = 行为与以前完全一样（默认不变）。
+            MonitorStatePath = Layout.MonitorStatePath,
 
             // 端点不可达的退避重试（T2.3）。测试需要注入「不真的等待」的策略时，从这里传。
             Retry = retry ?? RetryBackoffOptions.Default,

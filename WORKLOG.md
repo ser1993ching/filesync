@@ -21,11 +21,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准（迁移后本地门禁见 §23）。
-- 最新本地门禁：Build 0 warning / 0 error；Test **635 项**（623 passed、12 SMB skipped、0 failed）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **803 项**（791 passed、12 SMB skipped、0 failed）；Architecture Gate 全通过。
+  （基线 779 = 767/12/0，见 §47；阶段 3 第一刀 +24 项。）
 - 真实 NAS 已接入（`\192.168.1.101ilesync`，见 §34 与 `docs/experiments/10-*.md`）；真实断联标定仍缺一次管理员会话。
   12 项 SMB 测试因缺少 SMB 环境而跳过，不代表真实商用 NAS 验收。
 
-## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.4
+## 2. 断点：阶段 1 已出闸（G1 通过），阶段 2 在 T2.4，阶段 3 已开工（T3.1/T3.4 第一刀）
 
 用户已明确：**首个正式版本必须支持空目录同步**。产品行为和事务约束见 `docs/目录同步与事务语义.md`；任务拆分见 `docs/任务计划.md`。
 
@@ -80,8 +81,12 @@ OK: | 1-5 | 回收区 + 恢复器 + 扫描 checkpoint | — | — |
     且时间可解析的文件（`notes.md` 之类**一律不动**）；每份删除前**先落**
     `StateRecordType.AuditReportPurged`（已进 `JournalCompactor.NeverDrop`），记录写不进去就一份都不删；
     清理失败**不改变退出码**，只在 stderr + `result.auditReportRetention.warning` 明说降级。详见 §44。
+19. **阶段 3 第一刀（T3.1 + T3.4）🟡**：本地卷 **FSW 事件源**（有界队列 + 溢出标记）+
+    **置脏 → 强制全量对账**的引擎接线已落：变化提示只产生 Dirty 提示，队列溢出变成
+    `Overflow` 提示（`RequiresReconcile=true`），置脏标记用**代数比较并交换**清脏
+    （扫描期间又来的变化不会被抹掉）；恢复未收敛时**拒绝启动监控**。详见 §47。
 
-最新本地门禁：**745 项测试**，733 passed、12 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
+最新本地门禁：**803 项测试**，791 passed、12 SMB skipped、0 failed；Build 0 warning / 0 error；Architecture Gate 全通过。
 Format Verify 全仓干净（钉住 SDK 后 §16.6 记的 3 个历史文件差异自然消失）。
 
 ## 3. 里程碑进度
@@ -2941,3 +2946,117 @@ Windows 在同一个 `PROCESS_MEMORY_COUNTERS_EX` 里同时给出 `WorkingSetSiz
   （单次快照）而不是概率验证；原 flake 1/15 的统计强度没有被本卡复现性复测（诚实记在这里）。
 - **`TryAcquireAsync` 有界重试仍是 4 次**、`TryReplace` 仍不区分失败原因（续租失败就返回 false）——
   都不在本卡范围，未动。
+
+---
+
+## 47. 2026-12-14：阶段 3 第一刀 —— FSW 事件源（T3.1）+ 置脏 → 强制全量对账（T3.4）
+
+> 阶段 3 = 「持续监控」（`docs/任务计划.md` §4：T3.1 FSW 事件源 / T3.2 USN 增量 /
+> T3.3 SMB Change Notification / T3.4 Dirty → NeedReconcile / T3.5 丢事件后的最终一致性验收）。
+> 本卡只做 **T3.1 + T3.4 的可独立验收切片**：事件源 + 标记 + 引擎接线。
+> T3.2（USN，需管理员，见 X1）、T3.3（SMB CN）、T3.5（F13 完整验收）与「后台调度」
+> 都没做 —— 明确记在 §47.6。
+
+### 47.1 背景：这一刀为什么从「标记」而不是「事件源」开始
+
+规范只有一句话（`docs/监控设计.md` 第 1 条）：**FSW/USN/SMB CN 都只是 Dirty 提示，不是事实**。
+落到代码上就是三件事必须同时成立：
+
+1. 事件**进得来**（有界队列，满了要有明确信号）；
+2. 事件**进不来时必须变成看得见的信号**（丢事件可以，假装没丢不行）；
+3. 信号**必须能改变下一轮的行为**（置脏 → 强制全量对账），否则监控层就是装饰品。
+
+只做事件源而不接线，等于「有提示但没人听」；只做标记而不做事件源，等于「有开关但没人按」。
+本卡两头都做，并且用**真实文件系统**验证。
+
+### 47.2 做法
+
+**A. 有界队列（`src/FileSync.Abstractions/Changes/ChangeHintQueue.cs`）**
+
+- 容量固定；入队满时**不阻塞、不丢弃无痕**：`TryEnqueue` 返回 false + 置「溢出」状态 + 累计丢弃数。
+- 出队时**溢出提示优先**：它的含义是「我们可能漏了别的」，比任何单条事件都重要。
+- 溢出提示的 `RequiresReconcile` 为 true（`ChangeHint` 既有语义），上层据此强制全量。
+
+**B. FSW 事件源（`src/FileSync.Platform.Windows/Monitoring/FileSystemWatcherChangeSource.cs`）**
+
+- 真实 `FileSystemWatcher`（`ReadDirectoryChangesW` 驱动），`NotifyFilter` 覆盖文件名/目录名/写入/大小。
+- 内部缓冲区溢出 / 监视失效 → `Error` 事件 → 转成 `Overflow` 提示（**不**当作「没有变化」）。
+- 路径映射成端点内相对路径（`RelativePath`），换不了就退回根（提示本身仍然有效）。
+- `IsReliable => false`：FSW 会丢事件，引擎永远不能靠它推断「没有变化」。
+- **UNC/SMB 路径明确拒绝**（抛 `NotSupportedException`，提示指向 T3.3）：
+  给用户一个「看着在监控、其实可能一直丢事件」的东西是最难查的故障形态。
+
+**C. 置脏标记（`src/FileSync.Engine/Monitoring/DirtyFlag.cs`）**
+
+- 落一个**独立的小文件** `<stateRoot>/monitor/dirty.json`（临时文件 → 原子替换，读的人不会读到半个文件）。
+- **不落 journal**，两个理由：变化提示的频率是「用户改文件」的频率（每秒几十条很正常），
+  写进 journal 会把 journal 撑成日志；而且这里需要的是**可覆盖的状态**（脏位 + 代数），
+  追加式日志表达不了「清脏」。
+- **代数 + 比较并交换**：清脏必须带上自己读到的那一代；代数变了（扫描期间又来了新变化）就**不许清**。
+- 读不出来（损坏/被占用）→ **保守按脏处理**（代数 0）：「不知道」不等于「干净」。
+- 置脏是**合并**的：已经脏了就不重写（第一次的原因被保留 —— 它是最早的线索）。
+
+**D. 监控编排（`src/FileSync.Engine/Monitoring/ChangeMonitor.cs`）**
+
+- 消费 `IChangeSource` 的提示 → 置脏；「必须对账」的提示（溢出/来源丢失）单独计数（可观测）。
+- **恢复未收敛时拒绝启动**（抛 `RecoveryBlockedException`）：监控启动永不早于 Recovery 完成
+  （`docs/任务计划.md` T3.x DoD）。恢复未收敛时上半状态是未知的，此时开监视只会拿半个状态当事实。
+- 监控层**不产生删除结论**、不直接改基线、不直接写用户文件 —— 它只写那一个标记文件。
+
+**E. 引擎接线（`SyncEngine`）**
+
+- `SyncEngineOptions.MonitorStatePath`（默认 null = 不接入，**行为与阶段 2 完全一致**）。
+- 每轮开头读标记：脏 → `ForceFullScan`（**不复用 checkpoint**）—— 与补偿对账、审计到期**同一条通路**
+  （三者回答的都是同一个问题：「这一轮的观察能不能信」）。
+- 跑完且**两侧扫描都完整** → 清标记（比较并交换）；扫描不完整 → **不清**（这份观察不能宣布「变化已经看过了」）。
+- 新增 `SyncRunResult.ReconcileRequired / ReconcileForced / ReconcileReason`（可观测：用户要能知道这一轮为什么变慢）。
+- 清标记失败（IO）**不影响本轮结论** —— 标记还在 → 下一轮再全量一次而已。
+
+### 47.3 为什么「强制全量」= 不复用 checkpoint 就够了
+
+值得写清楚：扫描 checkpoint 只在**扫描被打断**时存在（完整扫描会删掉 checkpoint）。
+所以「置脏 → 强制全量」的真实含义是：**不复用被打断那轮留下的部分观察**，
+而不是「每次都重扫全树」。这既符合规范（F09：不能靠目录时间戳判断没变），
+又不至于把监控变成「每来一个事件就全量重扫」的放大器。
+
+### 47.4 门禁数字
+
+| 门禁 | 结果 |
+|---|---|
+| `dotnet build FileSync.sln --nologo` | 0 error / 0 warning（11 projects） |
+| `dotnet test FileSync.sln --nologo` | **803 项 = 791 通过 / 12 SMB 跳过 / 0 失败**（基线 779 = 767/12/0，**+24 只增不减**） |
+| 随机模型 40 种子 | `FILESYNC_MODEL_SEEDS=1..40` → **40/40 通过** |
+| `dotnet format --verify-no-changes --no-restore` | 干净（exit 0） |
+| 变异检验（三处各改一行） | 静默溢出 → 3 条红；清脏代数比较失效 → 1 条红；引擎不接 `reconcilePending` → 2 条红。**共 6 条红，改回全绿** |
+
+**基线核对**：另开一个 HEAD 的干净 worktree 跑全量 = **779 项 = 767 通过 / 12 跳过 / 0 失败**，
+与 WORKLOG §46 记录的数字一致；本卡在其上 +24。
+
+**一次全量复跑出现过的两条红**（`FileLeaseProviderTests.接管路径_失败方必须是Acquired为false带原因_而不是抛异常`
+与 `RecoveryCrashTests.崩溃注入_旧目标已入回收区_恢复判行5并校验回收版本后继续提交`）：
+单独重跑**两条都绿**，第二次全量复跑 **791/791 全绿**。前者与 §44.6 记录的「租约用例间歇失败」同源（已定性为 flake），
+后者是崩溃注入用例的负载敏感；**两条都与本卡无关**（本卡没碰租约与恢复代码），如实记录在此。
+
+### 47.5 踩到的坑
+
+1. **C# 方法名里不能有 `「」`，也不能有 `*`**：`代数对不上时**不许清**()` 直接 `CS1002`。
+   （§46.7 第 3 条已经记过引号那条，这次又踩了 `**` —— 中文测试名的代价。）
+2. **`dotnet format` 不管行尾，但仓库工作区是 LF**：本卡新文件按 LF 写，与工作区现状一致（`git config core.autocrlf=true`）。
+3. **原始字符串字面量 `$$"""…"""` 与 JSON 一起用容易看错**：本卡一度用 `$$"""{"dirty":true,…}"""` 手工造标记文件，
+   结果发现 `JsonSerializer` 默认**属性名大小写敏感**（`Dirty` ≠ `dirty`），读出来全是默认值 → 用例假绿。
+   修法：落盘格式显式定死 camelCase + 读的时候大小写不敏感（`PropertyNamingPolicy` / `PropertyNameCaseInsensitive`）。
+   这条也是「跨进程跨版本的约定必须显式定死」的又一个例子。
+4. **`git worktree` 是并行写代码时的唯一安全姿势**：本卡开工时主工作区里**另一个 agent 正在改租约代码**
+   （`src/FileSync.Storage/Leases/FileLeaseProvider.cs` 正在被写，且一度编译不过）。
+   本卡因此把全部改动搬到独立 worktree（`work-stage3/wt`，分支 `feature/stage3-monitor`），
+   在那里跑 build/test/format，最后再合回主线。**两边文件所有权零重叠**（AGENTS.md §5）。
+
+### 47.6 明确没做的事
+
+- **USN 增量（T3.2）没做**：需要管理员权限（X1 未闭环），且真机未取证（`docs/已知限制.md` §6.1）。
+  本卡的 `IChangeSource` 抽象就是给它留的位置。
+- **SMB Change Notification（T3.3）没做**：FSW 源对 UNC 路径**明确拒绝**，不会假装在监控。
+- **后台调度/常驻监控（Host 侧 `monitor` 命令）没做**：本卡只到「引擎能吃置脏标记」为止。
+- **F13 完整验收（T3.5）没做**：本卡做的是「队列溢出 → 置脏 → 强制全量 → 变化被收敛」的**局部**闭环
+  （`SyncEngineMonitorTests` 覆盖），**不是**「人为丢事件后系统整体收敛」的完整矩阵。
+- **监控层仍然不产生删除结论**：删除候选只能来自完整扫描 —— 这条在引擎里本来就有，本卡没有放松它。
