@@ -117,9 +117,27 @@ public sealed class ProcessMemorySampler : IDisposable
     }
 
     /// <summary>取一个即时样本（不强制 GC）。</summary>
+    ///
+    /// ### 工作集与峰值必须来自**同一次**读取（Card M §5）
+    ///
+    /// 旧实现先 <c>_process.Refresh()</c>（.NET 自己走一遍 ProcessMemoryInfo）再单独调
+    /// <c>GetProcessMemoryInfo()</c> —— 那是**两次读取**，中间隔着几百微秒到几毫秒。
+    /// 全量并行跑测试时（别的测试线程在疯狂建/销毁线程与句柄），进程工作集在一次回升里
+    /// 被两次读到，于是偶尔出现 <c>PeakWorkingSetSize &lt; WorkingSetSize</c>，
+    /// 实测 1/15 轮把 <c>MemoryAcceptanceToolTests</c> 弄红（见 work-night-exec/REPORT-flake-1700.md §3）。
+    ///
+    /// 现在**只读一次** <c>GetProcessMemoryInfo</c>：Windows 在同一个 PROCESS_MEMORY_COUNTERS_EX
+    /// 里同时给出 <c>WorkingSetSize</c> 与 <c>PeakWorkingSetSize</c>，两者同源同刻，
+    /// <c>Peak ≥ Current</c> 在该结构里恒成立。原来那次 <c>_process.Refresh()</c> 已经删掉，
+    /// 它的唯一作用就是把「当前工作集」再读一遍（而那个值这里根本不用）。
+    ///
+    /// 为什么**不**改成「允许负向抖动 / Peak ≥ Current − 1MB」：那是把量具的缺陷
+    /// 写进断言去迁就它，真实的工作集回落的缺口会被一起放过。
+    /// </summary>
     public ProcessMemorySample Sample()
     {
-        _process.Refresh();
+        // 单次快照：WorkingSetSize 与 PeakWorkingSetSize 出自同一次系统调用（见方法注释）。
+        // **不要**在这里插 _process.Refresh() 或第二个 Process.Memory 读数。
         var info = ProcessMemoryProbe.GetProcessMemoryInfo();
         var gc = GC.GetGCMemoryInfo();
         var privateBytes = (long)info.PagefileUsage;

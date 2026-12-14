@@ -91,6 +91,44 @@ public sealed class MemoryAcceptanceToolTests : IDisposable
     }
 
     [Fact]
+    public void 采样器_连续采样中峰值守卫恒成立_来自单次快照()
+    {
+        // Card M §5 回归钉：采样器**不许**把「当前工作集」与「峰值工作集」分两次读。
+        //
+        // 旧实现先 _process.Refresh() 再单独 GetProcessMemoryInfo()：两次读取之间
+        // 工作集可能在回升（全量并行负载下尤其如此），于是偶尔出现 Peak < Current，
+        // 实测 1/15 轮把本类弄红。修法是单次快照（一个 PROCESS_MEMORY_COUNTERS_EX
+        // 同时给出两者），而**不是**把断言放宽成「允许负向抖动」。
+        //
+        // 这条用「大量连续采样 + 真实的分配抖动」把窗口撞上去：不靠运气，
+        // 200 次采样里每次都必须满足 Peak ≥ Current。
+        using var sampler = new ProcessMemorySampler(intervalMilliseconds: 10);
+
+        var churn = new List<byte[]>();
+
+        for (var i = 0; i < 200; i++)
+        {
+            // 制造真实的工作集涨落：每次采一个 256 KB 的块，攒够就丢掉一半。
+            churn.Add(new byte[256 * 1024]);
+            if (churn.Count > 16)
+            {
+                churn.RemoveRange(0, churn.Count / 2);
+            }
+
+            var sample = sampler.Sample();
+
+            Assert.True(
+                sample.PeakWorkingSetBytes >= sample.WorkingSetBytes,
+                $"第 {i} 次采样：峰值 {sample.PeakWorkingSetBytes} < 当前 {sample.WorkingSetBytes} ——"
+                + "两者必须来自同一次 GetProcessMemoryInfo 快照。");
+
+            Assert.True(sample.WorkingSetBytes > 0);
+        }
+
+        GC.KeepAlive(churn);
+    }
+
+    [Fact]
     public void 存活托管堆测量_强制GC后返回正数且不大于原始堆()
     {
         var live = ProcessMemorySampler.MeasureLiveManagedHeap();

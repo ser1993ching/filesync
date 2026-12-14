@@ -466,6 +466,16 @@ public sealed class FileLeaseProvider : ILeaseProvider
                 Rejected("接管抢占失败：租约文件所在目录已不存在，本轮不接管。"),
                 retryable: true);
         }
+        catch (IOException ex) when (LeaseFileErrors.IsPathNotFound(ex))
+        {
+            // 竞态里 File.Move 的源文件被移走，有时不是 FileNotFoundException 而是带
+            // ERROR_FILE_NOT_FOUND(2) / ERROR_PATH_NOT_FOUND(3) 的 IOException。
+            // 与上面的 FileNotFoundException 同语义：别人先动了，本轮不接管。
+            // 判据同样是**错误码**而不是事后 stat（Card M）。
+            return TakeoverOutcome.Lost(
+                Rejected("接管抢占失败：租约文件已不在了（可能被释放或被其他客户端先抢走），本轮不接管。"),
+                retryable: true);
+        }
         catch (IOException)
         {
             // 文件被另一个句柄占着（Windows 上同一源文件的并发 rename 会抛共享冲突）/ SMB 上 rename 不可用。
@@ -511,6 +521,9 @@ public sealed class FileLeaseProvider : ILeaseProvider
 
             // 用 CreateNew 而不是覆盖：如果在我们抢占之后有别的客户端已经建了新租约，
             // 这里必须**失败**（否则又变成并发覆盖）。
+            //
+            // 「失败」= TryCreateExclusive 返回 false（错误码 80/183），**不是抛异常**：
+            // IOException 冒出去会让上层把一次正常的并发竞争当成磁盘/权限故障。
             if (!TryCreateExclusive(fresh))
             {
                 return TakeoverOutcome.Lost(
@@ -578,6 +591,18 @@ public sealed class FileLeaseProvider : ILeaseProvider
     ///
     /// 返回 false = 文件已存在（**这是正常竞争路径**，不是错误）。
     /// 其它 IO 异常照常抛出：磁盘满、目录不可写这些不能被当成「有人持有」。
+    ///
+    /// ### 判定依据是错误码，不是事后 stat（Card M）
+    ///
+    /// 原来是 <c>catch (IOException) when (File.Exists(_leasePath))</c>。那是**事后 stat**：
+    /// 从异常发生到 filter 求值之间，文件可能已经被别人移走 —— 接管路径上正是如此
+    /// （抢占者先把 <c>lease.json</c> move 走再建新的，另一个竞争者又把它拿走了），
+    /// 于是 <c>File.Exists</c> 读到 false、filter 不成立、<c>IOException</c> 漏给上层。
+    /// 实测漏判率 3.62%，使并发接管用例 7/15 轮变红（见 <c>work-night-exec/REPORT-flake-1700.md</c>）。
+    ///
+    /// 「创建失败是因为已存在」这个事实在异常码里（80 / 183），与之后文件还在不在无关。
+    /// <see cref="LeaseFileErrors.IsAlreadyExists"/> 认不出时返回 false → 异常继续上抛，
+    /// 所以磁盘满 / 权限不足**仍然不会被吞成「有人持有」**。
     /// </summary>
     private bool TryCreateExclusive(TaskLease lease)
     {
@@ -594,10 +619,10 @@ public sealed class FileLeaseProvider : ILeaseProvider
             WriteJson(stream, lease);
             return true;
         }
-        catch (IOException) when (File.Exists(_leasePath))
+        catch (IOException ex) when (LeaseFileErrors.IsAlreadyExists(ex))
         {
-            // CreateNew 撞到已存在的文件。用 File.Exists 再确认一次而不是只看异常类型：
-            // 「磁盘满」也可能抛 IOException，那不该被解释成「有人持有」。
+            // 80 = ERROR_FILE_EXISTS（.NET 在 CreateNew 上实测报的就是它）/ 183 = ERROR_ALREADY_EXISTS。
+            // 这两个码是「有人持有」的**正面证据**，不依赖事后 stat —— 文件此后被移走也不影响结论。
             return false;
         }
     }

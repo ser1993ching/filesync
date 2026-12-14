@@ -2789,3 +2789,155 @@ Build 0/0、Test **729 = 717 通过 / 12 跳过 / 0 失败**、Format 干净。
   「被别人抢先 → 重试或返回 `Acquired=false`」，而不是向上抛；修完把这条用例连跑 20 轮确认。
 - 门禁口径说明：本卡报告的 **752 / 740 / 12 / 0** 是不含这条 flake 的那两次全量跑的数字，
   三次全量跑里有两次全绿、一次只红这条（与 `reports/` 保留策略无关的文件）。
+
+---
+
+## 46. 2026-12-14：Card M —— 租约「已存在」改为读错误码（消灭 47% 复现率的缺陷）+ 内存采样单次快照
+
+> 依据：`work-night-exec/CARD-M.md`；取证与定位见 `work-night-exec/REPORT-flake-1700.md` §2/§3/§5（15 轮全量，
+> 7 轮失败 = 47%；单跑该用例 2/20 = 10%）。**本节不重复取证，只记修法与验证。**
+
+### 46.1 缺陷本体（已定位到行）
+
+`FileLeaseProvider.TryCreateExclusive`：
+
+```csharp
+catch (IOException) when (File.Exists(_leasePath))   // 事后 stat
+{
+    return false;
+}
+```
+
+「CreateNew 失败是因为目标已存在」这个事实**在异常的 Win32 码里**（80 `ERROR_FILE_EXISTS`），
+但守卫不读码，而是异常发生之后**再 stat 一次**。接管路径上（`TryTakeOverAsync` → 抢占的
+`File.Move` 把 `lease.json` 移走 → 另一个竞争者又把它移走 → 本线程 `CreateNew` 抛 80）
+「异常已发生」与「stat 求值」之间文件可能已经不在 → filter 不成立 → `IOException` **漏出方法边界**。
+
+语义后果不是「测试难看」：`TryAcquireAsync` 的契约是返回 `Acquired=false` + `Reason`，
+抛异常会让上层把一次**正常的并发竞争**当成磁盘/权限故障。
+
+### 46.2 修法
+
+1. **新增 `src/FileSync.Storage/LeaseFileErrors.cs`**（`public static`，与 `AtomicFileReplace` 同级做法，不是测试 seam）：
+   - `IsAlreadyExists(ex)`：Win32 80 / 183；
+   - `IsPathNotFound(ex)`：Win32 2 / 3；
+   - `Win32Error(ex)`：取码，**认不出返回 `null`**；两个判定函数在认不出时一律返回 `false`
+     （= 异常继续上抛）。方向是刻意的：把「磁盘满/权限」当成「有人持有」会让故障静默消失，
+     反过来只是多报一次错、上层可重试。
+2. **`TryCreateExclusive` 的 catch → `catch (IOException ex) when (LeaseFileErrors.IsAlreadyExists(ex))`**。
+3. **`TryTakeOverAsync` 抢占的 `File.Move` 加一条 `catch (IOException) when (LeaseFileErrors.IsPathNotFound(ex))`**：
+   源文件被移走有时不是 `FileNotFoundException` 而是带 2/3 的 `IOException`，与既有
+   `FileNotFoundException` / `DirectoryNotFoundException` 同语义（别人先动了，可重试）。
+   其余 `IOException`（含共享冲突、SMB rename 不可用）**照旧上抛语义保留为「可重试的失败结论」**。
+
+#### catch 清单（`FileLeaseProvider.cs` 全文审过，逐条说明「依赖的是竞态下会变的状态吗」）
+
+| 位置 | 原形状 | 处置 | 理由 |
+|---|---|---|---|
+| `TryCreateExclusive` | `catch (IOException) when (File.Exists(_leasePath))` | **改**→ 码判定 80/183 | 事后 stat 在接管路径上必漏（本卡缺陷） |
+| `TryTakeOverAsync` 抢占 `File.Move` | `catch (IOException)` | **加一条码判定前置**（2/3 → 失去竞争），其余原样 | 竞态里源文件消失的码路径原来落进「无法重命名」分支，结论对但原因不准；判据是码不是 stat |
+| `TryTakeOverAsync` 抢占 | `catch (FileNotFoundException)` / `catch (DirectoryNotFoundException)` | **留** | 类型即结论，不依赖事后状态 |
+| `TryTakeOverAsync` 抢占 | `catch (UnauthorizedAccessException)` | **留** | Windows 并发 rename 实测抛的就是它（§42 的老坑），类型即结论 |
+| `ReleaseAsync` `File.Delete` | `catch (FileNotFoundException)` / `catch (DirectoryNotFoundException)` | **留** | 目标状态已达成，类型即结论 |
+| `Read()` | `catch (FileNotFoundException)` / `catch (DirectoryNotFoundException)` / `IOException` / `UnauthorizedAccessException` | **留** | 包成 `Corrupt`（「读不懂」），**绝不**返回 `NotFound`；这里没有「事后 stat」 |
+| `TryReplace` | `catch (IOException)` → false / `catch (ex is IOException or UnauthorizedAccessException)` → false | **留** | 续租/替换失败就是失败（返回 false），不区分原因，也不 stat |
+| `TryDeleteTemporary` | `if (File.Exists(path))` 然后 delete | **留** | 只用于删**自己刚建的 GUID 临时文件**，删不删都不影响互斥；此处的 `File.Exists` 不是判定依据，是省一次异常 |
+
+**净改动：2 处 catch 改判据（1 处替换 + 1 处新增更精确的分支），6 处 `File.Exists` 里
+只有 1 处是「判定依据」——已全部消灭；剩下的 1 处是删除前的存在性检查，与竞争结论无关。**
+
+### 46.3 用例（新增 22 项，`749 → 779` 中本卡 +27、其中 5 项来自既有类加强）
+
+`tests/FileSync.Tests/LeaseFileErrorsTests.cs`（新文件，16 项）：
+1. 80 / 183（`FakeWin32Exception` 包装路径）→ true；嵌套/`AggregateException` 内层也算；
+2. **真实现象钉**：真跑 `FileMode.CreateNew` 撞已存在 → `IOException`，`HResult 0x80070050`、Win32 80 → true；
+3. **真实现象钉**：真跑 `File.Move(src, taken, overwrite: false)` → Win32 80、`InnerException` 为 null；
+4. **真实现象钉**：真跑 `File.Move` 源不存在 → `FileNotFoundException`，`IsPathNotFound` → true；
+5. 39 / 5 / 2 / 3 / 32 / 87 / 0 → false；
+6. **认不出 → false**（`new IOException()` / 内层非 `Win32Exception` / 非 IO 异常 / `null`）；
+7. `IsPathNotFound` 的 2/3 → true，其余 false；
+8. `Win32Error` 取码与回落顺序。
+
+`FileLeaseProviderTests.cs`（+3 项）：
+9. **`接管路径_失败方必须是Acquired为false带原因_而不是抛异常`** —— 10 轮 × 4 真线程，
+   断言「成功数 ≤ 1」（与既有同口径，**没放宽**）+「失败方 `Acquired=false`、`Lease=null`、`Reason` 非空」
+   +「线程里**没有**异常」。这条是缺陷的正面回归钉：只看成功数的用例会让「抛异常」藏起来
+   （抛异常时成功数也是 0，看起来只是「全输」）；
+10. `文件确实已存在_CreateNew撞已存在_返回未获得而不是抛异常`（首次获取路径的回归钉）；
+11. **`非已存在的IOException必须上抛_不许被吞成有人持有`** —— 两种不依赖机器状态的造法：
+    父级是普通文件（实测 Win32 **183**，断言它上抛而不是被吞）、路径含非法字符。
+
+### 46.4 变异检验（临时改回 `File.Exists` 版，**过程未提交**）
+
+同一 filter 连跑 20 次（`并发接管过期租约_恰好一个成功` + 新增的接管路径用例）：
+
+| 版本 | 20 连跑 | 失败轮 | 失败用例 |
+|---|---|---|---|
+| 变回 `when (File.Exists(_leasePath))` | **14 / 20 失败（70%）** | 14 | 新增用例 12 轮、既有用例 4 轮（两轮同时红） |
+| 改回码判定（当前实现） | **0 / 20 失败（100% 全绿）** | 0 | — |
+
+变异版的失败消息正是取证报告里那句：
+`IOException: The file '…\takeover-reason-6\lease.json' already exists.`（从
+`RunConcurrentlyCollecting` 冒出）。日志：`work-cardm-mutation/logs/mut-run-*.log`、
+`logs-fixed/fix-run-*.log`（收口时随 `work-*/` 一起删，数字已在本表）。
+
+**变异检验的价值直接体现**：既有用例只抓到 4/20，新增用例抓到 12/20 —— 且新增用例抓到的每一轮
+都是「异常冒出」这个真原因，而既有用例抓到的是它的二阶表现（成功数不对）。
+
+### 46.5 同时修的第二件事：内存采样器的「两次读取不同快照」
+
+`ProcessMemorySampler.Sample()` 原来先 `_process.Refresh()`（.NET 自己读一遍 ProcessMemoryInfo）
+再单独调 `GetProcessMemoryInfo()` —— 两次读取之间隔几百微秒到几毫秒，全量并行负载下工作集可能
+正在回升，于是偶尔出现 `PeakWorkingSetSize < WorkingSetSize`（1/15 轮）。
+
+**修法**：删掉 `_process.Refresh()`，**只读一次** `GetProcessMemoryInfo`：
+Windows 在同一个 `PROCESS_MEMORY_COUNTERS_EX` 里同时给出 `WorkingSetSize` 与 `PeakWorkingSetSize`，
+两者同源同刻，`Peak ≥ Current` 在该结构里恒成立。
+**没有**用「允许负向抖动 / Peak ≥ Current − 1MB」收场 —— 那是把量具缺陷写进断言，真实回落会被一起放过。
+
+**新增用例**（`MemoryAcceptanceToolTests.采样器_连续采样中峰值守卫恒成立_来自单次快照`）：
+200 次连续采样 + 真实分配抖动（每次 +256 KB，攒够 16 块丢一半），每次都断言 `Peak ≥ Current`。
+不靠运气撞窗口，靠次数。
+
+### 46.6 门禁（本卡收口数字）
+
+- Build：**0 warning / 0 error**（11 projects）。
+- Test：**779 项 = 767 通过 / 12 跳过 / 0 失败**（基线 752 = 740 通过 / 12 跳过 → **只增不减**，+27）。
+  全量复跑 8 次：7 次全绿，**1 次红**（`766 通过 / 1 失败`）—— 那次的 `[FAIL]` 全名没抓到（用的是
+  `grep | tail` 管道，日志被 `rtk` 压缩掉了），是**未定性的一条**，见 §46.7 第 1 条。
+  租约与内存两条已知 flake 在后续 6 次全量里**都没有再出现**。
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：干净（exit 0）。
+- 新文件 2 个（`LeaseFileErrors.cs` / `LeaseFileErrorsTests.cs`）、改文件 4 个，**全部 CRLF**（`file` 逐个核对）；
+  `src/` 只动 `FileSync.Storage/{LeaseFileErrors.cs, Leases/FileLeaseProvider.cs}` 与
+  `tools/FileSync.Experiments/Memory/ProcessMemoryProbe.cs`，
+  **未碰** `src/FileSync.Engine/**`、`Host/**`、`Journal/`、`docs/`。
+
+### 46.7 踩到的坑（都实际花了时间）
+
+1. **`new Exception(...) { HResult = … }` 设不上 HResult**：.NET 里 `HResult` 的 setter 对任意
+   `Exception` 都可调用，但 `IOException` 上的值会被换回内建值 —— 探针打出来是
+   `0x80131620`（`COR_E_IO`），低 16 位 **5664**（`memcmp` 的 ordinal）。第一批「伪造 80/183」
+   的用例全部假红，而根因是**测具**不是实现。**伪造 Win32 码只能走 `Win32Exception`（P/Invoke 形状）**。
+2. **由此暴露了实现的真 bug（值得记）**：`Win32Error` 第一版「无条件取 HResult 低 16 位，非 0 就用」——
+   对 `COR_E_IO` 会返回 5664，等于在「认不出」的地方**伪造**一个码，「认不出 → false」这条路
+   从没被真正走到。改成：先认 `Win32Exception`（自身或 `InnerException`），再认
+   **FACILITY_WIN32 形状**（`0x8007xxxx`）的 HResult，其余一律 `null`。
+   顺带解释了为什么顺序不能反：`Win32Exception` 继承来的 HResult 低 16 位写的是它自己的码，
+   183 会读成 16567 —— 先认类型再谈 HResult，两条路都不串味。
+3. **C# 方法名里不能有 `「」`**：`非「已存在」的IOException必须上抛` 这种命名直接 `CS1056`。
+   中文测试方法名可读性高，但引号必须换掉（改成 `非已存在的…`）。
+4. **`rtk` 压缩会吃掉 `dotnet test` 的 `[FAIL]` 行？**：不是 —— 管道段写法不对时（`grep | tail`）
+   只留最后一行。要留下失败全名就得**先把整段输出落进日志文件再 grep**（本卡 §46.6 那次
+   丢名就是这么丢的）。
+5. **`Directory.CreateDirectory` 撞「父级是普通文件」抛 Win32 183**（不是 5、不是 3）。
+   这条对判定函数是「已存在」，但对租约**语义**不是 —— 所以 `IsAlreadyExists` 只能用在
+   `FileMode.CreateNew` 的那个 catch 里；用例 11 专门守这个边界（判据若扩散到方法体就会变红）。
+
+### 46.8 明确没做的事
+
+- **NAS 上的一切结论**：12 项 SMB 用例依然跳过（无环境）。`CREATE_NEW` 在真实 SMB 服务端是否原子
+  **仍然未知**，本卡的「本机 NTFS 20 连跑全绿」不能延伸为 NAS 结论（同 §42.5）。
+- **内存那条没有长跑**：新增用例是 200 次采样 × 单次进程，不是「全量并行 15 轮」。它是**机制钉**
+  （单次快照）而不是概率验证；原 flake 1/15 的统计强度没有被本卡复现性复测（诚实记在这里）。
+- **`TryAcquireAsync` 有界重试仍是 4 次**、`TryReplace` 仍不区分失败原因（续租失败就返回 false）——
+  都不在本卡范围，未动。

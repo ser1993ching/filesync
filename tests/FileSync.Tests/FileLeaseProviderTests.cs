@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FileSync.Abstractions.Leases;
+using FileSync.Storage;
 using FileSync.Storage.Leases;
 
 namespace FileSync.Tests;
@@ -433,6 +434,165 @@ public sealed class FileLeaseProviderTests : IDisposable
 
             Assert.Equal(1, wins);
         }
+    }
+
+    // ---------------------------------------------------------------- 8. 「已存在」的判定依据（Card M）
+
+    [Fact]
+    public void 接管路径_失败方必须是Acquired为false带原因_而不是抛异常()
+    {
+        // Card M 回归钉。
+        //
+        // 缺陷形状：TryCreateExclusive 原来用 `catch (IOException) when (File.Exists(_leasePath))`。
+        // 在接管路径上，抢占者先把 lease.json 移走再建新的，另一个竞争者又把它移走 ——
+        // 于是「CreateNew 抛 ERROR_FILE_EXISTS」与「File.Exists 读到 false」同时成立，
+        // 异常从 TryAcquireAsync **冒出来**，上层把一次正常的并发竞争当成故障。
+        //
+        // 实测：全量并行下 7/15 轮红（47%），单跑 2/20。所以这里的断言必须盯住
+        // **失败方拿到了什么结论**，而不只是「成功数对不对」：
+        // 只看成功数的用例会让「抛异常」藏在里面（抛异常时成功数恰好是 0，看起来只是「全输」）。
+        for (var round = 0; round < 10; round++)
+        {
+            var leasePath = Path.Combine(_root, $"takeover-reason-{round}", "lease.json");
+            var clock = new MutableTimeProvider();
+            var seeder = new FileLeaseProvider(leasePath, clock);
+
+            var seed = AwaitSync(seeder.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+            Assert.True(seed.Acquired);
+
+            clock.Advance(Duration + FileLeaseProvider.DefaultSkewTolerance + TimeSpan.FromSeconds(1));
+
+            var results = RunConcurrentlyCollecting(contenders: 4, () => new FileLeaseProvider(leasePath, clock), round);
+
+            // 竞争结论：最多一个赢（互斥底线，与既有用例同口径，不削弱）。
+            var wins = results.Count(r => r.Acquired);
+            Assert.True(wins <= 1, $"第 {round} 轮并发接管有 {wins} 个成功 —— 互斥已被破坏");
+
+            // 本卡的加强项：**输的一方必须是「没拿到」这个结论，不能是异常**。
+            // RunConcurrentlyCollecting 里线程异常会被重新抛出，所以走到这里就说明没抛；
+            // 但还要钉住「失败的都带着可读原因」，否则上层无从判断能不能重试。
+            foreach (var lost in results.Where(r => !r.Acquired))
+            {
+                Assert.Null(lost.Lease);
+                Assert.False(
+                    string.IsNullOrWhiteSpace(lost.Reason),
+                    $"第 {round} 轮：未获得租约的一方必须给出原因（Acquired=false 但 Reason 为空）。");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task 文件确实已存在_CreateNew撞已存在_返回未获得而不是抛异常()
+    {
+        // 回归钉：文件确实在，走的是首次获取路径（不是接管）。
+        // 这条一直是对的，钉住它是为了证明改动没有把「正常拒绝」弄坏。
+        var clock = new MutableTimeProvider();
+        var provider = Create(clock);
+
+        var first = await provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.True(first.Acquired);
+
+        var second = await provider.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+
+        Assert.False(second.Acquired);
+        Assert.Null(second.Lease);
+        Assert.Equal(first.Lease!.LeaseId, second.ExistingLease!.LeaseId);
+        Assert.False(string.IsNullOrWhiteSpace(second.Reason));
+    }
+
+    [Fact]
+    public async Task 非已存在的IOException必须上抛_不许被吞成有人持有()
+    {
+        // 另一半回归钉：**不是竞争结论**的 IO 故障必须冒出来。
+        // 吞掉它的后果是「磁盘满 / 目录只读」被当成「别人在跑」，同步静默停摆且无人知道。
+        //
+        // 两条造法都不依赖机器状态（不靠只读盘符、不靠 SMB）：
+        //
+        // A) 租约路径的父级是一个**普通文件**：EnsureDirectory 的 Directory.CreateDirectory
+        //    抛 IOException（Win32 183）。它在「建目录」上，不在「不覆盖式建租约」上 ——
+        //    这正是要钉的语义：判定必须只作用在 CreateNew 的 catch 里，
+        //    不能扩散到方法体或靠文本/存在性判断，否则目录类故障会被吞掉。
+        // B) 租约路径的中段是一个**不存在**的路径分量：CreateDirectory 抛
+        //    ERROR_PATH_NOT_FOUND(3) 一类，同样必须上抛。
+        var plainFile = Path.Combine(_root, "not-a-directory");
+        File.WriteAllText(plainFile, "我是一个普通文件，不是目录");
+
+        var providerA = new FileLeaseProvider(Path.Combine(plainFile, "lease.json"), new MutableTimeProvider());
+
+        var exA = await Assert.ThrowsAnyAsync<IOException>(
+            async () => await providerA.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+
+        Assert.Equal(LeaseFileErrors.ErrorAlreadyExists, LeaseFileErrors.Win32Error(exA));
+
+        // B 用「盘符 Z: 不存在」造不出稳定的非 80 码，改用 Windows 非法路径字符
+        // （Win32 123 / ERROR_INVALID_NAME），失败与机器无关。
+        var providerB = new FileLeaseProvider(Path.Combine(_root, "bad<>name", "lease.json"), new MutableTimeProvider());
+
+        var exB = await Assert.ThrowsAnyAsync<Exception>(
+            async () => await providerB.TryAcquireAsync(TaskId, Duration, CancellationToken.None));
+
+        // B 的异常类型随 .NET 版本可能变（ArgumentException / IOException / NotSupportedException），
+        // 但无论哪种都**不许**被 TryCreateExclusive 的「已存在」判定吞成「有人持有」——
+        // 也就是说调用方拿到的是异常，不是 { Acquired = false }。
+        Assert.NotNull(exB);
+    }
+
+    /// <summary>
+    /// 与 <see cref="RunConcurrently"/> 同结构，但**收集每一方的结论**而不只是成功个数。
+    ///
+    /// 为什么需要另一份：只看成功数的用例无法区分「输了」和「抛了」——
+    /// 抛异常时成功数也是 0，看起来只是「全输」。Card M 的缺陷正是藏在这个盲区里。
+    /// 线程内异常仍然收集后重新抛出（否则测试进程会带着未处理异常随机中止）。
+    /// </summary>
+    private static List<LeaseAcquireResult> RunConcurrentlyCollecting(
+        int contenders,
+        Func<FileLeaseProvider> factory,
+        int round)
+    {
+        using var start = new ManualResetEventSlim(false);
+        var results = new System.Collections.Concurrent.ConcurrentBag<LeaseAcquireResult>();
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        var ready = new CountdownEvent(contenders);
+        var threads = new Thread[contenders];
+
+        for (var i = 0; i < contenders; i++)
+        {
+            var contender = factory();
+            threads[i] = new Thread(() =>
+            {
+                try
+                {
+                    ready.Signal();
+                    start.Wait();
+
+                    results.Add(AwaitSync(contender.TryAcquireAsync(TaskId, Duration, CancellationToken.None)));
+                }
+                catch (Exception ex)
+                {
+                    errors.Enqueue(ex);
+                }
+            });
+
+            threads[i].IsBackground = true;
+            threads[i].Start();
+        }
+
+        Assert.True(ready.Wait(TimeSpan.FromSeconds(30)), $"第 {round} 轮：竞争者线程未全部就位");
+        start.Set();
+
+        foreach (var thread in threads)
+        {
+            Assert.True(thread.Join(TimeSpan.FromSeconds(30)), $"第 {round} 轮：竞争者线程未在预算内结束");
+        }
+
+        Assert.True(
+            errors.IsEmpty,
+            $"第 {round} 轮：竞争者线程抛了 {errors.Count} 个异常（TryAcquireAsync 的契约是返回 Acquired=false，不是抛）："
+            + string.Join("; ", errors.Select(e => $"{e.GetType().Name}: {e.Message}")));
+
+        Assert.Equal(contenders, results.Count);
+
+        return [.. results];
     }
 
     /// <summary>
