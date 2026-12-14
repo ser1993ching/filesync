@@ -108,6 +108,10 @@ public static class CommandLine
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "journal", tokens, ct)
                     .ConfigureAwait(false);
 
+            case "monitor":
+                return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "monitor", tokens, ct)
+                    .ConfigureAwait(false);
+
             case "recover":
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "recover", tokens, ct)
                     .ConfigureAwait(false);
@@ -152,6 +156,7 @@ public static class CommandLine
             "status" => await StatusCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "recover" => await RecoverCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "journal" => await JournalCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
+            "monitor" => await MonitorCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             _ => CommandOutput.Fail(context, command, ExitCodes.UsageError, $"未知命令 '{command}'。"),
         };
     }
@@ -387,6 +392,10 @@ public static class CommandLine
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭）");
         writer.WriteLine("              优先级：命令行显式给 > 任务定义 > 不启用；到期强制全量那轮写 reports/audit-<UTC>.md");
         writer.WriteLine("  status      --task-id <id>");
+        writer.WriteLine("  monitor     --task-id <id> [--interval 15m] [--poll-interval 1s] [--max-rounds <n>]");
+        writer.WriteLine("              持续监控：本地卷 FSW 变化提示 → 置脏 → 下一轮强制全量对账；");
+        writer.WriteLine("              周期轮次是最终一致性的兜底（--interval 0 = 只在有变化时跑）；");
+        writer.WriteLine("              恢复未收敛时拒绝启动（退出码 5）；远端事件提示待 T3.3");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  doctor      [--probe <目录>]  环境自检；带 --probe 时额外输出「能力 → 允许/降级/拒绝」表");
         writer.WriteLine("  version     显示版本号");

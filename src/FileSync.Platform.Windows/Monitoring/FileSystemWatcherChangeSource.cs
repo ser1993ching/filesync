@@ -56,6 +56,9 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
 
     private FileSystemWatcher? _watcher;
 
+    /// <summary>是否已停止（1 = 停止）。</summary>
+    private int _stopped;
+
     private bool _disposed;
 
     /// <summary>建源。</summary>
@@ -102,6 +105,9 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
             return ValueTask.CompletedTask;
         }
 
+        // 重新启动时把停止标志复位（同一实例先停后起的场景）。
+        Interlocked.Exchange(ref _stopped, 0);
+
         var watcher = new FileSystemWatcher(_options.RootPath)
         {
             IncludeSubdirectories = _options.IncludeSubdirectories,
@@ -127,6 +133,8 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
     /// <summary>停止监视（幂等）。</summary>
     public ValueTask StopAsync(CancellationToken ct)
     {
+        Interlocked.Exchange(ref _stopped, 1);
+
         var watcher = _watcher;
         _watcher = null;
 
@@ -134,6 +142,20 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
         {
             watcher.EnableRaisingEvents = false;
             watcher.Dispose();
+        }
+
+        // 唤醒还在等信号的消费者：否则 WatchAsync 会永远等下去（监控进程退不出来）。
+        try
+        {
+            _signal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 信号量已释放（Dispose 之后）：消费者已经被取消，不需要再唤醒。
+        }
+        catch (SemaphoreFullException)
+        {
+            // 已有足够的唤醒信号。
         }
 
         return ValueTask.CompletedTask;
@@ -147,7 +169,7 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
     public async IAsyncEnumerable<ChangeHint> WatchAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
         {
             if (_queue.TryDequeue(out var hint))
             {
@@ -161,6 +183,11 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
             }
             catch (OperationCanceledException)
             {
+                yield break;
+            }
+            catch (ObjectDisposedException)
+            {
+                // 释放后还在等：直接结束（没有别的办法通知它）。
                 yield break;
             }
         }
@@ -249,6 +276,8 @@ public sealed class FileSystemWatcherChangeSource : IChangeSource, IDisposable
 
         _disposed = true;
         StopAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _signal.Dispose();
+
+        // 故意不释放信号量：还可能在等信号的消费者会拿到 ObjectDisposedException，
+        // 而 SemaphoreSlim 在不触碰 AvailableWaitHandle 时不需要释放（纯托管对象，GC 回收）。
     }
 }
