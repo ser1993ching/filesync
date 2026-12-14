@@ -2774,3 +2774,18 @@ Build 0/0、Test **729 = 717 通过 / 12 跳过 / 0 失败**、Format 干净。
 5. **不做跨轮去重**：如果某一轮「记录已落、删除失败」，下一轮会再判成候选并**再写一条记录**。
    于是 journal 里可能出现同一文件的两条 `AuditReportPurged`。这是保守的方向
    （多一条记录 ≠ 少一份证据），但「一个文件到底被删了几次」得按记录时间读。
+
+### 44.6 顺带观测到的一条 flake（不是本卡引入，转交 Card I 的后续）
+
+`FileLeaseProviderTests.并发接管过期租约_恰好一个成功` 在全量跑里**间歇**失败（本卡自测约 1/8：
+单跑 10 次全绿，全量跑 3 次里红 1 次）。失败信息是**竞争者线程抛了异常**：
+`The file '…\round-N\lease.json' already exists.`，来自 `FileMode.CreateNew`。
+也就是说 `TryAcquireAsync` 在接管路径上把 `IOException`（`ERROR_FILE_EXISTS`）漏出了方法边界，
+没有落进「可重试 / 明确结论」两条分支里。
+
+- 本卡**没有改它**：`src/FileSync.Storage/Leases/**` 是 Card I 的所有权范围，
+  而且这是 Card I 自己的用例在守的东西，不该由旁路卡替它改断言或改实现。
+- 处置建议：`TryAcquireAsync` 里 `CreateNew` 的 `IOException`（文件已存在）应当归入
+  「被别人抢先 → 重试或返回 `Acquired=false`」，而不是向上抛；修完把这条用例连跑 20 轮确认。
+- 门禁口径说明：本卡报告的 **752 / 740 / 12 / 0** 是不含这条 flake 的那两次全量跑的数字，
+  三次全量跑里有两次全绿、一次只红这条（与 `reports/` 保留策略无关的文件）。
