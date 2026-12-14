@@ -109,13 +109,17 @@ public sealed class TaskWorkspace : IDisposable
         bool runStartupSequence = true,
         ExecutionOptions? executor = null,
         RetryBackoffOptions? retry = null,
-        bool confirmEmptySide = false)
+        bool confirmEmptySide = false,
+        FileSync.Engine.Audit.AuditScheduleOptions? audit = null)
     {
         var comparison = Comparison;
 
         return new SyncEngineOptions
         {
             ConfirmEmptySide = confirmEmptySide,
+
+            // 周期对账（T2.6）：null = 不启用（默认）。判定逻辑在引擎，何时开启由 Host 决定。
+            Audit = audit,
             Scan = new ScanOptions
             {
                 IndexDirectory = Layout.ScanDirectory,

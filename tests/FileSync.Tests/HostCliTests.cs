@@ -247,6 +247,90 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void 周期对账到期_sync输出里必须说明为什么这轮是全量()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "audit-cli", "--name", "审计",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        // 首轮 = 从未审计过 → 到期 → 强制全量。
+        var run = Run("--json", "sync", "--task-id", "audit-cli", "--run", "--audit-interval", "24h");
+        Assert.Equal(ExitCodes.Success, run.Code);
+        Assert.Contains("\"audit\"", run.Output, StringComparison.Ordinal);
+        Assert.Contains("\"due\": true", run.Output, StringComparison.Ordinal);
+        Assert.Contains("\"forced\": true", run.Output, StringComparison.Ordinal);
+
+        // 文本输出必须点名，否则用户只看到「这轮慢」。
+        var text = Run("sync", "--task-id", "audit-cli", "--run", "--audit-interval", "24h");
+        Assert.Equal(ExitCodes.Success, text.Code);
+        Assert.DoesNotContain("周期对账强制全量", text.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 未启用周期对账_audit字段全为false()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "no-audit", "--name", "不审计",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var run = Run("--json", "sync", "--task-id", "no-audit", "--run");
+        Assert.Equal(ExitCodes.Success, run.Code);
+        Assert.Contains("\"due\": false", run.Output, StringComparison.Ordinal);
+        Assert.Contains("\"forced\": false", run.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status能看到上次审计时间与已跑轮数()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "audit-status", "--name", "审计状态",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run(
+            "sync", "--task-id", "audit-status", "--run", "--audit-interval", "24h").Code);
+
+        var status = Run("--json", "status", "--task-id", "audit-status");
+        Assert.Equal(ExitCodes.Success, status.Code);
+        Assert.Contains("\"lastAuditUtc\"", status.Output, StringComparison.Ordinal);
+        Assert.Contains("\"runsSinceLastAudit\": 0", status.Output, StringComparison.Ordinal);
+
+        var text = Run("status", "--task-id", "audit-status");
+        Assert.Contains("上次审计", text.Output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--audit-interval", "garbage")]
+    [InlineData("--audit-interval", "0h")]
+    [InlineData("--audit-interval", "24x")]
+    public void 周期对账参数非法_返回2(string option, string value)
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "bad-audit", "--name", "坏参数",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("sync", "--task-id", "bad-audit", "--run", option, value);
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--audit-interval", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 只给轮数不给间隔_返回2_不许静默忽略()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "half-audit", "--name", "半个参数",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("sync", "--task-id", "half-audit", "--run", "--audit-max-runs", "5");
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--audit-interval", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 任务不存在_返回3()
     {
         var result = Run("status", "--task-id", "根本没有这个任务");

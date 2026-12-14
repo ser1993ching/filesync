@@ -52,6 +52,9 @@ public static class StatusCommand
         var planFileCount = CountFiles(plansPath, "*.plan");
         var failureCount = CountLedgerEntries(ledgerPath);
 
+        // 周期对账状态（T2.6）：只读 journal，不碰端点 —— status 的契约是「端点挂了也能用」。
+        var audit = await ReadAuditStateAsync(stateRoot, ct).ConfigureAwait(false);
+
         var result = new JsonObject
         {
             ["taskId"] = definition.TaskId,
@@ -75,6 +78,15 @@ public static class StatusCommand
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,
             ["failureLedgerEntryCount"] = failureCount,
+            ["audit"] = audit is null
+                ? null
+                : new JsonObject
+                {
+                    ["lastAuditUtc"] = audit.LastAuditUtc?.ToString(
+                        "O",
+                        System.Globalization.CultureInfo.InvariantCulture),
+                    ["runsSinceLastAudit"] = audit.RunsSinceLastAudit,
+                },
         };
 
         var diagnostics = new JsonObject
@@ -98,7 +110,34 @@ public static class StatusCommand
                 $"  基线：{(baseExists ? $"{baseEntryCount} 条" : "尚未建立")}",
                 $"  计划文件：{planFileCount} 个",
                 $"  连续失败台账：{failureCount} 条",
+                audit is null
+                    ? "  周期对账：未运行过（还没有 journal）"
+                    : audit.LastAuditUtc is null
+                        ? "  周期对账：尚未审计过（下次运行若启用即会全量审计）"
+                        : $"  周期对账：上次审计 {audit.LastAuditUtc:yyyy-MM-dd HH:mm:ss}Z，"
+                          + $"之后已跑 {audit.RunsSinceLastAudit} 轮",
             ]);
+    }
+
+    /// <summary>
+    /// 读周期对账状态；journal 不存在时返回 null（任务从没跑过）。
+    ///
+    /// 刻意不创建 journal：status 是只读命令，读一个不存在的文件不该留下任何痕迹。
+    /// </summary>
+    private static async Task<FileSync.Engine.Audit.AuditState?> ReadAuditStateAsync(
+        string stateRoot,
+        CancellationToken ct)
+    {
+        var journalPath = Path.Combine(stateRoot, "journal", "state.log");
+        if (!File.Exists(journalPath))
+        {
+            return null;
+        }
+
+        using var journal = new FileSync.Storage.Journal.JournalStateStore(journalPath);
+        await journal.InitializeAsync(ct).ConfigureAwait(false);
+
+        return await FileSync.Engine.Audit.AuditMarker.ReadStateAsync(journal, ct).ConfigureAwait(false);
     }
 
     private static async Task<int> CountBaseEntriesAsync(string basePath, CancellationToken ct)

@@ -16,7 +16,7 @@ public static class SyncCommand
 {
     private static readonly CommandSpec Spec = new(
         "sync",
-        ["task-id"],
+        ["task-id", "audit-interval", "audit-max-runs"],
         ["preview", "run", "confirm-empty-side"]);
 
     /// <summary>执行 <c>sync</c>。</summary>
@@ -72,9 +72,17 @@ public static class SyncCommand
         {
             await workspace.InitializeAsync(ct).ConfigureAwait(false);
 
+            // 周期对账（T2.6）：只有显式给 --audit-interval 才启用，默认关闭
+            // （引擎默认也是关 —— 判定做完了但「多久跑一轮」是使用者的决定）。
+            if (!TryParseAudit(parsed, out var audit, out var auditError))
+            {
+                return CommandOutput.Fail(context, "sync", ExitCodes.UsageError, auditError!);
+            }
+
             var options = workspace.BuildEngineOptions(
                 previewOnly: preview,
-                confirmEmptySide: parsed.Has("confirm-empty-side"));
+                confirmEmptySide: parsed.Has("confirm-empty-side"),
+                audit: audit);
             var engine = new SyncEngine(options);
 
             var stopwatch = Stopwatch.StartNew();
@@ -131,6 +139,11 @@ public static class SyncCommand
                     ["b"] = AvailabilityJson(result.AvailabilityB),
                 },
                 ["retryAttempts"] = result.RetryAttempts,
+                ["audit"] = new JsonObject
+                {
+                    ["due"] = result.AuditDue,
+                    ["forced"] = result.AuditForced,
+                },
                 ["plan"] = new JsonObject
                 {
                     ["itemCount"] = result.Plan.ItemCount,
@@ -226,12 +239,114 @@ public static class SyncCommand
         return "同步失败。";
     }
 
+    /// <summary>
+    /// 解析周期对账的两个选项。
+    ///
+    /// 只给 <c>--audit-max-runs</c> 而不给间隔是**用法错误**：没有周期就没有「审计」这件事，
+    /// 静默忽略一个选项比报错更容易骗人。
+    /// </summary>
+    private static bool TryParseAudit(
+        CliParseResult parsed,
+        out FileSync.Engine.Audit.AuditScheduleOptions? audit,
+        out string? error)
+    {
+        audit = null;
+        error = null;
+
+        var intervalText = parsed.Value("audit-interval");
+        var maxRunsText = parsed.Value("audit-max-runs");
+
+        if (string.IsNullOrWhiteSpace(intervalText))
+        {
+            if (!string.IsNullOrWhiteSpace(maxRunsText))
+            {
+                error = "--audit-max-runs 必须与 --audit-interval 一起用（没有周期就没有审计）。";
+                return false;
+            }
+
+            return true;
+        }
+
+        if (!TryParseDuration(intervalText, out var interval) || interval <= TimeSpan.Zero)
+        {
+            error = $"--audit-interval 取值非法：「{intervalText}」（可用 24h / 90m / 7d，必须大于 0）。";
+            return false;
+        }
+
+        var maxRuns = AuditScheduleDefaultMaxRuns;
+        if (!string.IsNullOrWhiteSpace(maxRunsText))
+        {
+            if (!int.TryParse(
+                    maxRunsText,
+                    System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out maxRuns)
+                || maxRuns < 1)
+            {
+                error = $"--audit-max-runs 必须是 ≥ 1 的整数：「{maxRunsText}」。";
+                return false;
+            }
+        }
+
+        audit = new FileSync.Engine.Audit.AuditScheduleOptions
+        {
+            Interval = interval,
+            MaxRunsBetweenAudits = maxRuns,
+        };
+
+        return true;
+    }
+
+    /// <summary>默认轮数兜底（与 <see cref="FileSync.Engine.Audit.AuditScheduleOptions"/> 一致）。</summary>
+    private const int AuditScheduleDefaultMaxRuns = 24;
+
+    /// <summary>解析 <c>24h</c> / <c>90m</c> / <c>7d</c>（也接受 <c>30s</c>，主要给测试用）。</summary>
+    internal static bool TryParseDuration(string text, out TimeSpan duration)
+    {
+        duration = default;
+
+        if (text.Length < 2)
+        {
+            return false;
+        }
+
+        var unit = char.ToLowerInvariant(text[^1]);
+        var number = text[..^1];
+
+        if (!double.TryParse(
+                number,
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var value)
+            || value <= 0)
+        {
+            return false;
+        }
+
+        duration = unit switch
+        {
+            's' => TimeSpan.FromSeconds(value),
+            'm' => TimeSpan.FromMinutes(value),
+            'h' => TimeSpan.FromHours(value),
+            'd' => TimeSpan.FromDays(value),
+            _ => TimeSpan.Zero,
+        };
+
+        return duration > TimeSpan.Zero;
+    }
+
     private static List<string> DescribeLines(SyncRunResult result)
     {
         var lines = new List<string>
         {
             $"计划：{result.Plan.ItemCount} 项（复制 {result.Plan.CopyCount}、删除 {result.Plan.DeleteCount}、无需处理或跳过 {result.Plan.SkippedCount}）",
         };
+
+        // 周期对账到期强制全量时必须说出来：用户看到「这轮慢了很多」要有解释。
+        if (result.AuditForced)
+        {
+            lines.Add("本轮为周期对账强制全量扫描（距上次审计已到期；用 status 可看上次审计时间）。");
+        }
 
         // 不可恢复的删除必须在文本输出里单独点名：数字混在 deleteCount 里等于没告知。
         if (result.Plan.PermanentDeleteCount > 0)

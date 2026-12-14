@@ -2093,3 +2093,43 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
 | build / test / format | 0 错 0 警；**666 项 = 654 通过 / 12 跳过 / 0 失败**；format 干净 |
 | 40 种子随机模型 | 40/40 通过（本轮动了引擎编排，按规矩必须跑） |
 | **变异检验** | 把「轮数超限」的 `>=` 改成 `>` → 3 条用例变红（`轮数超限_必须审计_哪怕时间还没到`、`轮数超限_即使没到时间也到期` 等）；还原后全绿 |
+
+## 39. 2026-12-14：Card F —— 周期对账结论变成用户看得见的东西（+ 清 D2 弱口令）
+
+> 背景：§38 做完了「何时该审计」的判定与接线，但 `SyncCommand.cs` / `StatusCommand.cs`
+> 里 `Audit` 出现次数是 **0** —— 判定做了却不报，等于没做。用户既看不到「这轮为什么强制全量」，
+> 也查不到「上次审计是什么时候」。
+> （执行者 t37 本轮被服务端 **529 过载**挡住，0 次工具调用；由监督者 t34 直接实现。）
+
+### 39.1 做法
+
+1. **`sync --json`**：`result.audit = { due, forced }`；文本输出在 `forced` 为真时加一行
+   「本轮为周期对账强制全量扫描」——用户看到「这轮慢了很多」必须能解释。
+2. **`status`**：`result.audit = { lastAuditUtc, runsSinceLastAudit }` + 文本「上次审计 …，之后已跑 N 轮」。
+   实现上只读 journal（复用 `AuditMarker.ReadStateAsync`），**不新增存储**；
+   journal 不存在时返回 `null`（任务从没跑过），且**不创建** journal —— status 的契约是「只读、不碰端点」，
+   读一个不存在的文件不该留下痕迹。
+3. **`sync --audit-interval <时长> [--audit-max-runs <n>]`**：只给显式参数才启用（引擎默认仍是关）。
+   时长支持 `24h` / `90m` / `7d`（也接受 `30s`，主要给测试）；非法值 → 退出码 2。
+   **只给 `--audit-max-runs` 不给间隔是用法错误**：没有周期就没有「审计」这件事，
+   静默忽略一个选项比报错更容易骗人。
+4. **清 D2**：`tools/FileSync.Experiments/SmbFaultCommand.cs` 去掉内置口令 `probe-pass-123`，
+   改为 `--smb-password` 或环境变量 `FILESYNC_SMB_PASSWORD`；两者都没有 → 明确报错（退出码 2）。
+   理由：实验工具也不许内置可用的弱口令，否则「跑通实验」与「用默认口令连生产共享」只差一次复制粘贴。
+5. `AuditMarker` 由 internal 改为 public（Host 的 status 要读审计状态；payload 格式本来就是 journal 契约）。
+
+### 39.2 用例（+7，全部在 HostCliTests）
+
+- 首轮启用审计 → `audit.due/forced` 均为 true；同一任务第二次跑 → 文本里**不再**出现强制全量提示（正反两面都钉）；
+- 未启用审计 → 两个字段都是 false（默认行为零变化）；
+- `status` 能看到 `lastAuditUtc` 与 `runsSinceLastAudit: 0`，文本有「上次审计」；
+- 三个非法时长（`garbage` / `0h` / `24x`）→ 退出码 2 且提示点名 `--audit-interval`；
+- 只给 `--audit-max-runs` → 退出码 2（不许静默忽略）。
+
+### 39.3 门禁
+
+- Build 0 warning / 0 error；
+- Test **673 项 = 661 通过 / 12 跳过 / 0 失败**（基线 666 → 673）；
+- `dotnet format --verify-no-changes` 干净；
+- 真机条件未跑：NAS 自 06:5x 起离线（§38.6 已记待办），本卡改动不碰端点/SMB 路径；
+- D2 人工验证：缺口令 → 退出码 2 + 明确提示；给口令 → 通过参数检查（随后因 NAS 离线报 53，属预期）。

@@ -1,3 +1,4 @@
+using System;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
@@ -35,7 +36,11 @@ public static class SmbFaultCommand
         string distro = "Ubuntu";
         string sharePath = "/srv/filesync-share";
         string smbUser = "probeuser";
-        string smbPassword = "probe-pass-123";
+
+        // 口令**不许有默认值**（任务计划 D2）：实验工具也不得内置可用的弱口令，
+        // 否则「跑通实验」与「用默认口令连上生产共享」只差一次复制粘贴。
+        // 来源：--smb-password 或环境变量 FILESYNC_SMB_PASSWORD（后者不进命令行历史）。
+        string? smbPassword = Environment.GetEnvironmentVariable("FILESYNC_SMB_PASSWORD");
         string? outputPath = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -72,6 +77,14 @@ public static class SmbFaultCommand
         if (server is null || share is null)
         {
             Console.Error.WriteLine("必须提供 --unc-server 与 --unc-share。");
+            return 2;
+        }
+
+        if (string.IsNullOrEmpty(smbPassword))
+        {
+            Console.Error.WriteLine(
+                "必须提供 SMB 口令：--smb-password <口令>，或设置环境变量 FILESYNC_SMB_PASSWORD。"
+                + "（本工具刻意不再内置默认口令，见 docs/任务计划.md D2。）");
             return 2;
         }
 

@@ -19,7 +19,7 @@ namespace FileSync.Engine.Audit;
 /// 记录类型（<see cref="StateRecordType.FullAuditPerformed"/> / <see cref="StateRecordType.AuditDeferred"/>）
 /// 不带 OperationId：恢复器按「非操作记录」跳过，不影响 v3 §5 的七行判定。
 /// </summary>
-internal static class AuditMarker
+public static class AuditMarker
 {
     private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
 
