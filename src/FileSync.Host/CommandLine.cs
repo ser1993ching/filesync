@@ -104,6 +104,10 @@ public static class CommandLine
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "status", tokens, ct)
                     .ConfigureAwait(false);
 
+            case "journal":
+                return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "journal", tokens, ct)
+                    .ConfigureAwait(false);
+
             case "recover":
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "recover", tokens, ct)
                     .ConfigureAwait(false);
@@ -147,6 +151,7 @@ public static class CommandLine
             "sync" => await SyncCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "status" => await StatusCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "recover" => await RecoverCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
+            "journal" => await JournalCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             _ => CommandOutput.Fail(context, command, ExitCodes.UsageError, $"未知命令 '{command}'。"),
         };
     }
@@ -375,6 +380,7 @@ public static class CommandLine
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭，写进任务定义）");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
+        writer.WriteLine("  journal     --task-id <id> --compact                压缩 journal（丢弃已完成操作的过程记录）");
         writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭）");
         writer.WriteLine("              优先级：命令行显式给 > 任务定义 > 不启用；到期强制全量那轮写 reports/audit-<UTC>.md");

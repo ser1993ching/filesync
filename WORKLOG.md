@@ -2258,3 +2258,69 @@ checkpoint 的原子替换遇到瞬时文件锁时，异常会一路冒出扫描
    所以 `PickAvailablePath` 用穷举单测覆盖，端到端只用「份数 == 到期轮数」兜底。
 6. `AuditOptions.PickAvailablePath` 是 `public`（为了可单测），它不是测试钩子（无开关、不改行为），
    但确实扩大了 Host 的公开面；如果以后要收紧，得先给测试工程加 `InternalsVisibleTo`。
+
+## 41. 2026-12-14：Card G 第一刀 —— journal 压缩（重放证据不减，体积从 220 KB 降到 0.2 KB）
+
+> 背景：§32.5 债务。`JournalWriter` 只追加，实测 **2000 个 2 KB 文件 = 9.1 MB journal（≈4.5 KB/文件）**；
+> 全仓有 **7 处 `ReplayAsync(0)`**（启动恢复、回收保护、临时清理、补偿标记、审计状态、status、
+> store 自身），一轮同步要整本读 3–5 遍。10 万文件量级 ≈ 450 MB，100 万 ≈ 4.5 GB。
+> 设计稿 `work-night-exec/CARD-G-design.md`。
+
+### 41.1 做法
+
+1. **`src/FileSync.Storage/Journal/JournalCompactor.cs`**：两遍流式扫描，压缩后只保留
+   ①头部一条 `JournalCompacted`（边界序号 / 源记录数 / 未收敛操作数），
+   ②标记类记录的**最后一条**（`AvailabilityLost/Recovered`、`FullAuditPerformed/AuditDeferred`、
+   `TaskMetadata`、`ScanCheckpoint`），
+   ③**未收敛操作的全部记录**，④`NeverDrop` 集合（`OperationFailed`、`RecoveryResolved`、
+   `RecoveryRequired`、`PermanentDeleteRecorded`、`ConflictRecorded`、`TombstoneRecorded`、
+   临时文件清理/隔离、`RecycleEntryPurged`）。
+   未知记录类型一律**保留**（新增类型不许被压缩静默吃掉）。
+2. **序号必须重编号**：`JournalReader` 用「序号连续」判完整性，保留记录原序号必然跳跃；
+   仓库里没有消费者读绝对序号，所以压缩后从 1 重编号，`JournalStateStore.CompactAsync`
+   丢掉旧 writer（否则它继续用旧 `_nextSequence`，下一轮追加就让重放判「序号不连续」）。
+3. **原子替换**走 Card D 的 `AtomicFileReplace`，压缩前 `FlushToDisk`；中间损坏的 journal
+   **拒绝压缩**（压缩会重写文件，把诊断证据一起写掉）。
+4. **有界窗口识别「收敛后尾部记录」**（见 §41.2 坑 1）：`recentClosed` 保留最近 1024 个已收敛
+   OperationId，窗口漏认只会「多留记录」，不会丢证据。
+5. Host：新命令 `journal --task-id X --compact`（显式触发，**不做自动阈值** —— 它重写恢复证据文件，
+   什么时候做必须由使用者决定）；`status --json` 新增 `journalBytes` + 文本提示。
+
+### 41.2 抓到的两个坑
+
+1. **只认 `OperationCompleted` = 压缩永远不生效**：实测每个操作的最后一条是
+   `OperationBaselineUpdated`，`Completed` 在它**之前**。第一版「见 Completed 就从集合里删」
+   被随后那条 `BaselineUpdated` 又加回未收敛集合，真实 50 文件 journal **一条都压不掉**
+   （`performed: false`），但单测却全绿 —— 因为单测里我手造的记录顺序是 Completed 在最后。
+   **教训：单测的载荷顺序必须与真实写入顺序一致，否则测的是自己的想象。**
+2. **压缩撞自己的写句柄**：`JournalWriter` 自己开着 journal（`FileShare.Read`），
+   直接做原子替换必撞 Win32 5（6 次重试 357 ms 耗尽）—— 这正是 Card D 那类错误的镜像，
+   只是持有者是我们自己。修法：`JournalStateStore.CompactAsync` 先 `Dispose` writer 再压缩。
+
+### 41.3 用例（+8）
+
+`JournalCompactionTests`（5）：未收敛操作与终局记录原样保留 + 序号连续；审计/可用性结论压缩前后一致
+（含「先断后通」顺序不许反转）；压缩后继续追加序号仍连续；无可丢记录时不重写文件；中间损坏拒绝压缩。
+`HostCliTests`（3）：200 文件真实端到端（压缩后字节数下降 + 下一轮仍零差异 + 再压无收益）、
+缺 `--compact` 退出码 2、从未跑过退出码 3。
+
+### 41.4 实测
+
+- 50 个 500 B 文件：**450 条记录 / 219.9 KB → 1 条 / 0.2 KB**，随后 `sync --run` 计划 0 项、
+  基线未推进（语义未受影响），再压报「无需压缩」；
+- 2000 个 2 KB 文件的 journal 增长数据见 §41 开头（本轮 `work-jg*` 临时目录已清理）。
+
+### 41.5 门禁
+
+- Build 0 warning / 0 error；
+- Test **703 项 = 691 通过 / 12 跳过 / 0 失败**（Card H 后 695 → 703）；
+- `dotnet format --verify-no-changes` 干净；
+- NAS 仍离线，12 项 SMB 跳过为预期，本卡不构成 NAS 验收。
+
+### 41.6 明确没做
+
+- 不自动阈值触发（> 200 MB 之类）—— 要先在大规模数据上标定；
+- 不做快照文件（`WriteSnapshotAsync` 那套）—— 单文件压缩已能解决 90% 的增长，
+  快照要改全部 7 个消费者的读取路径，收益不足以承担这个改动面；
+- 不压缩「每端点 state root」下的多个 journal（当前每任务一份；分端点时各自压缩即可，
+  但 CLI 只处理默认那份，多份需要 `--side a|b`，留到有真机需求时再做）。

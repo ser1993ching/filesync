@@ -70,6 +70,31 @@ public sealed class JournalStateStore : IStateStore, IDisposable
         }
     }
 
+    /// <summary>
+    /// 压缩 journal（丢弃已完成操作的过程记录，保留未收敛操作与终局记录）。
+    ///
+    /// 必须与追加互斥，且**压缩后旧 writer 失效**：压缩会重编号，旧 writer 的
+    /// <c>_nextSequence</c> 就不对了，必须丢弃重建（否则下一次追加会让重放判「序号不连续」）。
+    /// </summary>
+    public async ValueTask<JournalCompactor.Result> CompactAsync(string taskId, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(taskId);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _writer?.Dispose();
+            _writer = null;
+
+            return await JournalCompactor.CompactAsync(JournalPath, taskId, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async IAsyncEnumerable<StateRecord> ReplayAsync(
         long fromSequenceExclusive,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)

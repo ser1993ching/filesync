@@ -63,6 +63,9 @@ public static class StatusCommand
         var planFileCount = CountFiles(plansPath, "*.plan");
         var failureCount = CountLedgerEntries(ledgerPath);
 
+        var journalPath = Path.Combine(stateRoot, "journal", "state.log");
+        var journalBytes = File.Exists(journalPath) ? new FileInfo(journalPath).Length : 0;
+
         // 周期对账状态（T2.6）：只读 journal，不碰端点 —— status 的契约是「端点挂了也能用」。
         var audit = await ReadAuditStateAsync(stateRoot, ct).ConfigureAwait(false);
 
@@ -99,6 +102,7 @@ public static class StatusCommand
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,
             ["failureLedgerEntryCount"] = failureCount,
+            ["journalBytes"] = journalBytes,
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = definition.AuditIntervalTicks is null
                 ? null
@@ -143,6 +147,7 @@ public static class StatusCommand
                 $"  基线：{(baseExists ? $"{baseEntryCount} 条" : "尚未建立")}",
                 $"  计划文件：{planFileCount} 个",
                 $"  连续失败台账：{failureCount} 条",
+                $"  journal：{journalBytes / 1024d:0.0} KB（只增不减；可用 journal --compact 压缩）",
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
             ]);
     }

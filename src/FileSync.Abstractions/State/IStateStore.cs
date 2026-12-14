@@ -66,6 +66,11 @@ public enum StateRecordType
     // AuditDeferred：这一轮没到审计点，只推进「距上次审计已跑多少轮」。
     // 这两类记录不带 OperationId，恢复器按「非操作记录」跳过，不影响 §5 七行判定。
     FullAuditPerformed,
+
+    // Journal 压缩（work-night-exec/CARD-G-design.md）。
+    // JournalCompacted：本文件已压缩，payload 记录边界序号、源记录数与未收敛操作数。
+    // 压缩后保留记录的序号会**重编号**（JournalReader 要求连续），此记录的序号是最小值。
+    JournalCompacted,
     AuditDeferred,
 }
 

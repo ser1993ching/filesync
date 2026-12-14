@@ -247,6 +247,76 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void journal压缩_丢过程记录但保住恢复证据_且后续轮次照常()
+    {
+        // 200 个文件足够产生几千条记录；压缩后必须显著变小，且下一轮同步行为不变。
+        for (var i = 0; i < 200; i++)
+        {
+            File.WriteAllText(Path.Combine(_rootA, $"f{i}.txt"), new string('x', 200));
+        }
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "jc", "--name", "压缩",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", "jc", "--run").Code);
+
+        var before = Run("--json", "status", "--task-id", "jc");
+        Assert.Equal(ExitCodes.Success, before.Code);
+        var bytesBefore = JsonNode.Parse(before.Output)!["result"]!["journalBytes"]!.GetValue<long>();
+        Assert.True(bytesBefore > 0, "跑过一轮之后 journal 必须存在");
+
+        var compact = Run("--json", "journal", "--task-id", "jc", "--compact");
+        Assert.Equal(ExitCodes.Success, compact.Code);
+        var result = JsonNode.Parse(compact.Output)!["result"]!;
+        Assert.True(result["performed"]!.GetValue<bool>(), "有已完成操作就必须压缩");
+        Assert.True(
+            result["recordsAfter"]!.GetValue<int>() < result["recordsBefore"]!.GetValue<int>(),
+            "压缩后记录数必须下降");
+        Assert.True(
+            result["bytesAfter"]!.GetValue<long>() < bytesBefore,
+            "压缩后字节数必须下降");
+
+        var after = Run("--json", "status", "--task-id", "jc");
+        var bytesAfter = JsonNode.Parse(after.Output)!["result"]!["journalBytes"]!.GetValue<long>();
+        Assert.True(bytesAfter < bytesBefore);
+
+        // 压缩不许影响同步语义：下一轮仍然零差异（幂等），说明基线与恢复证据都还在。
+        var again = Run("--json", "sync", "--task-id", "jc", "--run");
+        Assert.Equal(ExitCodes.Success, again.Code);
+        Assert.Contains("\"copyCount\": 0", again.Output, StringComparison.Ordinal);
+        Assert.Contains("\"deleteCount\": 0", again.Output, StringComparison.Ordinal);
+
+        // 再压一次：没有可丢的记录 → 明确报告「无需压缩」，而不是假装做了事。
+        var second = Run("--json", "journal", "--task-id", "jc", "--compact");
+        Assert.Equal(ExitCodes.Success, second.Code);
+        Assert.False(JsonNode.Parse(second.Output)!["result"]!["performed"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void journal命令_缺少_compact_返回2()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "jc2", "--name", "压缩",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("journal", "--task-id", "jc2");
+        Assert.Equal(ExitCodes.UsageError, result.Code);
+        Assert.Contains("--compact", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void journal命令_从未跑过的任务_返回3且不建文件()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "jc3", "--name", "压缩",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var result = Run("journal", "--task-id", "jc3", "--compact");
+        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
+        Assert.Contains("没有可压缩", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 周期对账到期_sync输出里必须说明为什么这轮是全量()
     {
         File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
