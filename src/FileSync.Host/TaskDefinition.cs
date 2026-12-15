@@ -93,6 +93,16 @@ public sealed record TaskDefinition
     public int? AuditMaxRuns { get; init; }
 
     /// <summary>
+    /// 远端共享的凭据目标名（**只有目标名，没有密钥**）。
+    ///
+    /// 形如 <c>FileSync:\\server\share</c>：它指向 Windows 凭据管理器里的一条记录，
+    /// 密钥本身存在凭据管理器（按用户加密），**永远不进任务定义、不进日志、不进错误消息**。
+    ///
+    /// 为空 = 不指定凭据：访问远端时用当前登录用户的凭据（与之前行为一致）。
+    /// </summary>
+    public string? CredentialTarget { get; init; }
+
+    /// <summary>
     /// 预留字段：排除规则（过滤功能**尚未实现**，见任务计划 T4.5）。
     ///
     /// CLI **不接受写入**（<c>task add --exclude</c> 直接返回退出码 2），

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using FileSync.Abstractions.Tasks;
+using FileSync.Platform.Windows.Credentials;
 
 namespace FileSync.Host.Commands;
 
@@ -17,7 +18,7 @@ public static class TaskCommands
         [
             "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
-            "audit-interval", "audit-max-runs",
+            "audit-interval", "audit-max-runs", "credential",
         ],
         ["no-recycle", "i-accept-unrecoverable-deletes"]);
 
@@ -171,6 +172,7 @@ public static class TaskCommands
                 ? AuditOptions.FormatDuration(parsedInterval)
                 : null,
             AuditMaxRuns = auditMaxRuns,
+            CredentialTarget = NormalizeCredentialTarget(parsed.Value("credential")),
         };
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
@@ -219,6 +221,7 @@ public static class TaskCommands
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
+            ["credential"] = definition.CredentialTarget,
         };
 
         var lines = new List<string>
@@ -227,6 +230,11 @@ public static class TaskCommands
             $"  A: {definition.RootA}",
             $"  B: {definition.RootB}",
         };
+
+        if (definition.CredentialTarget is { } credentialTarget)
+        {
+            lines.Add($"  凭据：{credentialTarget}（密钥存于 Windows 凭据管理器，不进任务定义与日志）");
+        }
 
         lines.Add(definition.AuditIntervalText is { } configuredInterval
             ? $"  周期对账：每 {configuredInterval} 一次 / 最多 {EffectiveAuditMaxRuns(definition)} 轮一次"
@@ -292,6 +300,7 @@ public static class TaskCommands
                 ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
                 ["auditInterval"] = task.AuditIntervalText,
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
+                ["credential"] = task.CredentialTarget,
             });
         }
 
@@ -421,6 +430,26 @@ public static class TaskCommands
     /// <summary>可选的绝对路径：未给出返回 null，给出则规范化成完整路径。</summary>
     private static string? NormalizeOptionalPath(string? path) =>
         string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+
+    /// <summary>
+    /// 归一 <c>--credential</c> 的取值：远端共享路径 → 凭据目标名；完整目标名原样保留。
+    ///
+    /// 任务定义里**只存目标名**（<c>FileSync:\\server\share</c>）——
+    /// 密钥存在 Windows 凭据管理器里，永远不进配置文件、不进日志。
+    /// </summary>
+    private static string? NormalizeCredentialTarget(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+
+        return trimmed.StartsWith(WindowsCredentialStore.TargetPrefix, StringComparison.Ordinal)
+            ? trimmed
+            : WindowsCredentialStore.TargetForEndpoint(trimmed);
+    }
 
     private static JsonObject DeleteModeJson(TaskDefinition definition) => new()
     {

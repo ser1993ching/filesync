@@ -143,7 +143,10 @@ public sealed class ChangeMonitorTests : IDisposable
         {
             var state = await DirtyFlag.ReadAsync(_flagPath, ct);
 
-            if (state is { Dirty: true })
+            // Generation > 0：排除掉「文件正在被原子替换、这次没读出来」的保守回退
+            // （ReadAsync 读不出来时返回 Dirty=true / Generation=0 / Reason=不可读）。
+            // 那是瞬态，等下次轮询就行 —— 否则会把回退当成真正的置脏，Assert Reason 假红。
+            if (state is { Dirty: true, Generation: > 0 })
             {
                 return state;
             }

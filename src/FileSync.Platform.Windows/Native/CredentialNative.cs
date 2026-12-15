@@ -60,6 +60,18 @@ internal static class CredentialNative
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool CredDelete(string target, uint type, uint flags);
 
+    /// <summary>
+    /// 枚举凭据（<paramref name="target"/> 传 null = 全部）。
+    /// 返回的缓冲是一组指向 <see cref="CredentialW"/> 的指针，用完必须 <see cref="CredFree"/>。
+    /// </summary>
+    [DllImport("advapi32.dll", EntryPoint = "CredEnumerateW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CredEnumerate(
+        string? target,
+        uint flags,
+        out uint count,
+        out IntPtr credentials);
+
     [DllImport("advapi32.dll", EntryPoint = "CredFree")]
     internal static extern void CredFree(IntPtr buffer);
 }

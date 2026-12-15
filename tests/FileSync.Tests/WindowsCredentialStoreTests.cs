@@ -14,6 +14,7 @@ namespace FileSync.Tests;
 /// —— 不是静默通过：拿到别的错误码（例如参数错、路径错）用例照样红。
 /// </summary>
 [Trait("Category", "IntegrationTests")]
+[Collection("CredentialStore")]
 public sealed class WindowsCredentialStoreTests : IDisposable
 {
     private readonly WindowsCredentialStore _store = new();

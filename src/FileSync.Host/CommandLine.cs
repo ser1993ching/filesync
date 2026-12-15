@@ -28,21 +28,33 @@ namespace FileSync.Host;
 public static class CommandLine
 {
     /// <summary>同步入口（保持与原签名兼容）。</summary>
-    public static int Run(string[] args, TextWriter output, TextWriter error)
+    public static int Run(string[] args, TextWriter output, TextWriter error) =>
+        Run(args, output, error, TextReader.Null);
+
+    /// <summary>同步入口（带输入流；<c>credential set</c> 从这里读密钥）。</summary>
+    public static int Run(string[] args, TextWriter output, TextWriter error, TextReader input)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(error);
 
-        return RunAsync(args, output, error, CancellationToken.None).GetAwaiter().GetResult();
+        return RunAsync(args, output, error, CancellationToken.None, input).GetAwaiter().GetResult();
     }
 
     /// <summary>异步入口。</summary>
+    public static Task<int> RunAsync(
+        string[] args,
+        TextWriter output,
+        TextWriter error,
+        CancellationToken ct) => RunAsync(args, output, error, ct, TextReader.Null);
+
+    /// <summary>异步入口（带输入流）。</summary>
     public static async Task<int> RunAsync(
         string[] args,
         TextWriter output,
         TextWriter error,
-        CancellationToken ct)
+        CancellationToken ct,
+        TextReader? input = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -95,7 +107,14 @@ public static class CommandLine
                 return ExitCodes.Success;
 
             case "task":
-                return TaskCommands.Run(CreateContext(output, error, json, globalOptions.DataRoot!), tokens);
+                return TaskCommands.Run(CreateContext(output, error, json, globalOptions.DataRoot!, input), tokens);
+
+            case "credential":
+                return await CredentialCommand.RunAsync(
+                        CreateContext(output, error, json, globalOptions.DataRoot!, input),
+                        tokens,
+                        ct)
+                    .ConfigureAwait(false);
 
             case "sync":
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "sync", tokens, ct)
@@ -133,8 +152,8 @@ public static class CommandLine
         }
     }
 
-    private static CliContext CreateContext(TextWriter output, TextWriter error, bool json, string dataRoot) =>
-        new(output, error, json, dataRoot);
+    private static CliContext CreateContext(TextWriter output, TextWriter error, bool json, string dataRoot, TextReader? input = null) =>
+        new(output, error, json, dataRoot, input ?? TextReader.Null);
 
     private static int RunWithContext(
         TextWriter output,
@@ -393,8 +412,13 @@ public static class CommandLine
         writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
         writer.WriteLine("              [--state-root-a <目录>] [--state-root-b <目录>]  该侧数据目录（回收区落点，须与 root 同卷）");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭，写进任务定义）");
+        writer.WriteLine("              [--credential <共享路径>]  用凭据管理器里的凭据访问远端（只存目标名，不存密钥）");
         writer.WriteLine("  task list");
         writer.WriteLine("  task remove --task-id <id>");
+        writer.WriteLine("  credential set --endpoint <共享路径> --user <用户名> --password-stdin");
+        writer.WriteLine("              密钥只从标准输入读（读一行）；存进 Windows 凭据管理器，不进配置与日志");
+        writer.WriteLine("  credential list");
+        writer.WriteLine("  credential remove --endpoint <共享路径>");
         writer.WriteLine("  journal     --task-id <id> --compact [--if-larger-than 64MB] [--side a|b]");
         writer.WriteLine("              压缩 journal（丢弃已完成操作的过程记录；--if-larger-than 是使用者的跳过条件，");
         writer.WriteLine("              不是自动阈值：低于它就不压。--side 压该侧端点数据目录下那一份，未配置退 3）");

@@ -17,7 +17,8 @@
   T1.13 Host CLI 完整化），G1 六条全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
 - 阶段 2 **进行中**：T2.1（能力 → 行为判定表）✅ §29；T2.3 ✅ 全部落地（退避 + 可用性状态机 §30、
   引擎外层退避重试 §31、恢复后补偿对账 §32；只剩真机标定）；T2.2 三条语义 ✅ §36（不可写诊断、映射盘 ≡ UNC、
-  端点不可达退出码矩阵；**凭据部分尚未做**）；T2.4 ✅（租约实现 §42/§46、真机验收与「双持有」缺陷修复 §51、
+  端点不可达退出码矩阵）+ **凭据 ✅ §54 / §61**（凭据管理器存取 + `credential set|list|remove` CLI 接线
+  + 1326/86/1219 诊断；真机换账号端到端待用户用自己的账号验一次）；T2.4 ✅（租约实现 §42/§46、真机验收与「双持有」缺陷修复 §51、
   接进 `SyncEngine` §52，**Host 侧开关与真心跳待做**）；T2.6 🟡（判定/配置持久化/可复核报告/status 下次到期已落
   §38–§40、§43–§44，**后台定时与空闲时段审计待做**）；T2.5 / T2.7 🟡（要真机）。
   **T2.7 真机验收矩阵已跑（§59）**：NAS→本地 / 本地→NAS 逐字节一致、断线恢复（退出码 6、0.093 s、零删除）、
@@ -30,10 +31,10 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **954 项**（924 passed、30 SMB skipped、0 failed；
-  设上真机 SMB 则 **953 通过 / 1 跳过 / 0 失败**）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **982 项**（设上真机 SMB 则 **981 通过 / 1 跳过 / 0 失败**；
+  1 跳过 = 权限撤销待管理员配合；不设 SMB 时部分 SMB 用例跳过）；Architecture Gate 全通过。
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
-  T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2。）
+  T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28。）
 - **真实 NAS 已恢复可达**（`\\192.168.1.101\filesync`）：`endpoint` 探测成功，设上 `FILESYNC_PROBE_SMB_ROOT` 后
   **925 项全跑全绿，12 项 SMB 门禁不再跳过**（见 §57）。
   坑：在 Git Bash 里设这个环境变量必须写**四个**反斜杠，否则被折成单反斜杠、路径变 `E:\192...`，
@@ -42,13 +43,12 @@
 ## 2. 断点（2026-12-15）
 
 一句话：**阶段 1 已出闸；阶段 2/3 剩下的真机项现在都能做了**（**NAS 已恢复可达**，§57）。
-下一步：**T2.2 凭据端到端与过期诊断**（Card D）；
+下一步：**T2.2 凭据已收口（§61）** —— `credential set|list|remove` 接线 + 诊断上了；
 **T2.7 验收矩阵已跑完三类**（§59，权限撤销待管理员配合）；
-**X2 断联标定已做**（§60：真实错误码 3 / 67、恢复耗时、退避序列 5/10/20/40 与设计一致；
-顺带修掉一处「根目录失败没被归成端点不可用」的分类缺口）；
+**X2 断联标定已做**（§60）；
 还剩 **monitor 的断线可观测性**（§60.4：断线期间监控报告完全静默 —— **需要产品拍板**）。
 不需要 NAS 的还有 monitor 服务化、T4.2 UI 窗口骨架。
-T3.3 SMB Change Notification **已做**（§58：实现 + 能力探测 + 接线 + 真机验收；NAS 支持通知且支持递归）。
+T3.3 SMB Change Notification **已做**（§58）。
 T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 （并行会话同期还推进了：T3.3 契约面冻结、T2.5 首刀、10 个项目的 README、T4.1 IPC 服务端与 Host 真分页。）
 
@@ -65,10 +65,10 @@ T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 
 - **阶段 3**：T3.4 剩余（monitor 服务化）；T3.2 USN 增量是**可选加速器**（有管理员会话才做）；
   T3.5 剩余（USN Journal 重建那一路，随 T3.2 一起变成可选）。
-- **阶段 2**：T2.2 凭据（Credential Manager 已落 §54，**CLI 接线与过期诊断待做**）、
+- **阶段 2**：T2.2 凭据（已落 §54 + §61；**真机换账号端到端待用户用自己的账号验一次**）、
   T2.5 双客户端竞争（F16 已钉，多机矩阵待做）、T2.7 NAS 验收矩阵（**三类已过**（§59），
   **权限撤销待管理员在 fnOS 界面配合**——客户端改 ACL 在这台 NAS 上不生效）、
-  T2.4 的 Host 开关与租约真心跳、租约的跨机/时钟漂移（X4）。
+  T2.4 的 Host 开关与租约真心跳、T2.5 的跨机/时钟漂移（X4）。
   **X2 断联标定已做**（§60；真·TCP 断链仍需管理员会话补做）。
 - **阶段 4/5**：T4.1–T4.6（IPC、UI、排除规则、UI 内存验收）、T5.1–T5.5（内存达标、24h 长稳、兼容性矩阵、打包发布、用户文档）。
 - **界面类**：回收区/隔离区的查看·定位·还原界面属阶段 4；排除规则过滤属 T4.5（当前 `task add --exclude` 直接拒绝，退出码 2）。
@@ -2040,3 +2040,71 @@ NAS 侧端点不可用 → 退出码 6 + 零删除 + 可区分诊断（§59.1 �
   基线 952 → 本刀 **+2**（端点分类 1 + 真机分类 1）。
 - 随机模型：`FILESYNC_MODEL_SEEDS=$(seq -s, 1 40)` → **40/40 通过**。
 - `dotnet format --verify-no-changes --no-restore`：**干净**。
+
+---
+
+## 61. 2026-12-16：T2.2 第二刀 —— 凭据 CLI 接线与过期诊断（夜间 t3g 开工，t34 接手补完）
+
+> 背景：这张卡（Card D）由右侧 `t3g`（minimax/MiniMax-M3）开工，写到一半撞 429 限额（Token Plan 2056）停住，
+> 留下 10 个已改 + 2 个新文件未提交。`t34` 接班把测试/文档/门禁补完并提交（**未丢半成品**）。
+
+### 61.1 做了什么
+
+**t3g 写的代码**（直接使用，未推翻）：
+
+- `credential set|list|remove` 子命令（`src/FileSync.Host/Commands/CredentialCommand.cs`）：
+  密钥**只从标准输入读**（`--password-stdin`，读一行），永不接受命令行参数（会进进程列表/shell 历史）；
+  输出（含 JSON 与错误消息）**永不含密钥**；`FileSync:\\server\share` 作为目标名存进凭据管理器。
+- `WindowsCredentialStore.List()`（`CredEnumerate`，只列 `FileSync:` 开头的目标，只回目标名 + 用户名）。
+- `SmbCredentialConnector`（160 行）：`WNetAddConnection2` + `CONNECT_TEMPORARY`（会话只在本登录会话内有效、
+  不写进用户配置）；不抛异常、返回 `SmbConnectResult`；Win32 1326 / 86 → 凭据无效或已过期；
+  1219（已有会话）单独一类；85 / 53 / 64 各有文案。
+- 接线：`task add --credential <共享路径>` 只落**目标名**（`TaskDefinition.CredentialTarget`）；
+  `EndpointFactory.Create` → `WindowsFileSystemEndpoint.CreateProbed(credentialTarget)`
+  **先建会话再探测**（顺序反了就是用当前登录用户的身份去探测，报出来的错指不到真因）；
+  凭据缺失/不对/会话冲突一律 `EndpointException` → **退出码 6**（环境问题，不是配置错）。
+
+**t34 补完的**：
+
+1. `task add` / `task list` 的 JSON 增 `credential` 字段（add 的文本输出也加一行）—— 配置了要看得见。
+2. `credential remove` 不存在的目标：存储层 `Delete` 是幂等的（不存在也算成功），CLI 先 `TryRead`，
+   不存在报 **3**——区分「真的删了」与「压根没这条凭据（目标写错）」。
+3. `SmbCredentialConnector.DescribeFailure(error, remote, user)` 公开成**纯函数** + 6 个码各一条文案测试
+   （真机上 1326 复现不了：同一台 NAS 已有会话时必先撞 1219）。
+4. 新增 `tests/FileSync.Tests/CredentialCliTests.cs`（28 项）：用法/不安全输入（`--password` 未知选项·不回显）、
+   真凭据管理器往返（set → list → remove，输出/JSON/错误均不含密钥）、`task add --credential` 只落目标名
+   （`tasks.json` 里无 password/secret 字样）、凭据缺失 → `sync` 退出码 6 且指路 `credential set`、
+   本地根带凭据被拒、失败分类、真机错密码诊断（`[SmbFact]`）。
+5. **顺手修了两个测试侧 flake**（门禁压测抓到的，都在别人新写的用例里）：
+   - `DirtyFlag.ReadAsync` 在原子替换窗口里读不到文件时会保守返回 `Dirty=true / Generation=0 / Reason=不可读`；
+     三处 `WaitForDirtyAsync` 把它当成「已经置脏」→ 随后 `Assert Reason 含「变化提示」` 假红。
+     改成要求 `Generation > 0`（真的落盘的脏）。三个 helper：`ChangeMonitorTests`、`F13EventLossConvergenceTests`、
+     `SmbChangeNotificationSourceTests`。
+   - `SmbChangeNotificationSourceTests.改名…`：这台 NAS（fnOS SMB 3.0.2）对改名的**新名**有时报 Renamed、
+     有时报 ADDED（随后一条 Changed），原断言只认 Renamed 会偶发红 30 s。改成「旧名 Deleted + 新名 Renamed **或** Created」，
+     两种口径都是提示、产物语义等价（提示只置脏）；但「两边都要提示」这条不变。
+   - 凭据相关两个测试类加 `[Collection("CredentialStore")]` 串行（避免并发写凭据管理器互相踩）。
+
+### 61.2 真机观察
+
+- 同一台 NAS 已有会话时，用另一个用户名 `WNetAddConnection2` 必得 **Win32 1219**（不是 1326）——
+  诊断已单列一类，并告诉人「先断开既有会话，或改用既有会话的凭据」。
+- 真机错密码用例（`[SmbFact]`）如实断言上面任一种诊断，并断言消息里**不含密钥**。
+
+### 61.3 门禁
+
+- Build：**0 错误 / 0 警告**；`dotnet format --verify-no-changes --no-restore` exit 0。
+- Test（带真机 `FILESYNC_PROBE_SMB_ROOT`）：**982 项 = 981 通过 / 1 跳过 / 0 失败**
+  （1 跳过 = 权限撤销待管理员配合；基线 954 → 本刀 **+28**）。
+- 压测：连续 8 轮全量，**7 绿 + 1 红**；那一红是**基线既有** flake
+  `MemoryAcceptanceToolTests.采样器_连续采样中峰值守卫恒成立_来自单次快照`
+  （「第 132 次采样：峰值 < 当前」——Card M §5 已改为单次快照仍偶发），**属另一张卡，本刀未动**。
+
+### 61.4 没做 / 未验证
+
+- **真机「写入正确凭据 → 用该账号同步成功」端到端未做**：手上没有这块 NAS 第二个账号的密码。
+  命令已就绪：`credential set --endpoint \\192.168.1.101\filesync --user <账号> --password-stdin`，
+  再 `task add … --credential \\192.168.1.101\filesync`；由用户用自己的账号跑一次即闭环。
+- **1326 / 86 在真机未复现**（被 1219 挡在前面）：分类与文案由纯函数测试钉。
+- `MemoryAcceptanceToolTests` 的基线 flake 未修（不属本卡，也不改测量口径）。
+- 未 push；未动 `docs/` 下任何规范（只改了 `docs/任务计划.md` 的 T2.2 状态格 + 新增本 WORKLOG 章节）。

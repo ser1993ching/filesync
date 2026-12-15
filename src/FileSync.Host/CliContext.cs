@@ -8,6 +8,12 @@ namespace FileSync.Host;
 public sealed class CliContext
 {
     public CliContext(TextWriter output, TextWriter error, bool json, string dataRoot)
+        : this(output, error, json, dataRoot, TextReader.Null)
+    {
+    }
+
+    /// <summary>构造 CLI 上下文（带输入流，供 <c>credential set</c> 从标准输入读密钥）。</summary>
+    public CliContext(TextWriter output, TextWriter error, bool json, string dataRoot, TextReader input)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(error);
@@ -17,8 +23,12 @@ public sealed class CliContext
         Error = error;
         Json = json;
         DataRoot = Path.GetFullPath(dataRoot);
+        Input = input ?? TextReader.Null;
         Store = new TaskStore(DataRoot);
     }
+
+    /// <summary>标准输入（<c>credential set</c> 从这里读密钥；默认是空输入）。</summary>
+    public TextReader Input { get; }
 
     /// <summary>标准输出。</summary>
     public TextWriter Output { get; }
@@ -53,14 +63,18 @@ public static class EndpointFactory
     /// 所以只在真正要跑任务时才探测；<c>task add</c> 只校验路径，不探测、不写用户目录。
     /// </summary>
     /// <exception cref="EndpointException">端点不可用（路径不可达、权限不足等）。</exception>
-    public static IFileSystemEndpoint Create(string root, string stateRoot)
+    public static IFileSystemEndpoint Create(string root, string stateRoot, string? credentialTarget = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(root);
         ArgumentException.ThrowIfNullOrEmpty(stateRoot);
 
         try
         {
-            return WindowsFileSystemEndpoint.CreateProbed(root, resolveFileIds: false, stateRootPath: stateRoot);
+            return WindowsFileSystemEndpoint.CreateProbed(
+                root,
+                resolveFileIds: false,
+                stateRootPath: stateRoot,
+                credentialTarget: credentialTarget);
         }
         catch (Exception ex) when (ex is IOException
                                       or UnauthorizedAccessException

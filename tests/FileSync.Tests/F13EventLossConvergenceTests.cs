@@ -292,7 +292,8 @@ public sealed class F13EventLossConvergenceTests : IDisposable
         {
             var state = await DirtyFlag.ReadAsync(_workspace.Layout.MonitorStatePath, ct).ConfigureAwait(false);
 
-            if (state is { Dirty: true })
+            // Generation > 0：排除「原子替换期间读不出来」的保守回退（Dirty=true / Generation=0）。
+            if (state is { Dirty: true, Generation: > 0 })
             {
                 return;
             }

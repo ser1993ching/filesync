@@ -115,7 +115,7 @@ public sealed class SmbChangeNotificationSourceTests : IDisposable
     }
 
     [SmbFact]
-    public async Task 改名_旧名算删除_新名算改名()
+    public async Task 改名_旧名算删除_新名出现_两种服务端口径都接住()
     {
         var file = Path.Combine(NasRoot, "old.txt");
         var renamed = Path.Combine(NasRoot, "new.txt");
@@ -127,19 +127,25 @@ public sealed class SmbChangeNotificationSourceTests : IDisposable
 
         File.Move(file, renamed);
 
-        // 改名必须**两边都给**：旧名消失（Deleted）与新名出现（Renamed），
-        // 与 FSW 源同一口径，否则上层会把改名当成「一个文件没了」。
+        // 改名必须**两边都给**：旧名消失（Deleted）与新名出现，
+        // 否则上层会把改名当成「一个文件没了」。
+        //
+        // 新名那一边，这台 NAS（fnOS，SMB 3.0.2）实测**不是每次都报 RENAMED_NEW**：
+        // 有时报 Renamed，有时报 ADDED（随后一条 Changed）—— 两者都是「新名出现了」的提示。
+        // 提示只用来置脏，两种口径产物语义完全等价，所以这里两种都接住；
+        // 但旧名 Deleted + 新名有提示这两件事必须同时成立（不能只给一边）。
         //
         // 注意：必须**收齐一批**再断言，不能「等到匹配为止就丢掉其余的」——
-        // 服务端把 RENAMED_OLD / RENAMED_NEW 放在同一批里，
-        // 边等边丢会把 RENAMED_NEW 丢掉（这正是本用例最初偶发红的原因）。
+        // 边等边丢会把同一批里的其它提示丢掉（这正是本用例最初偶发红的原因）。
         var hints = await CollectAsync(
             source,
-            h => h.Any(x => x.Kind == ChangeHintKind.Deleted)
-                && h.Any(x => x.Kind == ChangeHintKind.Renamed));
+            h => h.Any(x => x.Kind == ChangeHintKind.Deleted && x.Path.Value == "old.txt")
+                && h.Any(x => x.Path.Value == "new.txt" && x.Kind is ChangeHintKind.Renamed or ChangeHintKind.Created));
 
         Assert.Contains(hints, hint => hint.Kind == ChangeHintKind.Deleted && hint.Path.Value == "old.txt");
-        Assert.Contains(hints, hint => hint.Kind == ChangeHintKind.Renamed && hint.Path.Value == "new.txt");
+        Assert.Contains(
+            hints,
+            hint => hint.Path.Value == "new.txt" && hint.Kind is ChangeHintKind.Renamed or ChangeHintKind.Created);
     }
 
     [SmbFact]
@@ -367,7 +373,10 @@ public sealed class SmbChangeNotificationSourceTests : IDisposable
         {
             var state = await DirtyFlag.ReadAsync(flagPath, ct);
 
-            if (state is { Dirty: true })
+            // Generation > 0：排除掉「文件正在被原子替换、这次没读出来」的保守回退
+            // （ReadAsync 读不出来时返回 Dirty=true / Generation=0 / Reason=不可读）。
+            // 那是瞬态，等下次轮询就行 —— 否则会把回退当成真正的置脏，Assert Reason 假红。
+            if (state is { Dirty: true, Generation: > 0 })
             {
                 return state;
             }

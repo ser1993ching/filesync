@@ -86,6 +86,16 @@ public sealed record CredentialReadResult
     public bool Success => Status == CredentialStoreStatus.Ok;
 }
 
+/// <summary>凭据的列表条目（**不含密钥**）。</summary>
+public sealed record CredentialSummary
+{
+    /// <summary>凭据管理器里的目标名（形如 <c>FileSync:\\server\share</c>）。</summary>
+    public required string Target { get; init; }
+
+    /// <summary>用户名。</summary>
+    public required string UserName { get; init; }
+}
+
 /// <summary>
 /// 用 Windows 凭据管理器存 NAS/SMB 凭据（T2.2 的「凭据」部分）。
 ///
@@ -290,6 +300,55 @@ public sealed class WindowsCredentialStore
             Win32Error = error,
             Message = Describe(status, error, context),
         };
+    }
+
+    /// <summary>
+    /// 列出本工具自己的凭据（只列 <see cref="TargetPrefix"/> 开头的目标）。
+    ///
+    /// **只返回目标名与用户名，绝不返回密钥**：列表是要给人看的、也常被粘进工单。
+    /// </summary>
+    public IReadOnlyList<CredentialSummary> List()
+    {
+        var summaries = new List<CredentialSummary>();
+
+        if (!CredentialNative.CredEnumerate(null, 0, out var count, out var buffer))
+        {
+            return summaries;
+        }
+
+        try
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var pointer = Marshal.ReadIntPtr(buffer, i * IntPtr.Size);
+                if (pointer == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                var credential = Marshal.PtrToStructure<CredentialNative.CredentialW>(pointer);
+                var target = Marshal.PtrToStringUni(credential.TargetName);
+
+                if (target is null || !target.StartsWith(TargetPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                summaries.Add(new CredentialSummary
+                {
+                    Target = target,
+                    UserName = Marshal.PtrToStringUni(credential.UserName) ?? string.Empty,
+                });
+            }
+        }
+        finally
+        {
+            CredentialNative.CredFree(buffer);
+        }
+
+        summaries.Sort((left, right) => string.Compare(left.Target, right.Target, StringComparison.OrdinalIgnoreCase));
+
+        return summaries;
     }
 
     private static CredentialStoreStatus Classify(int error) => error switch

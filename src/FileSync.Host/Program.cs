@@ -9,4 +9,4 @@ Console.CancelKeyPress += (_, eventArgs) =>
     cancellation.Cancel();
 };
 
-return await CommandLine.RunAsync(args, Console.Out, Console.Error, cancellation.Token);
+return await CommandLine.RunAsync(args, Console.Out, Console.Error, cancellation.Token, Console.In);

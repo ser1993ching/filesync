@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using FileSync.Abstractions.Content;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
+using FileSync.Platform.Windows.Credentials;
 using FileSync.Platform.Windows.Native;
 
 namespace FileSync.Platform.Windows.Endpoints;
@@ -48,9 +49,18 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     public static WindowsFileSystemEndpoint CreateProbed(
         string rootPath,
         bool resolveFileIds = false,
-        string? stateRootPath = null)
+        string? stateRootPath = null,
+        string? credentialTarget = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(rootPath);
+
+        // 凭据：**先**建立 SMB 会话，再探测。
+        // 顺序反了的话，探测用的就是当前登录用户的身份 —— 于是「配了凭据却不生效」，
+        // 而且报出来的错是「拒绝访问」，完全指不到真因。
+        if (!string.IsNullOrEmpty(credentialTarget))
+        {
+            ConnectWithCredential(rootPath, credentialTarget);
+        }
 
         var probe = new EndpointCapabilityProbe(rootPath);
         var report = probe.Probe();
@@ -64,6 +74,54 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
 
         return new WindowsFileSystemEndpoint(descriptor, resolveFileIds);
+    }
+
+    /// <summary>
+    /// 用凭据管理器里的凭据为远端共享建立 SMB 会话。
+    ///
+    /// 失败一律抛 <see cref="EndpointException"/>（端点不可用）：
+    /// 「凭据不存在 / 凭据不对 / 已有会话」都是**环境问题**，不是配置写错，
+    /// 所以走退出码 6（等环境恢复后重试）而不是 3。
+    /// </summary>
+    private static void ConnectWithCredential(string rootPath, string credentialTarget)
+    {
+        if (!WindowsPathIdentity.IsRemote(rootPath))
+        {
+            throw new EndpointException(
+                EndpointErrorKind.AccessDenied,
+                $"端点不可用：{rootPath}（凭据只对远端共享有意义；本地卷没有 SMB 会话可建立）",
+                RelativePath.Root);
+        }
+
+        if (!WindowsPathIdentity.TryGetShareRoot(rootPath, out var shareRoot, SystemNetworkDriveResolver.Instance))
+        {
+            throw new EndpointException(
+                EndpointErrorKind.AccessDenied,
+                $"端点不可用：{rootPath}（无法推出共享根，凭据无处可用）",
+                RelativePath.Root);
+        }
+
+        var read = new WindowsCredentialStore().TryRead(credentialTarget);
+
+        if (!read.Success || read.Credential is null)
+        {
+            throw new EndpointException(
+                EndpointErrorKind.EndpointUnavailable,
+                $"端点不可用：{rootPath}（没有找到凭据「{credentialTarget}」"
+                + $"（{read.Message ?? "凭据管理器里没有这条记录"}）"
+                + $"—— 请先执行 filesync credential set --endpoint {shareRoot} --user <用户名>）",
+                RelativePath.Root);
+        }
+
+        var connect = SmbCredentialConnector.Connect(shareRoot, read.Credential);
+
+        if (!connect.Connected)
+        {
+            throw new EndpointException(
+                EndpointErrorKind.AccessDenied,
+                $"端点不可用：{rootPath}（{connect.Message}）",
+                RelativePath.Root);
+        }
     }
 
     /// <summary>把能力探测报告转成端点能力档案。</summary>
