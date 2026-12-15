@@ -415,8 +415,9 @@ public static class MonitorCommand
     /// <summary>
     /// 给一侧装事件源。
     ///
-    /// 只有本地卷装 FSW：UNC/SMB 的变化通知是另一条实现（T3.3），
-    /// 这里**明确说不装**，而不是装一个大概率不工作的监视器。
+    /// 本地卷装 FSW（T3.1）；远端（SMB）装 SMB Change Notification（T3.3），
+    /// 但**只有探测定实了变化通知能力才装** —— 端点不具备该能力时，
+    /// 宁可明确说「这一侧靠周期对账覆盖」，也不装一个大概率不工作的监视器。
     /// </summary>
     private static void AddSource(
         IFileSystemEndpoint endpoint,
@@ -429,9 +430,7 @@ public static class MonitorCommand
 
         if (descriptor.Kind is not (EndpointKind.LocalNtfs or EndpointKind.LocalFileSystem))
         {
-            notes.Add(
-                $"{side.ToUpperInvariant()} 侧（{descriptor.Kind}）没有事件源："
-                + "SMB 变化提示尚未实现（T3.3），该侧靠周期对账覆盖。");
+            AddRemoteSource(descriptor, side, sources, rows, notes);
             return;
         }
 
@@ -451,6 +450,57 @@ public static class MonitorCommand
                 ["root"] = descriptor.CanonicalRootPath,
                 ["reliable"] = false,
             });
+        }
+        catch (Exception ex) when (ex is NotSupportedException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            notes.Add($"{side.ToUpperInvariant()} 侧事件源不可用：{ex.Message}（该侧靠周期对账覆盖）。");
+        }
+    }
+
+    /// <summary>
+    /// 给远端（SMB）一侧装 SMB Change Notification 事件源（T3.3）。
+    ///
+    /// 装之前必须看能力档案：<see cref="EndpointCapabilities.ChangeNotification"/>
+    /// 是探测出来的（真的改一个文件看通知能不能到），不是猜的。
+    /// 没有这个能力就明说「靠周期对账覆盖」——
+    /// 事件只是提示，少一份提示不影响正确性（周期对账兜底），
+    /// 但装一个不工作的监视器会让人以为「远端有变化就会立刻同步」。
+    /// </summary>
+    private static void AddRemoteSource(
+        EndpointDescriptor descriptor,
+        string side,
+        List<IChangeSource> sources,
+        JsonArray rows,
+        List<string> notes)
+    {
+        if (!descriptor.Capabilities.HasFlag(EndpointCapabilities.ChangeNotification))
+        {
+            notes.Add(
+                $"{side.ToUpperInvariant()} 侧（{descriptor.Kind}）没有事件源："
+                + "能力探测未取得变化通知，该侧靠周期对账覆盖。");
+            return;
+        }
+
+        try
+        {
+            var source = new SmbChangeNotificationSource(new SmbChangeNotificationSourceOptions
+            {
+                RootPath = descriptor.CanonicalRootPath,
+            });
+
+            sources.Add(source);
+
+            rows.Add(new JsonObject
+            {
+                ["side"] = side,
+                ["kind"] = "smbcn",
+                ["root"] = descriptor.CanonicalRootPath,
+                ["reliable"] = false,
+            });
+
+            notes.Add(
+                $"{side.ToUpperInvariant()} 侧使用 SMB 变化通知：仅提示，不可靠"
+                + "（服务端可能不投递、可能丢）；一致性仍靠周期对账。");
         }
         catch (Exception ex) when (ex is NotSupportedException or IOException or UnauthorizedAccessException or ArgumentException)
         {

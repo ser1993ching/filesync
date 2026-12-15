@@ -13,6 +13,8 @@ internal static class WindowsNative
     internal const uint OpenExisting = 3;
     internal const uint FileAttributeNormal = 0x80;
     internal const uint FileFlagBackupSemantics = 0x02000000;
+    internal const uint FileFlagOverlapped = 0x40000000;
+    internal const uint FileListDirectory = 0x0001;
     internal const uint FileShareRead = 0x00000001;
     internal const uint FileShareWrite = 0x00000002;
     internal const uint FileShareDelete = 0x00000004;
@@ -32,6 +34,22 @@ internal static class WindowsNative
     internal const int ErrorAccessDenied = 5;
     internal const int ErrorSharingViolation = 32;
     internal const int ErrorFileExists = 80;
+
+    /// <summary>ERROR_NOTIFY_ENUM_DIR：通知缓冲区溢出（丢了一批通知，必须触发对账）。</summary>
+    internal const int ErrorNotifyEnumDir = 234;
+
+    /// <summary>ERROR_IO_INCOMPLETE：重叠 I/O 尚未完成。</summary>
+    internal const int ErrorIoIncomplete = 996;
+
+    /// <summary>ERROR_OPERATION_ABORTED：重叠 I/O 被取消（停止监视时）。</summary>
+    internal const int ErrorOperationAborted = 995;
+
+    // ---- 变化通知的过滤位（ReadDirectoryChangesW 的 dwNotifyFilter）----
+    internal const uint FileNotifyChangeFileName = 0x00000001;
+    internal const uint FileNotifyChangeDirName = 0x00000002;
+    internal const uint FileNotifyChangeSize = 0x00000008;
+    internal const uint FileNotifyChangeLastWrite = 0x00000010;
+    internal const uint FileNotifyChangeCreation = 0x00000040;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct FileTime
@@ -53,6 +71,24 @@ internal static class WindowsNative
         public uint NumberOfLinks;
         public uint FileIndexHigh;
         public uint FileIndexLow;
+    }
+
+    /// <summary>
+    /// Win32 <c>OVERLAPPED</c> 结构。
+    ///
+    /// 布局必须与原生一致，否则 <c>hEvent</c> 会落在错误偏移，
+    /// 表现为「调用成功但永远等不到通知」（WORKLOG §58 实测踩过）。
+    /// 注意中间那个是**联合体**（DWORD Offset + DWORD OffsetHigh，共 8 字节），
+    /// 不是三个独立成员。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Overlapped
+    {
+        public IntPtr Internal;
+        public IntPtr InternalHigh;
+        public uint Offset;
+        public uint OffsetHigh;
+        public IntPtr Event;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -111,6 +147,32 @@ internal static class WindowsNative
         uint outBufferSize,
         out uint bytesReturned,
         IntPtr overlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool ReadDirectoryChangesW(
+        SafeFileHandle directory,
+        IntPtr buffer,
+        int bufferLength,
+        [MarshalAs(UnmanagedType.Bool)] bool includeSubdirectories,
+        uint notifyFilter,
+        out uint bytesReturned,
+        ref Overlapped overlapped,
+        IntPtr completionRoutine);
+
+    /// <summary>取重叠 I/O 的结果。<paramref name="wait"/> 为 true 时阻塞等待完成。</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetOverlappedResult(
+        SafeFileHandle file,
+        ref Overlapped overlapped,
+        out uint bytesTransferred,
+        [MarshalAs(UnmanagedType.Bool)] bool wait);
+
+    /// <summary>取消句柄上挂起的 I/O（停止监视时用来唤醒等待中的线程）。</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CancelIoEx(SafeFileHandle file, IntPtr overlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

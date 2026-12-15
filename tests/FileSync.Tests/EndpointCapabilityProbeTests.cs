@@ -66,6 +66,7 @@ public class EndpointCapabilityProbeTests : IClassFixture<EndpointProbeFixture>
         Assert.Contains("长路径（> MAX_PATH）", names);
         Assert.Contains("备用数据流（ADS）", names);
         Assert.Contains("USN Journal 可用性", names);
+        Assert.Contains("变化通知（SMB Change Notification / 目录通知）", names);
     }
 
     [Fact]
@@ -151,6 +152,19 @@ public class EndpointCapabilityProbeTests : IClassFixture<EndpointProbeFixture>
     {
         // FlushFileBuffers 成功不等于服务端持久化；未取得掉电证据前不得声明 DurableFlush。
         Assert.False(_fixture.Report.Capabilities.HasFlag(EndpointCapabilities.DurableFlush));
+    }
+
+    [Fact]
+    public void Change_Notification_Is_Claimed_Only_When_A_Real_Notification_Arrived()
+    {
+        // 变化通知的结论必须来自**真的收到一条通知**，不是“应该可以”。
+        // 本机（本地卷）上目录通知一定可用，所以这里必须有证据。
+        var finding = _fixture.Report.Find("变化通知（SMB Change Notification / 目录通知）");
+
+        Assert.NotNull(finding);
+        Assert.Equal(CapabilitySupport.Supported, finding!.Support);
+        Assert.Contains("本目录变化通知=收到", finding.Evidence, StringComparison.Ordinal);
+        Assert.True(_fixture.Report.Capabilities.HasFlag(EndpointCapabilities.ChangeNotification));
     }
 
     [Fact]

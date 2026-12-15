@@ -20,14 +20,18 @@
   端点不可达退出码矩阵；**凭据部分尚未做**）；T2.4 ✅（租约实现 §42/§46、真机验收与「双持有」缺陷修复 §51、
   接进 `SyncEngine` §52，**Host 侧开关与真心跳待做**）；T2.6 🟡（判定/配置持久化/可复核报告/status 下次到期已落
   §38–§40、§43–§44，**后台定时与空闲时段审计待做**）；T2.5 / T2.7 ⬜（要真机）。
-- 阶段 3 **已开工**：T3.1 🟡、T3.4 🟡、T3.5 🟡（五刀见 §47–§50、§56）；T3.2 经实验 13 定位为
+- 阶段 3 **已开工**：T3.1 🟡、T3.3 🟡（SMB 变化通知：实现 + 能力探测 + 接线 + 真机验收，§58；
+  **NAS 支持变化通知且支持递归**，实测 SMB 3.0.2）、T3.4 🟡、T3.5 🟡（五刀见 §47–§50、§56）；
+  T3.2 经实验 13 定位为
   **有权限才启用的加速器**（非管理员读不到 USN 记录，降级走完整遍历，功能等价）；
-  T3.3（SMB CN）**NAS 已恢复可达，不再阻塞**；G3 门禁只点亮「事件队列溢出 / 事件全丢」那一半。
+  G3 门禁只点亮「事件队列溢出 / 事件全丢」那一半。
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **925 项**（913 passed、12 SMB skipped、0 failed）；Architecture Gate 全通过。
-  （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计。）
+- 最新本地门禁：Build 0 warning / 0 error；Test **947 项**（923 passed、24 SMB skipped、0 failed；
+  设上真机 SMB 则 **947/947 全跑全绿**）；Architecture Gate 全通过。
+  （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
+  T3.3 SMB CN +22。）
 - **真实 NAS 已恢复可达**（`\\192.168.1.101\filesync`）：`endpoint` 探测成功，设上 `FILESYNC_PROBE_SMB_ROOT` 后
   **925 项全跑全绿，12 项 SMB 门禁不再跳过**（见 §57）。
   坑：在 Git Bash 里设这个环境变量必须写**四个**反斜杠，否则被折成单反斜杠、路径变 `E:\192...`，
@@ -36,8 +40,9 @@
 ## 2. 断点（2026-12-15）
 
 一句话：**阶段 1 已出闸；阶段 2/3 剩下的真机项现在都能做了**（**NAS 已恢复可达**，§57）。
-下一步优先做真机：**T3.3 SMB Change Notification**（契约已冻结，最先）、T2.7 验收矩阵、X2 断联标定、
-T2.2 凭据端到端与过期诊断；不需要 NAS 的还有 monitor 服务化、T4.2 UI 窗口骨架。
+下一步优先做真机：**T2.7 NAS 验收矩阵**、**X2 断联标定**、T2.2 凭据端到端与过期诊断；
+不需要 NAS 的还有 monitor 服务化、T4.2 UI 窗口骨架。
+T3.3 SMB Change Notification **已做**（§58：实现 + 能力探测 + 接线 + 真机验收；NAS 支持通知且支持递归）。
 T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 （并行会话同期还推进了：T3.3 契约面冻结、T2.5 首刀、10 个项目的 README、T4.1 IPC 服务端与 Host 真分页。）
 
@@ -48,12 +53,11 @@ T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 | 阶段 1 | T1.4 目录判定/创建事务、T1.5 回收区与仅空目录回收、T1.6 七行恢复判定表、T1.7 孤儿清理与隔离区、T1.8 扫描 checkpoint、T1.9 本地端到端、T1.10 随机模型、T1.11 故障注入矩阵、T1.12 低内存验收（差距经产品负责人签署接受）、T1.13 Host CLI 完整化、G1 收口 | §16–§28 |
 | 迁移 | .NET 8 → .NET 11（SDK 钉 11.0.101 + 跨版本状态兼容用例） | §23 |
 | 阶段 2 | T2.1 能力判定表、T2.3 三刀、逐侧删除策略、真实 NAS 接入、端点级数据目录、T2.2 三条语义、Card D、T2.6 四刀、journal 压缩两刀、租约四刀、用户文档首刀 | §29–§46 |
-| 阶段 3 | 第一刀 FSW 事件源 + 置脏强制全量；第二刀 Host `monitor` 命令；第三刀 F13 丢事件收敛验收；第四刀 NAS 断开韧性（跨轮退避 + 退出码 6 + 修 CLI 崩溃）；第五刀 伪删除防线验收（「链路恢复但数据没回来」）+ monitor 退出码第三档 | §47–§50、§56 |
+| 阶段 3 | 第一刀 FSW 事件源 + 置脏强制全量；第二刀 Host `monitor` 命令；第三刀 F13 丢事件收敛验收；第四刀 NAS 断开韧性（跨轮退避 + 退出码 6 + 修 CLI 崩溃）；第五刀 伪删除防线验收（「链路恢复但数据没回来」）+ monitor 退出码第三档；**第六刀 SMB Change Notification**（远端变化提示源 + 能力探测 + `monitor` 接线 + 真机验收） | §47–§50、§56、§58 |
 
 未完成清单：
 
-- **阶段 3**：T3.3 SMB Change Notification（**契约面已冻结**，NAS 已回，**现在可做**）、
-  T3.4 剩余（monitor 服务化）；T3.2 USN 增量是**可选加速器**（有管理员会话才做）；
+- **阶段 3**：T3.4 剩余（monitor 服务化）；T3.2 USN 增量是**可选加速器**（有管理员会话才做）；
   T3.5 剩余（USN Journal 重建那一路，随 T3.2 一起变成可选）。
 - **阶段 2**：T2.2 凭据（Credential Manager 已落 §54，**CLI 接线与过期诊断待做**）、
   T2.5 双客户端竞争（F16 已钉，多机矩阵待做）、T2.7 NAS 验收矩阵（**NAS 已回，可做**）、
@@ -1765,3 +1769,109 @@ X1「分不清权限不足与卷不支持」→ 已答：**是权限不足**。�
 - **T4.1 IPC 的两笔提交**（`d5c6d46`、`1c801d1`，已 merge 进 main）仍没有对应的 WORKLOG 章节，
   `docs/任务计划.md` 的 T4.1 状态格也还是 ⬜ —— 留给后续会话补账。
 - 未跑 `dotnet format --verify-no-changes`（本刀只动 Markdown）。
+
+## 58. 2026-12-15：T3.3 SMB Change Notification —— 远端变化进监控层（真机）
+
+> 阶段 3 的第二刀：**远端（NAS/UNC）目录的变化以「提示」的形式进入监控层**。
+> 契约面（`src/FileSync.Abstractions/**`）**一字节没动**（冻结于 `2e478f9`），
+> 本刀只加实现、能力探测与接线。完整实测见
+> `docs/experiments/14-smb-change-notification-真机验收.md`。
+
+### 58.1 结论：NAS 支持变化通知，且支持递归
+
+| 问题 | 答案 | 证据 |
+|---|---|---|
+| NAS 支持变化通知吗？ | **支持** | 增/改/删/改名全部送达（8 次改名、5 次删除，模式完全一致） |
+| 覆盖子目录吗？ | **支持递归**（`bWatchSubtree=TRUE`，路径相对被监视根） | 三种监视根（共享根 / 共享根下的子目录）都收到子目录里的变化 |
+| 一批通知里的多条提示会丢吗？ | **不会** | 30 次改名 → 90 条提示，队列丢弃 0（连跑 4 轮） |
+| SMB 版本 | **SMB 3.0.2** | 协议层 SMB2 NEGOTIATE（`Get-SmbConnection` 要管理员，本会话不是） |
+
+NAS 是 **飞牛 fnOS**（Web 管理界面 `:5666`，`<title>飞牛 fnOS</title>`），
+共享根 `\192.168.1.101\filesync`，UNC 挂载，客户端凭据为当前登录用户。
+**固件版本没取到**（Web UI 需登录）→ 留给 T2.7 补。
+
+### 58.2 做了什么
+
+- `src/FileSync.Platform.Windows/Monitoring/SmbChangeNotificationSource.cs`：
+  `IChangeSource` 实现（远端专用；本地卷明确拒绝并指向 FSW 源 T3.1）。
+- `src/FileSync.Platform.Windows/Monitoring/DirectoryChangeWatcher.cs`：
+  底层 `ReadDirectoryChangesW` 循环（**内部类**，不外泄原生细节）。
+- `src/FileSync.Platform.Windows/Monitoring/SmbChangeNotificationParser.cs`：
+  通知缓冲解析（**纯函数**，8 条单测逐条钉死）。
+- `EndpointCapabilityProbe` 新增探测项「变化通知（SMB Change Notification / 目录通知）」：
+  **真的挂监视 → 真的改文件 → 看通知到不到**，才置 `EndpointCapabilities.ChangeNotification`。
+- `MonitorCommand` 接线：本地继续 FSW；远端且能力成立时装 SMB CN 源，
+  并在 notes 里写明「仅提示，不可靠」；能力不成立就明说「该侧靠周期对账覆盖」。
+
+### 58.3 契约语义照办：Overflow ≠ SourceLost
+
+| 情况 | 提示 | `RequiresReconcile` |
+|---|---|---|
+| 内核通知缓冲溢出（234）/ 提示队列满 | `Overflow` | true |
+| 目录打不开 / 监视中断 | `SourceLost` | true |
+| 重连成功（「断线期间可能漏了」） | `Overflow` | true |
+
+把 SourceLost 报成 Overflow 会造成「还在监听、只是偶尔丢一点」的错觉 —— 契约里写死了不许。
+`IsReliable` 恒为 `false`；`Deleted` 提示的 `RequiresReconcile` 为 **false**
+（监控层不产生删除结论：「某个文件没了」只能由完整扫描得出）。
+
+### 58.4 踩过的坑（本刀最值钱的部分）
+
+1. **`OVERLAPPED` 布局写错** → 「调用成功但事件永远不响」。中间那个成员是**联合体**
+   （`DWORD Offset` + `DWORD OffsetHigh`，共 8 字节），按三个独立成员写会让 `hEvent` 落到错误偏移。
+2. **没跑本地对照组，结论差点写反**：第一版探针报「远端不递归」，
+   加上本地对照组后发现**本地也超时** —— 探针自己坏了（坑 1 + 坑 3）。修正后真相反过来：**这台 NAS 支持递归**。
+   → **「某台机器不支持 X」的结论，必须先有「在已知支持 X 的机器上也失败」的对照组。**
+3. **`ReadDirectoryChangesW` 是一次性的**：收到一批后必须重新武装，否则静默丢事件。
+4. **不能用 `GetLastError` 判断是否挂起**：实测 .NET 下拿到的是 **0** 而不是 `ERROR_IO_PENDING`。
+   可靠做法：`GetOverlappedResult(wait:false)` → `ERROR_IO_INCOMPLETE` 才等事件；
+   **先取结果再复位事件**（顺序反了会永远醒不过来）。
+5. **启动竞态**：`StartAsync` 只起线程就返回 → 调用方紧接着改的文件**必然**被漏。
+   修法：挂上（或已确定失败）才返回。副作用：真机用例从 34 s 降到 1 s。
+6. **消费侧「等到匹配就丢其余」**：提示是流，同一批里的 `RENAMED_NEW` 被消费掉但丢弃 → 偶发红。
+   真机压力测试证明实现不丢（30/30），问题在消费方式；测试改成「收齐一批再断言」。
+
+### 58.5 门禁
+
+- Build：**0 错误 / 0 警告**（11 projects）。
+- Test：**947 项 = 947 通过 / 0 跳过 / 0 失败**（设上真机 `FILESYNC_PROBE_SMB_ROOT`）；
+  不设该变量时 **947 = 923 通过 / 24 跳过 / 0 失败**（基线 12 项 SMB 跳过 + 本刀新增 12 项）。
+  基线 925 → 本刀 **+22** 项（解析器 8 + 真机源 11 + 接线 1 + 能力位断言 2）。
+- 随机模型：`FILESYNC_MODEL_SEEDS=$(seq -s, 1 40)` → **40/40 通过**。
+- `dotnet format --verify-no-changes --no-restore`：**干净**。
+
+### 58.6 复跑发现：仓库基线本身有偶发红测试（与本刀无关）
+
+同一台机器、同一 NAS、同一命令，各跑 3 轮：
+
+| 树 | 第 1 轮 | 第 2 轮 | 第 3 轮 |
+|---|---|---|---|
+| 基线 `5bc1723` | `ChangeMonitorTests.溢出提示单独计数…` 红 | `MemoryAcceptanceToolTests.采样器_连续采样中峰值守卫恒成立…` 红 | 全绿 925/925 |
+| 本刀 | `MemoryAcceptanceToolTests.…` 红 | 全绿 947/947 | `MemoryAcceptanceToolTests.…` 红 |
+
+即基线 3 轮里 2 轮各红一个**不同**的测试（既有测试自带「1/15 轮会红」的注释）。
+本刀**没有让偶发红变多**，但也**没有去修**它 —— 那是另一张卡的事，本刀不碰既有断言。
+
+### 58.7 并行分支提醒（合并前必读）
+
+本刀进行中时发现**另一个 worktree**（`E:/code/filesync-wt-t33`，分支 `task/t33-smb-cn`，commit `e9d9ea0`）
+也实现了 T3.3 SMB 变化提示，**设计不同**：
+
+| 维度 | 本刀（`main`） | 并行分支 `task/t33-smb-cn` |
+|---|---|---|
+| 文件布局 | `DirectoryChangeWatcher` + `SmbChangeNotificationParser` + `SmbChangeNotificationSource` | `SmbChangeNotificationSource` + `ChangeSourceErrorRules`（错误分流提成可穷举纯函数） |
+| 未分类错误 | 监视中断 → `SourceLost` → 退避重连；重连成功 → `Overflow`（「可能漏了」） | **宽限期**启发式：先报 `Overflow`，窗口内仍无事件才改判 `SourceLost`（针对「监视根被删」时报 `Win32Exception` 且 `HResult=0x80004005`、**无 Win32 错误码**的歧义情形） |
+| 改动面 | 只加新文件 + 探测 + `monitor` 接线 | 还改了 `FileSystemWatcherChangeSource`（本地 FSW 源也补 `SourceLost` 语义） |
+
+**两者 `SmbChangeNotificationSource.cs` 同名不同内容 → 必然冲突**，必须由监督者取舍后再合，
+不要试图自动合并。本刀**没有**动 `FileSystemWatcherChangeSource`（那是 T3.1 的既有实现，
+「本地 FSW 源是否也该区分 Overflow / SourceLost」是个**独立**的问题，建议单开一刀）。
+
+### 58.8 本刀没做 / 待办
+
+- **固件版本**未取到（需 Web 管理账号）→ T2.7 补。
+- **跨客户端通知**未验证：另一端是同机另一进程；服务端通知本就是服务端生成的，但「另一台 PC 改 NAS 也会通知」缺跨机证据。
+- **缓冲区溢出（234）没有真机复现**（64 KB 缓冲打不满）→ 只有单测证据。
+- **断线恢复的时序**（真实 Win32 错误码、恢复耗时、「错误码先变、数据后回来」）→ Card C（X2 断联标定）。
+- **映射盘下的提示到达**未单独跑（能力位那层已由 `MappedDriveEquivalenceTests` 验过两侧逐位相等）。
+- 没改 `docs/` 规范正文；没动 `src/FileSync.Abstractions/**`；没实现 USN。

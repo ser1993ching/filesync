@@ -108,6 +108,19 @@ public class SmbEndpointCapabilityTests : IDisposable
     }
 
     [SmbFact]
+    public void Change_Notification_Is_Claimed_Only_When_A_Real_Notification_Arrived()
+    {
+        // 变化通知是「能不能拿到提示」的能力位：置位只代表能拿到提示，不代表提示可信。
+        // 结论必须来自实测（真的改一个文件看通知能不能到）。
+        var finding = _report.Find("变化通知（SMB Change Notification / 目录通知）");
+
+        Assert.NotNull(finding);
+        Assert.Equal(CapabilitySupport.Supported, finding!.Support);
+        Assert.Contains("本目录变化通知=收到", finding.Evidence, StringComparison.Ordinal);
+        Assert.True(_report.Capabilities.HasFlag(EndpointCapabilities.ChangeNotification));
+    }
+
+    [SmbFact]
     public void Probe_Leaves_No_Residue_In_Share()
     {
         var leftovers = Directory.GetDirectories(_report.ProbeRoot, "filesync-probe-*");

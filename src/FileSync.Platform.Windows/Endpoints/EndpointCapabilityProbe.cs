@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using FileSync.Abstractions.Endpoints;
+using FileSync.Platform.Windows.Monitoring;
 using FileSync.Platform.Windows.Native;
 using Microsoft.Win32.SafeHandles;
 
@@ -98,6 +100,7 @@ public sealed class EndpointCapabilityProbe
                 ProbeLongPath,
                 ProbeAlternateDataStream,
                 ProbeUsnJournal,
+                ProbeChangeNotification,
             };
 
             foreach (var probe in probes)
@@ -207,7 +210,7 @@ public sealed class EndpointCapabilityProbe
         {
             return probe();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or Win32Exception)
         {
             return new CapabilityFinding
             {
@@ -1020,6 +1023,175 @@ public sealed class EndpointCapabilityProbe
         }
     }
 
+    // ---------------------------------------------------------------- 变化通知
+
+    /// <summary>
+    /// 变化通知能力（SMB Change Notification / 本地目录通知）。
+    ///
+    /// 探测方式：**真的去改一个文件，看通知能不能到**。
+    /// <list type="number">
+    /// <item>在探测工作目录里挂上监视；</item>
+    /// <item>在本目录建一个文件 → 应当收到通知（证明“能拿到提示”）；</item>
+    /// <item>在子目录里建一个文件 → 应当收到**带子目录前缀**的通知（证明“递归可用”）。</item>
+    /// </list>
+    ///
+    /// 为什么递归单独验：<c>bWatchSubtree</c> 对远端目录**不是协议保证**，
+    /// 有的服务端会静默忽略它 —— 那样就变成“只盯着顶层目录、看起来在监控”。
+    /// 递归不可用不降级为「不支持」：本目录的通知仍然有价值，
+    /// 但必须在证据里说清楚覆盖范围（漏掉的靠周期对账兜底）。
+    /// </summary>
+    private CapabilityFinding ProbeChangeNotification()
+    {
+        const string findingName = "变化通知（SMB Change Notification / 目录通知）";
+
+        var subDirectory = Path.Combine(_workDirectory, "cn-sub");
+        Directory.CreateDirectory(subDirectory);
+
+        const string directName = "cn-direct.txt";
+        const string deepName = "cn-deep.txt";
+
+        using var watcher = new DirectoryChangeWatcher(
+            _workDirectory,
+            includeSubdirectories: true,
+            DefaultChangeNotifyFilter,
+            ChangeNotificationBufferSize);
+
+        SafeFileHandle handle;
+        try
+        {
+            handle = watcher.OpenDirectory();
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            var error = ex is Win32Exception win32 ? win32.NativeErrorCode : 0;
+
+            return new CapabilityFinding
+            {
+                Name = findingName,
+                Support = CapabilitySupport.Unsupported,
+                Evidence = $"挂监视失败（Win32 错误 {error}）：{ex.Message}",
+                Conclusion = "本端点拿不到变化通知：只能靠周期对账触发扫描（功能等价，只是更慢）。",
+            };
+        }
+
+        var received = new List<DirectoryChangeEntry>();
+        var gate = new object();
+        var armed = new ManualResetEventSlim(false);
+
+        using var cts = new CancellationTokenSource();
+
+        var thread = new Thread(() =>
+        {
+            watcher.Watch(
+                handle,
+                cts.Token,
+                entries =>
+                {
+                    lock (gate)
+                    {
+                        received.AddRange(entries);
+                    }
+                },
+                _ => { },
+                () => armed.Set(),
+                out _);
+        })
+        {
+            IsBackground = true,
+            Name = "capability-probe-cn",
+        };
+
+        thread.Start();
+
+        try
+        {
+            // 等到监视**真的挂上**再改文件：否则那个变化必然被漏掉，
+            // 探测就会把「时序不对」误报成「服务端不支持变化通知」。
+            armed.Wait(TimeSpan.FromSeconds(ChangeNotificationTimeoutSeconds));
+
+            File.WriteAllText(Path.Combine(_workDirectory, directName), "probe");
+            File.WriteAllText(Path.Combine(subDirectory, deepName), "probe");
+
+            var deadline = DateTime.UtcNow.AddSeconds(ChangeNotificationTimeoutSeconds);
+
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (gate)
+                {
+                    if (HasDirect(received, directName) && HasDeep(received, deepName))
+                    {
+                        break;
+                    }
+                }
+
+                Thread.Sleep(50);
+            }
+        }
+        finally
+        {
+            cts.Cancel();
+            thread.Join(TimeSpan.FromSeconds(5));
+            handle.Dispose();
+        }
+
+        List<DirectoryChangeEntry> snapshot;
+        lock (gate)
+        {
+            snapshot = received.ToList();
+        }
+
+        var direct = HasDirect(snapshot, directName);
+        var deep = HasDeep(snapshot, deepName);
+
+        var evidence =
+            $"本目录变化通知={(direct ? "收到" : "未收到")}，子目录变化通知={(deep ? "收到" : "未收到")}"
+            + $"（共收到 {snapshot.Count} 条通知，探测根 {_probeRoot}）";
+
+        if (!direct)
+        {
+            return new CapabilityFinding
+            {
+                Name = findingName,
+                Support = CapabilitySupport.Unsupported,
+                Evidence = evidence,
+                Conclusion = "本端点拿不到变化通知：只能靠周期对账触发扫描（功能等价，只是更慢）。",
+            };
+        }
+
+        return new CapabilityFinding
+        {
+            Name = findingName,
+            Support = CapabilitySupport.Supported,
+            Evidence = evidence,
+            Conclusion = deep
+                ? "本端点能提供变化通知（含子目录递归）。通知只是提示：服务端可能不投递、可能合并、可能丢，"
+                    + "所以一致性一律靠周期对账与内容审计，不许用“没有通知”推断“没有变化”。"
+                : "本端点能提供变化通知，但**只覆盖被监视目录本身**（服务端不支持递归通知）。"
+                    + "子目录里的变化收不到，靠周期对账兜底；不得把“顶层没通知”当成“整棵树没变化”。",
+        };
+    }
+
+    private static bool HasDirect(List<DirectoryChangeEntry> entries, string name) =>
+        entries.Any(entry => string.Equals(entry.Name, name, StringComparison.Ordinal));
+
+    private static bool HasDeep(List<DirectoryChangeEntry> entries, string name) =>
+        entries.Any(entry => entry.Name.EndsWith(name, StringComparison.Ordinal)
+            && entry.Name.Contains('\\', StringComparison.Ordinal));
+
+    /// <summary>变化通知探测的超时（秒）。服务端不支持时会等满这个时间。</summary>
+    private const int ChangeNotificationTimeoutSeconds = 5;
+
+    /// <summary>变化通知的内核缓冲大小（字节）。</summary>
+    private const int ChangeNotificationBufferSize = 64 * 1024;
+
+    /// <summary>变化通知的过滤位：文件名、目录名、大小、最后写入时间、创建时间。</summary>
+    private const uint DefaultChangeNotifyFilter =
+        WindowsNative.FileNotifyChangeFileName
+        | WindowsNative.FileNotifyChangeDirName
+        | WindowsNative.FileNotifyChangeSize
+        | WindowsNative.FileNotifyChangeLastWrite
+        | WindowsNative.FileNotifyChangeCreation;
+
     // ---------------------------------------------------------------- 辅助
 
     private static (ulong VolumeSerial, ulong FileIndex)? ReadFileId(string path)
@@ -1110,6 +1282,11 @@ public sealed class EndpointCapabilityProbe
         if (IsSupported(findings, "USN Journal 可用性"))
         {
             capabilities |= EndpointCapabilities.UsnJournal;
+        }
+
+        if (IsSupported(findings, "变化通知（SMB Change Notification / 目录通知）"))
+        {
+            capabilities |= EndpointCapabilities.ChangeNotification;
         }
 
         return capabilities;
