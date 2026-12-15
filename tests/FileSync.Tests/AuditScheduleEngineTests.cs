@@ -160,6 +160,46 @@ public sealed class AuditScheduleEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task 窗口外到期_推迟到下一个窗口_而不是未到期()
+    {
+        WriteFile(_rootA, "a.txt", "alpha");
+
+        // 首轮：从未审计 → 硬触发（不受窗口影响）。
+        var first = await RunAsync(WindowOptions());
+        Assert.True(first.AuditDue);
+
+        // 25 小时后 = 2026-12-15T01:00Z，满间隔但不在 02:00–05:00 内。
+        _now += TimeSpan.FromHours(25);
+        var deferred = await RunAsync(WindowOptions());
+
+        Assert.False(deferred.AuditDue, "不在空闲时段 → 不审（但这是「推迟」，不是「未到期」）。");
+        Assert.False(deferred.AuditForced);
+        Assert.False(deferred.ForcedFullScan, "推迟到窗口 → 本轮照常复用 checkpoint。");
+
+        // 再过 1 小时 = 02:00Z，进窗口 → 补上那次审计（未到期不会丢，只是晚一点）。
+        _now += TimeSpan.FromHours(1);
+        var inside = await RunAsync(WindowOptions());
+
+        Assert.True(inside.AuditDue, "进入空闲时段后必须补上这次审计。");
+        Assert.True(inside.AuditForced);
+        Assert.True(inside.ForcedFullScan);
+    }
+
+    [Fact]
+    public async Task 窗口内到期_照常强制全量()
+    {
+        WriteFile(_rootA, "a.txt", "alpha");
+        await RunAsync(WindowOptions());
+
+        // 26 小时后 = 2026-12-15T02:00Z，恰好在窗口里。
+        _now += TimeSpan.FromHours(26);
+        var result = await RunAsync(WindowOptions());
+
+        Assert.True(result.AuditDue);
+        Assert.True(result.AuditForced);
+    }
+
+    [Fact]
     public async Task 审计未启用_不改变任何行为()
     {
         WriteFile(_rootA, "a.txt", "alpha");
@@ -239,6 +279,14 @@ public sealed class AuditScheduleEngineTests : IDisposable
         {
             Clock = () => _now,
             MaxRunsBetweenAudits = maxRuns,
+        };
+
+    /// <summary>带空闲时段（02:00–05:00 UTC）的判定参数。</summary>
+    private AuditScheduleOptions WindowOptions() =>
+        new()
+        {
+            Clock = () => _now,
+            IdleWindow = new AuditIdleWindow { Start = new TimeOnly(2, 0), End = new TimeOnly(5, 0) },
         };
 
     private Task<SyncRunResult> RunAsync(

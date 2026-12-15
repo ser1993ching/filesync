@@ -32,6 +32,85 @@ public enum AuditReason
     /// 审计最多隔这么多轮就必须做一次。
     /// </summary>
     MaxRunsExceeded,
+
+    /// <summary>
+    /// 到了间隔，但**此刻不在空闲时段内** —— 推迟到下一个空闲时段。
+    ///
+    /// 与「未到期」的区别：这一轮确实该审了，只是用户在「别在上班时间狂扫盘」；
+    /// 两者必须分开报，否则用户会以为周期配错了。
+    /// </summary>
+    OutsideIdleWindow,
+}
+
+/// <summary>
+/// 空闲时段（只在设个窗口里做强制全量对账）。
+///
+/// 为什么需要它：强制全量对账要遍历整个任务（10 万文件量级），
+/// 放在白天会抢 IO / 拖慢 NAS；用户真正想要的是「夜里自己默默查一遍」。
+///
+/// **只约束「计划内审计」**（满间隔那种），不拦硬触发（从未审计 / 时钟回拨 / 轮数超限）——
+/// 后三者的存在意义就是「不能无限推迟」，再拿窗口拦一道等于把它们废掉。
+/// </summary>
+public sealed record AuditIdleWindow
+{
+    /// <summary>窗口开始（含）。</summary>
+    public required TimeOnly Start { get; init; }
+
+    /// <summary>窗口结束（不含）。</summary>
+    public required TimeOnly End { get; init; }
+
+    /// <summary>
+    /// 窗口所在时区；null = UTC。
+    ///
+    /// 引擎内部一律 UTC，但用户想的是「凌晨 2 点」这种本地时间，
+    /// 所以时区必须可配：Host 传 <see cref="TimeZoneInfo.Local"/>，测试传固定时区。
+    /// </summary>
+    public TimeZoneInfo? TimeZone { get; init; }
+
+    /// <summary>是否跨午夜（例如 22:00–03:00）。</summary>
+    public bool CrossesMidnight => Start > End;
+
+    /// <summary>把绝对时刻换成窗口所在的本地时间。</summary>
+    public DateTimeOffset ToWindowTime(DateTimeOffset now) =>
+        TimeZone is { } zone ? TimeZoneInfo.ConvertTime(now, zone) : now;
+
+    /// <summary>该时刻是否在窗口内（[Start, End)，跨午夜时包住午夜）。</summary>
+    public bool Contains(DateTimeOffset now)
+    {
+        var local = ToWindowTime(now);
+        var time = TimeOnly.FromTimeSpan(local.TimeOfDay);
+
+        return CrossesMidnight
+            ? time >= Start || time < End
+            : time >= Start && time < End;
+    }
+
+    /// <summary>
+    /// 下一个窗口开始时刻（严格晚于 now；now 在窗口内时返回明天的那一个）。
+    ///
+    /// 用途：窗口外延期时把「下次最早可能到期」报成它 ——
+    /// 用户能直接看到「下一个能审的窗口什么时候开」。
+    /// </summary>
+    public DateTimeOffset NextStart(DateTimeOffset now)
+    {
+        var local = ToWindowTime(now);
+        var time = TimeOnly.FromTimeSpan(local.TimeOfDay);
+        var days = time < Start ? 0 : 1;
+        var date = DateOnly.FromDateTime(local.DateTime).AddDays(days);
+
+        return new DateTimeOffset(date.ToDateTime(Start), local.Offset);
+    }
+
+    /// <summary>参数校验：空窗口（Start == End）等于「永远不审计」，必须拒绝。</summary>
+    public void Validate()
+    {
+        if (Start == End)
+        {
+            throw new ArgumentException(
+                "空闲时段为空（开始与结束相同）：这等于「永远不审计」，请给一个真实区间或干脆不配。",
+                nameof(Start));
+        }
+    }
 }
 
 /// <summary>
@@ -110,6 +189,13 @@ public sealed record AuditScheduleOptions
     /// <summary>时钟注入（测试用；默认 UTC now）。</summary>
     public Func<DateTimeOffset>? Clock { get; init; }
 
+    /// <summary>
+    /// 空闲时段（默认 null = 不限制，随时可以审）。
+    ///
+    /// 只约束「满间隔」那种计划内审计；硬触发（从未审计 / 时钟回拨 / 轮数超限）不受它影响。
+    /// </summary>
+    public AuditIdleWindow? IdleWindow { get; init; }
+
     /// <summary>默认参数。</summary>
     public static AuditScheduleOptions Default { get; } = new();
 }
@@ -151,6 +237,7 @@ public sealed class AuditSchedule
     public AuditSchedule(AuditScheduleOptions? options)
     {
         _options = options ?? new AuditScheduleOptions();
+        _options.IdleWindow?.Validate();
     }
 
     /// <summary>生效的参数。</summary>
@@ -211,6 +298,23 @@ public sealed class AuditSchedule
 
         if (elapsed >= interval && elapsed >= gap)
         {
+            // 空闲时段：到了间隔也不在白天扫盘。
+            // 注意它只拦「计划内」审计 —— 上面三个硬触发已经在之前返回了。
+            if (_options.IdleWindow is { } window && !window.Contains(now))
+            {
+                var nextStart = window.NextStart(now);
+
+                return new AuditDecision
+                {
+                    Due = false,
+                    Reason = AuditReason.OutsideIdleWindow,
+                    NextDueUtc = nextStart,
+                    Explanation =
+                        $"已到审计间隔（{elapsed.TotalHours:F1} 小时），但当前不在空闲时段 "
+                        + $"{window.Start:HH\\:mm}–{window.End:HH\\:mm} 内：推迟到 {nextStart:u}。",
+                };
+            }
+
             return new AuditDecision
             {
                 Due = true,
@@ -223,11 +327,17 @@ public sealed class AuditSchedule
 
         var effective = interval > gap ? interval : gap;
 
+        // 未到期时对外报的「最早可能到期」要把空闲时段算进去，否则用户看到的时间会落在一个不可能审计的时刻。
+        var earliest = lastAudit + effective;
+        var nextDue = _options.IdleWindow is { } idle && !idle.Contains(earliest)
+            ? idle.NextStart(earliest)
+            : earliest;
+
         return new AuditDecision
         {
             Due = false,
             Reason = AuditReason.NotYetDue,
-            NextDueUtc = lastAudit + effective,
+            NextDueUtc = nextDue,
             Explanation =
                 $"距上次审计才过 {elapsed.TotalHours:F1} 小时（间隔 {interval.TotalHours:F1} 小时，"
                 + $"已跑 {last.RunsSinceLastAudit}/{_options.MaxRunsBetweenAudits} 轮）：本轮不强制全量。",
