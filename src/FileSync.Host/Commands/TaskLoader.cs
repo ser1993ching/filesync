@@ -1,5 +1,6 @@
 using FileSync.Abstractions.Endpoints;
 using FileSync.Engine.Model;
+using FileSync.Platform.Windows.Endpoints;
 
 namespace FileSync.Host.Commands;
 
@@ -60,7 +61,7 @@ internal static class TaskLoader
     ///
     /// 只在真正要跑任务时创建（<c>task add</c> 不写用户目录，与能力探测同一原则）。
     /// </summary>
-    private static string ResolveEndpointStateRoot(string? configured, string taskStateRoot)
+    private static string ResolveEndpointStateRoot(string? configured, string taskStateRoot, string side)
     {
         if (string.IsNullOrWhiteSpace(configured))
         {
@@ -68,7 +69,24 @@ internal static class TaskLoader
         }
 
         var full = Path.GetFullPath(configured);
-        Directory.CreateDirectory(full);
+
+        try
+        {
+            Directory.CreateDirectory(full);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 共享掉线（Win32 53/59/64）→ 端点不可达；权限/其它 → 仍然是「环境不可用」。
+            // 必须变成**干净的退出码 6**，而不是未处理异常把进程带崩：
+            // 「NAS 掉线」是运行中最常见的状态之一，CLI 在这个状态下必须还能给出可读的回答。
+            var kind = WindowsErrorClassifier.Classify(ex);
+
+            throw new EndpointException(
+                kind is EndpointErrorKind.Unknown ? EndpointErrorKind.EndpointUnavailable : kind,
+                $"{side} 侧数据目录无法创建：「{full}」（{ex.Message}）。该侧共享可能已掉线或不可写。",
+                innerException: ex);
+        }
+
         return full;
     }
 
@@ -106,8 +124,8 @@ internal static class TaskLoader
             // 端点数据目录（回收区/隔离区落点）逐侧解析：
             // 未配置时回落到任务数据目录（本地），配置了就用该侧自己的 —— NAS 侧回收区
             // 必须落在同一个共享里，否则「移入回收区」是跨卷复制 + 删除（WORKLOG §34）。
-            var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot);
-            var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot);
+            var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot, "A");
+            var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot, "B");
 
             endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA);
             endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB);

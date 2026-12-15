@@ -14,10 +14,11 @@ namespace FileSync.Host.Commands;
 /// <summary>
 /// 持续监控命令：<c>monitor --task-id &lt;id&gt;</c>。
 ///
-/// 它把阶段 3 的两块拼图接起来：
+/// 它把阶段 3 的三块拼图接起来：
 /// <list type="number">
 /// <item>**变化提示**（FSW 等事件源）→ 置脏标记（<see cref="DirtyFlag"/>）；</item>
-/// <item>**置脏标记** → 下一轮强制全量扫描（引擎侧 <c>MonitorStatePath</c>）。</item>
+/// <item>**置脏标记** → 下一轮强制全量扫描（引擎侧 <c>MonitorStatePath</c>）；</item>
+/// <item>**调度**（<see cref="MonitorLoop"/>）：什么时候跑一轮、NAS 掉了怎么办。</item>
 /// </list>
 ///
 /// 四条纪律（都是规范里的硬要求，不是偏好）：
@@ -29,6 +30,13 @@ namespace FileSync.Host.Commands;
 /// 周期对账是最后一道兜底。</item>
 /// <item><b>没有事件源也要能跑</b>：远端（SMB）侧事件提示尚未实现（T3.3），
 /// 那一侧靠周期对账覆盖，命令照常工作并把这件事说清楚。</item>
+/// </list>
+///
+/// NAS 断开时的行为（这一刀的重点）：
+/// <list type="bullet">
+/// <item>端点不可达 → **进入等待**并按指数退避重试，不空转、不刷屏；</item>
+/// <item>等待期间**本地变化照常记录**（置脏标记），NAS 恢复后一轮强制全量收敛；</item>
+/// <item>结束时若端点始终不可达 → **退出码 6**（而不是假装成功返回 0）。</item>
 /// </list>
 ///
 /// 退出码：0 正常结束（跑满轮数或被取消）；2 用法错误；3 配置非法；
@@ -153,97 +161,60 @@ public static class MonitorCommand
 
             var monitorLoop = monitor.RunAsync(ct);
 
-            var rounds = 0;
-            var changeRounds = 0;
-            var periodicRounds = 0;
-            var failedRounds = 0;
-            string? lastError = null;
-            var needsRecovery = false;
-
-            // 启动对齐：先跑一轮。
-            // 用户启动监控的动机多半是「让它开始同步」，而不是「等我改了文件你再说」——
-            // 启动时先对齐一次，状态就有了明确的起点（也让 --max-rounds 立刻有意义）。
-            var startupRound = await RunRoundAsync(
-                    context,
-                    workspace,
-                    task,
-                    audit,
-                    Trigger.Startup,
-                    runStartupSequence: true,
-                    ct)
-                .ConfigureAwait(false);
-
-            rounds++;
-
-            if (startupRound.Failed)
+            // 4. 调度循环：什么时候跑一轮、端点掉了怎么办。
+            var loop = new MonitorLoop(new MonitorLoopOptions
             {
-                failedRounds++;
-                lastError = startupRound.Error;
+                Interval = interval,
+                PollInterval = pollInterval,
+                MaxRounds = maxRounds,
+            });
 
-                // 下一轮先做恢复：上一轮可能留下了半个操作（提交中途失败）。
-                needsRecovery = true;
-            }
-
-            // --interval 0 = 只在有变化时跑（周期轮次彻底关闭）。
-            var nextPeriodicAt = interval <= TimeSpan.Zero
-                ? DateTimeOffset.MaxValue
-                : DateTimeOffset.UtcNow + interval;
-
-            try
+            loop.HasChangeAsync = async token =>
             {
-                while (!ct.IsCancellationRequested)
+                var dirty = await DirtyFlag
+                    .ReadAsync(workspace.Layout.MonitorStatePath, token)
+                    .ConfigureAwait(false);
+
+                return dirty is { Dirty: true };
+            };
+
+            loop.RoundRunner = async (request, token) =>
+            {
+                // 启动轮与「上一轮失败过」的轮次都要先做恢复：
+                // 上一轮可能留下了半个操作（提交中途失败）。
+                var runStartup = request.Trigger == MonitorTrigger.Startup || request.RequiresRecovery;
+
+                return await RunRoundAsync(context, workspace, task, audit, request.Trigger, runStartup, token)
+                    .ConfigureAwait(false);
+            };
+
+            loop.RoundCompleted = evt =>
+            {
+                var reason = TriggerText(evt.Request.Trigger);
+
+                if (evt.Result.Outcome == MonitorRoundOutcome.Success)
                 {
-                    if (maxRounds is { } limit && rounds >= limit)
-                    {
-                        break;
-                    }
+                    context.Error.WriteLine(
+                        $"第 {evt.RoundNumber} 轮：{evt.Result.ItemCount} 项计划（{reason}"
+                        + (evt.Result.ReconcileForced ? "，本轮因监控标记强制全量" : string.Empty)
+                        + "）。");
 
-                    var trigger = await EvaluateTriggerAsync(workspace, nextPeriodicAt, ct).ConfigureAwait(false);
-
-                    if (trigger is not { } roundTrigger)
-                    {
-                        await Task.Delay(pollInterval, ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    var round = await RunRoundAsync(
-                            context,
-                            workspace,
-                            task,
-                            audit,
-                            roundTrigger,
-                            needsRecovery,
-                            ct)
-                        .ConfigureAwait(false);
-
-                    rounds++;
-                    needsRecovery = false;
-
-                    if (round.Failed)
-                    {
-                        failedRounds++;
-                        lastError = round.Error;
-
-                        // 下一轮先做恢复：上一轮可能留下了半个操作（提交中途失败）。
-                        needsRecovery = true;
-                    }
-                    else if (roundTrigger == Trigger.Change)
-                    {
-                        changeRounds++;
-                    }
-                    else
-                    {
-                        periodicRounds++;
-                        nextPeriodicAt = DateTimeOffset.UtcNow + interval;
-                    }
-
-                    await Task.Delay(pollInterval, ct).ConfigureAwait(false);
+                    return;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // Ctrl+C：先让命令自己收尾（Host 已经把取消接好了）。
-            }
+
+                context.Error.WriteLine(
+                    $"⚠ 第 {evt.RoundNumber} 轮失败（{reason}）：{evt.Result.Error}");
+            };
+
+            loop.EnteredWait = delay =>
+                context.Error.WriteLine(
+                    $"⚠ 端点不可达：进入等待，{delay.TotalSeconds:0.#} 秒后再试。"
+                    + "此期间本地变化仍会记录，端点恢复后自动做一次全量对账。");
+
+            loop.Recovered = () =>
+                context.Error.WriteLine("✓ 端点已恢复，继续同步。");
+
+            var report = await loop.RunAsync(ct).ConfigureAwait(false);
 
             await monitor.StopAsync(CancellationToken.None).ConfigureAwait(false);
 
@@ -261,10 +232,13 @@ public static class MonitorCommand
             var result = new JsonObject
             {
                 ["taskId"] = definition.TaskId,
-                ["rounds"] = rounds,
-                ["changeRounds"] = changeRounds,
-                ["periodicRounds"] = periodicRounds,
-                ["failedRounds"] = failedRounds,
+                ["rounds"] = report.Rounds,
+                ["changeRounds"] = report.ChangeRounds,
+                ["periodicRounds"] = report.PeriodicRounds,
+                ["failedRounds"] = report.FailedRounds,
+                ["unavailableWaits"] = report.UnavailableWaits,
+                ["endpointAvailable"] = report.EndpointAvailable,
+                ["recoveredAfterOutage"] = report.RecoveredAfterOutage,
                 ["interval"] = AuditOptions.FormatDuration(interval),
                 ["pollInterval"] = AuditOptions.FormatDuration(pollInterval),
                 ["maxRounds"] = maxRounds,
@@ -280,18 +254,19 @@ public static class MonitorCommand
             var diagnostics = new JsonObject
             {
                 ["dataRoot"] = stateRoot,
-                ["startedAtUtc"] = startedUtc.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                ["finishedAtUtc"] = DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                ["startedAtUtc"] = startedUtc.ToString("O", CultureInfo.InvariantCulture),
+                ["finishedAtUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 ["elapsedSeconds"] = Math.Round(stopwatch.Elapsed.TotalSeconds, 3),
                 ["hintCount"] = monitor.Report.HintCount,
                 ["reconcileHintCount"] = monitor.Report.ReconcileHintCount,
                 ["dirtyTransitionCount"] = monitor.Report.DirtyTransitionCount,
-                ["lastError"] = lastError,
+                ["waitingSinceUtc"] = report.WaitingSinceUtc?.ToString("O", CultureInfo.InvariantCulture),
+                ["lastError"] = report.LastError,
             };
 
             var lines = new List<string>
             {
-                $"监控结束：共 {rounds} 轮（启动对齐 1、变化触发 {changeRounds}、周期触发 {periodicRounds}、失败 {failedRounds}）。",
+                $"监控结束：共 {report.Rounds} 轮（变化触发 {report.ChangeRounds}、周期触发 {report.PeriodicRounds}、失败 {report.FailedRounds}）。",
                 $"事件提示：{monitor.Report.HintCount} 条（其中必须对账 {monitor.Report.ReconcileHintCount} 条）。",
             };
 
@@ -300,55 +275,62 @@ public static class MonitorCommand
                 lines.Add(note);
             }
 
-            if (failedRounds > 0)
+            if (report.UnavailableWaits > 0)
             {
-                lines.Add($"⚠ 有 {failedRounds} 轮失败：{lastError}");
+                lines.Add(
+                    $"⚠ 端点不可达 {report.UnavailableWaits} 次"
+                    + (report.WaitingSinceUtc is { } since ? $"（自 {since.ToString("u", CultureInfo.InvariantCulture)} 起）" : string.Empty)
+                    + "。");
+            }
+
+            if (report.FailedRounds > 0)
+            {
+                lines.Add($"⚠ 有 {report.FailedRounds} 轮失败：{report.LastError}");
+            }
+
+            // 端点始终不可达 → 退出码 6：不能让脚本以为「同步正常结束」。
+            if (!report.EndpointAvailable)
+            {
+                var message =
+                    "端点始终不可达：监控期间没有完成任何同步。"
+                    + $"最后错误：{report.LastError}";
+
+                if (!context.Json)
+                {
+                    foreach (var line in lines)
+                    {
+                        context.Output.WriteLine(line);
+                    }
+                }
+
+                return CommandOutput.Fail(
+                    context,
+                    "monitor",
+                    ExitCodes.EndpointUnavailable,
+                    message,
+                    diagnostics,
+                    result);
             }
 
             return CommandOutput.Succeed(context, "monitor", result, diagnostics, lines);
         }
     }
 
-    /// <summary>轮次触发原因。</summary>
-    private enum Trigger
+    /// <summary>触发原因的人话。</summary>
+    private static string TriggerText(MonitorTrigger trigger) => trigger switch
     {
-        /// <summary>启动对齐轮（监控启动时先同步一次）。</summary>
-        Startup,
-
-        /// <summary>有变化（置脏标记为脏）。</summary>
-        Change,
-
-        /// <summary>周期到了（最终一致性的兜底）。</summary>
-        Periodic,
-    }
-
-    /// <summary>
-    /// 判断这一轮该不该跑：脏 → 变化触发；否则看周期是否到了。
-    ///
-    /// 「脏」的判断只读那一个小标记文件（不重放 journal），所以轮询很便宜。
-    /// </summary>
-    private static async Task<Trigger?> EvaluateTriggerAsync(
-        TaskWorkspace workspace,
-        DateTimeOffset nextPeriodicAt,
-        CancellationToken ct)
-    {
-        var dirty = await DirtyFlag.ReadAsync(workspace.Layout.MonitorStatePath, ct).ConfigureAwait(false);
-
-        if (dirty is { Dirty: true })
-        {
-            return Trigger.Change;
-        }
-
-        return DateTimeOffset.UtcNow >= nextPeriodicAt ? Trigger.Periodic : null;
-    }
+        MonitorTrigger.Startup => "启动对齐",
+        MonitorTrigger.Change => "变化触发",
+        _ => "周期触发",
+    };
 
     /// <summary>跑一轮同步。</summary>
-    private static async Task<(bool Failed, string? Error)> RunRoundAsync(
+    private static async Task<MonitorRoundResult> RunRoundAsync(
         CliContext context,
         TaskWorkspace workspace,
         SyncTask task,
         FileSync.Engine.Audit.AuditScheduleOptions? audit,
-        Trigger trigger,
+        MonitorTrigger trigger,
         bool runStartupSequence,
         CancellationToken ct)
     {
@@ -363,39 +345,36 @@ public static class MonitorCommand
                 .RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
                 .ConfigureAwait(false);
 
-            var reason = trigger switch
-            {
-                Trigger.Startup => "启动对齐",
-                Trigger.Change => "变化触发",
-                _ => "周期触发",
-            };
-
-            context.Error.WriteLine(
-                $"第 {result.Plan.ItemCount} 项计划（{reason}"
-                + (result.ReconcileForced ? "，本轮因监控标记强制全量" : string.Empty)
-                + "）。");
-
-            return (false, null);
+            return new MonitorRoundResult(
+                MonitorRoundOutcome.Success,
+                ItemCount: result.Plan.ItemCount,
+                ReconcileForced: result.ReconcileForced);
         }
         catch (OperationCanceledException)
         {
             throw;
         }
+        catch (EndpointException ex)
+        {
+            // 端点不可达（NAS 掉线）与其它失败要分开：
+            // 前者是「等一等就会好」，后者是「要人来处理」。
+            var outcome = ex.IsAvailabilityLoss
+                ? MonitorRoundOutcome.EndpointUnavailable
+                : MonitorRoundOutcome.Failed;
+
+            return new MonitorRoundResult(outcome, ex.Message, ex.Kind);
+        }
         catch (EmptySideGuardException ex)
         {
-            return (true, ex.Message);
+            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
         }
         catch (RecoveryBlockedException ex)
         {
-            return (true, ex.Message);
-        }
-        catch (EndpointException ex)
-        {
-            return (true, ex.Message);
+            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return (true, ex.Message);
+            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
         }
     }
 
