@@ -897,6 +897,73 @@ public sealed class FileLeaseProviderTests : IDisposable
         }
     }
 
+    // ---------------------------------------------------------------- 9. 分区恢复与时钟漂移（F16 / T2.5）
+
+    [Fact]
+    public async Task 分区恢复_旧客户端既续不了租也删不掉新持有者的租约()
+    {
+        var clockOld = new MutableTimeProvider();
+        var clockNew = new MutableTimeProvider();
+
+        var oldClient = Create(clockOld);
+        var newClient = Create(clockNew);
+
+        var oldLease = await oldClient.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.True(oldLease.Acquired);
+
+        // 分区期间：新客户端这边的时钟走到了「旧租约过期 + 超过容差」，于是接管。
+        clockNew.Advance(Duration + FileLeaseProvider.DefaultSkewTolerance + TimeSpan.FromSeconds(1));
+
+        var newLease = await newClient.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.True(newLease.Acquired, $"新客户端应能接管过期租约：{newLease.Reason}");
+        Assert.NotEqual(oldLease.Lease!.LeaseId, newLease.Lease!.LeaseId);
+
+        // 分区恢复：旧客户端回来了。
+        // 1) 它不能续租 —— 否则就是双写（F16 要守的正好是这条）。
+        var renewed = await oldClient.TryRenewAsync(oldLease.Lease.LeaseId, Duration, CancellationToken.None);
+        Assert.False(renewed, "分区恢复后旧客户端不能再续租。");
+
+        // 2) 它也不能把自己的过期租约号拿去删文件 —— 那会把新持有者的租约删掉。
+        await oldClient.ReleaseAsync(oldLease.Lease.LeaseId, CancellationToken.None);
+
+        var current = await newClient.QueryAsync(TaskId, CancellationToken.None);
+        Assert.NotNull(current);
+        Assert.Equal(newLease.Lease.LeaseId, current!.LeaseId);
+
+        // 3) 新持有者照常续租。
+        Assert.True(await newClient.TryRenewAsync(newLease.Lease.LeaseId, Duration, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task 时钟漂移_容差之内不接管_越过容差才能接管()
+    {
+        var clockHolder = new MutableTimeProvider();
+        var clockDrifter = new MutableTimeProvider();
+
+        var holder = Create(clockHolder);
+        var drifter = Create(clockDrifter);
+
+        var held = await holder.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.True(held.Acquired);
+
+        // 快 13 分钟：到期 Duration + 容差 5 分钟 = 15 分钟，还没到 → 不许接管。
+        // 否则「时钟快一点的机器」会把一个正常工作的持有者踢掉，比不互啤更糟。
+        clockDrifter.Advance(Duration + FileLeaseProvider.DefaultSkewTolerance - TimeSpan.FromMinutes(2));
+
+        var tooEarly = await drifter.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.False(tooEarly.Acquired, "容差之内不许接管。");
+        Assert.Equal(held.Lease!.LeaseId, tooEarly.ExistingLease!.LeaseId);
+
+        // 再快 3 分钟：越过容差 → 可以接管。
+        clockDrifter.Advance(TimeSpan.FromMinutes(3));
+
+        var takeover = await drifter.TryAcquireAsync(TaskId, Duration, CancellationToken.None);
+        Assert.True(takeover.Acquired);
+        Assert.NotEqual(held.Lease.LeaseId, takeover.Lease!.LeaseId);
+    }
+
+    // ---------------------------------------------------------------- 辅助
+
     private FileLeaseProvider Create(TimeProvider clock, TimeSpan? skewTolerance = null) =>
         new(_leasePath, clock, skewTolerance);
 
