@@ -42,6 +42,14 @@ public sealed class TaskQueryException : Exception
 /// 这里的做法是：枚举一遍源，**数总数 + 只把当前页的条目物化成 <see cref="TaskSummary"/>**，
 /// 窗口之外的条目读过就丢。物化条数 ≤ <see cref="MaxLimit"/>（50 默认），与任务总数无关。
 ///
+/// ★ 「读过就丢」只对 <see cref="TaskSummary"/> 成立，**丢不掉 <see cref="TaskDefinition"/>**：
+/// <see cref="TaskStore.Load"/> 是单个 JSON 的全量反序列化（已知设计债），一次请求就是
+/// 一份全量定义图。所以**一次请求只能 Load 一次** —— 页内每补全一条摘要就回仓库
+/// 按 id 查一遍（<c>TaskStore.Find</c> 内部又是 <c>Load()</c>）会把成本放大成
+/// 「页大小 × 全量解析」，10 万任务实测 7 082 ms / 5 243 MB。
+/// 这就是 <c>_describe</c> 收 <see cref="TaskDefinition"/> 而不是 <c>taskId</c> 的原因：
+/// 它拿的是**已经付费过的对象**，没有回头再查仓库的机会。
+///
 /// ### 排序必须稳定且确定
 ///
 /// 分页的正确性直接依赖排序：两次请求（<c>offset=0</c> 与 <c>offset=50</c>）如果拿到
@@ -95,7 +103,7 @@ public sealed class PagedTaskQuery
     });
 
     private readonly Func<IReadOnlyList<TaskDefinition>> _load;
-    private readonly Func<string, CancellationToken, ValueTask<TaskSummary?>> _describe;
+    private readonly Func<TaskDefinition, CancellationToken, ValueTask<TaskSummary?>> _describe;
 
     /// <summary>
     /// 构造分页查询。
@@ -104,10 +112,16 @@ public sealed class PagedTaskQuery
     /// 任务源（生产环境是 <see cref="TaskStore.Load"/>）。**只枚举一次**：
     /// 实现自己负责「不把源换成 <c>List</c>」以外的内存纪律，本类负责「只物化当前页」。
     /// </param>
-    /// <param name="describe">把一条任务定义补全成 UI 关心的摘要（状态、租约、待处理数）。</param>
+    /// <param name="describe">
+    /// 把一条任务定义补全成 UI 关心的摘要（状态、租约、待处理数）。
+    ///
+    /// 参数是**已经读出来的定义对象**，不是任务 id：给 id 就等于允许实现回头再查一次仓库，
+    /// 而 <see cref="TaskStore.Find"/> 每次都是全量解析（见类注释）。收对象让「每条摘要重新 Load」
+    /// 这个形状在类型层面就写不出来。
+    /// </param>
     public PagedTaskQuery(
         Func<IReadOnlyList<TaskDefinition>> load,
-        Func<string, CancellationToken, ValueTask<TaskSummary?>> describe)
+        Func<TaskDefinition, CancellationToken, ValueTask<TaskSummary?>> describe)
     {
         ArgumentNullException.ThrowIfNull(load);
         ArgumentNullException.ThrowIfNull(describe);
@@ -126,6 +140,8 @@ public sealed class PagedTaskQuery
         var store = new TaskStore(dataRoot);
         var describer = new TaskSummaryDescriber(dataRoot);
 
+        // describer 不再持有 / 不再构造 TaskStore：补全摘要只读租约与 journal，
+        // 任务定义由调用方（本类，一次 Load）直接递进来。
         return new PagedTaskQuery(store.Load, describer.DescribeAsync);
     }
 
@@ -199,9 +215,11 @@ public sealed class PagedTaskQuery
                 continue;
             }
 
-            var summary = await _describe(definition.TaskId, ct).ConfigureAwait(false);
+            // ★ 直接把**已经持有的定义对象**递过去，绝不按 taskId 回查仓库：
+            // 回查一次 = 再全量解析一遍整个 tasks.json，页大小 50 就是 50 倍（实测 5 243 MB）。
+            var summary = await _describe(definition, ct).ConfigureAwait(false);
 
-            // 定义在枚举过程中被删掉的极端情形：不补位（那会让分页边界漂移），
+            // 描述器判定「这条任务的状态不可读」时返回 null：不补位（那会让分页边界漂移），
             // 只是这一页少一条 —— total 仍按源的真实条数给出，调用方据此能看到「有条目消失了」。
             if (summary is not null)
             {
@@ -224,6 +242,11 @@ public sealed class PagedTaskQuery
 ///
 /// **只读**：不探测端点、不建目录、不写任何文件（与 <c>status</c> 命令同一纪律）。
 /// 端点挂了（NAS 掉线）也要能回答列表 —— 列表是 UI 的首页。
+///
+/// ★ 它**不碰任务清单**：不持有 <see cref="TaskStore"/>、没有 <c>DescribeAsync(taskId)</c> 这个重载。
+/// 只认「已经读出来的定义」。原因是一次 <see cref="TaskStore.Find"/> 就是一次全量反序列化
+/// （10 万任务 17 MB 文件 / ~35 MB 分配），而列表页要补全一整页 → 页大小倍的重复解析，实测 5 243 MB。
+/// 入口只留收 <see cref="TaskDefinition"/> 的那一个，误用的形状在类型上就写不出来。
 /// </summary>
 public sealed class TaskSummaryDescriber
 {
@@ -237,17 +260,15 @@ public sealed class TaskSummaryDescriber
         _dataRoot = Path.GetFullPath(dataRoot);
     }
 
-    /// <summary>把一条任务定义补全成摘要；任务已不存在时返回 null。</summary>
-    public async ValueTask<TaskSummary?> DescribeAsync(string taskId, CancellationToken ct)
+    /// <summary>把一条任务定义补全成摘要。</summary>
+    /// <param name="definition">
+    /// 已经读出来的任务定义（调用方负责读它，且**一次调用只读一次**）。
+    /// 不接受 taskId：那会让本类有机会再全量解析一遍任务清单。
+    /// </param>
+    /// <param name="ct">取消令牌。</param>
+    public async ValueTask<TaskSummary?> DescribeAsync(TaskDefinition definition, CancellationToken ct)
     {
-        ArgumentException.ThrowIfNullOrEmpty(taskId);
-
-        var definition = new TaskStore(_dataRoot).Find(taskId);
-
-        if (definition is null)
-        {
-            return null;
-        }
+        ArgumentNullException.ThrowIfNull(definition);
 
         var stateRoot = Path.Combine(_dataRoot, "tasks", definition.TaskId);
         var lease = TryReadLease(stateRoot, definition.TaskId);

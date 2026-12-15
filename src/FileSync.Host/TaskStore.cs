@@ -59,6 +59,11 @@ public sealed class TaskStore
     public string FilePath => _path;
 
     /// <summary>读取全部任务定义。</summary>
+    /// <remarks>
+    /// **全量物化**：一次调用把整个 <c>tasks.json</c> 反序列化成一份定义列表（10 万任务 ~35 MB 分配，
+    /// 且是单个 JSON 数组，没有增量读这条路）。
+    /// 调用方要么只调一次要么就不调（见 <see cref="Find"/> 的警告）。
+    /// </remarks>
     /// <exception cref="TaskStoreException">文件损坏或 schema 版本不认识。</exception>
     public IReadOnlyList<TaskDefinition> Load()
     {
@@ -70,7 +75,19 @@ public sealed class TaskStore
         TaskStoreDocument? document;
         try
         {
-            document = JsonSerializer.Deserialize<TaskStoreDocument>(File.ReadAllText(_path), JsonOptions);
+            // 流式读：不要 File.ReadAllText —— 那会先把整份文件读成一个 UTF-16 字符串
+            // （10 万任务 ≈ 17 MB 文件 → ~34 MB 字符串 + 一次拷贝），再交给反序列化。
+            // 直接喂 FileStream 让 JsonSerializer 边读边解析，省掉这份中间物。
+            // 注意：仍然要**全量物化**（格式是单个 JSON 数组），这里省的是拷贝不是解析。
+            using var stream = new FileStream(
+                _path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 64 * 1024,
+                FileOptions.SequentialScan);
+
+            document = JsonSerializer.Deserialize<TaskStoreDocument>(stream, JsonOptions);
         }
         catch (JsonException ex)
         {
@@ -91,13 +108,58 @@ public sealed class TaskStore
         return document.Tasks;
     }
 
-    /// <summary>按任务 id 查找（大小写不敏感）。</summary>
+    /// <summary>
+    /// 按任务 id 查找（大小写不敏感）。
+    ///
+    /// ★ <b>每次调用都会把整个任务清单文件全量反序列化一遍</b>（<see cref="Load"/> 没有增量读，
+    /// 这是已知设计债）。所以<b>在循环里调它就是 O(N²)</b>：10 万任务时一次就是一次全量 Load，
+    /// 补全 50 条摘要就把成本放大成 50 倍（实测 5 GB 级分配）。要批量查请用 <see cref="FindAll"/>（一次 Load），
+    /// 要逐条处理请先把 <see cref="Load"/> 的结果拿在手上用（参 <c>PagedTaskQuery</c>）。
+    /// 保留这个单参重载是因为 CLI（<c>TaskLoader.TryLoad</c>）每个进程只查一次，留着比再加一层缓存好维护；
+    /// 但**它不适合任何循环**。
+    /// </summary>
     public TaskDefinition? Find(string taskId)
     {
         ArgumentException.ThrowIfNullOrEmpty(taskId);
 
         return Load().FirstOrDefault(task =>
             string.Equals(task.TaskId, taskId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 按一批任务 id 查找，**只反序列化一次**。
+    ///
+    /// 与「在循环里调 <see cref="Find"/>」的取舍：本方法把整份清单读一次、键先建索引再匹配，
+    /// 时间/分配都是 O(清单大小) 一次，而循环调 <see cref="Find"/> 是 O(清单大小 × id 数)。
+    /// 代价是要 id 全部先知道（拿不到「边找到边处理」）；需要那样的调用方请自己拿 <see cref="Load"/>
+    /// 的结果枚举。结果按**传入顺序**返回，没找到的位置为 null，长度与 <paramref name="taskIds"/> 一致。
+    /// </summary>
+    /// <exception cref="TaskStoreException">文件损坏或 schema 版本不认识。</exception>
+    public IReadOnlyList<TaskDefinition?> FindAll(IEnumerable<string> taskIds)
+    {
+        ArgumentNullException.ThrowIfNull(taskIds);
+
+        var wanted = taskIds.ToArray();
+        if (wanted.Length == 0)
+        {
+            return [];
+        }
+
+        // 任务仓库按大小写不敏感去重，所以索引也用大小写不敏感的比较器。
+        var index = new Dictionary<string, TaskDefinition>(StringComparer.OrdinalIgnoreCase);
+        foreach (var task in Load())
+        {
+            index.TryAdd(task.TaskId, task);
+        }
+
+        var found = new TaskDefinition?[wanted.Length];
+        for (var i = 0; i < wanted.Length; i++)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(wanted[i]);
+            found[i] = index.GetValueOrDefault(wanted[i]);
+        }
+
+        return found;
     }
 
     /// <summary>新增一个任务。</summary>

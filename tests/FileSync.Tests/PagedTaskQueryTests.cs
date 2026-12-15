@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Tasks;
 using FileSync.Host;
@@ -345,6 +346,103 @@ public sealed class PagedTaskQueryTests : IDisposable
         Assert.Equal(["t-a", "t-b"], page.Items.Select(item => item.TaskId));
     }
 
+    // ------------------------------------------------------------ 成本（真 / 真实仓库）
+
+    [Fact]
+    public async Task 真实仓库一万任务_一页的分配量不得超过单次Load的四倍()
+    {
+        // ★ 这条用例存在的理由：本文件其余用例的源与 describe 都是测试自备的**内存假实现**，
+        // 对「每补全一条摘要就把整个 tasks.json 重新反序列化一遍」完全失明 ——
+        // 它们只钉住了「补全几次」（Described == 50），钉不住「每次补全多贵」。
+        // 实测缺陷就长在那道缝里：10 万任务时 QueryAsync(50000, 50) 花了 7 082 ms / 5 243 MB。
+        // 所以这里必须用**真 TaskStore + 真 tasks.json + 真 ForDataRoot 接线**，并且断言分配量。
+        const int total = 10_000;
+        var dataRoot = Path.Combine(_root, "data-cost");
+        WriteRealTaskStore(dataRoot, total);
+
+        // ★★ 量法：**同一进程、交替采样、各取中位数**。
+        //
+        // 为什么不能「量一次基准、量一次页查询，然后直接比」：GC.GetTotalAllocatedBytes 是整个进程的
+        // 累计量，GC 的分配上下文（allocation context）会预取、分代与压缩又会在任意时刻触发，
+        // 单次采样的方差很大（本机实测：同一条正确实现，两次采样的比值在 0.87～1.98 之间抖）。
+        // 只用样本数 = 1 的比值做判据，红线必须放到 2 倍以上才不假红 —— 那就失去了区分力。
+        //
+        // 所以这里把「单次 Load」与「查一页」**交替**各采 5 次、各取中位数：两者面对同样的分配上下文
+        // 与同样的运行时，比值的中位数是稳定量（实测 1 万任务下落在 1.0～1.3）。
+        //
+        // 阈值 = **4 倍**，来源是这两个数量级之间的鸿沟，不是拍脑袋：
+        //   · 正确实现 = 一次 Load + 一页小对象  ≈ 1 倍（中位数实测 ~1.0～1.3）；
+        //   · 缺陷实现 = 1 + 页大小(50) 次 Load   ≈ 50 倍（变异检验实测 50.0 倍）。
+        // 4 倍落在两者中间且离两侧都留了足够余量：噪声（<2 倍）不假红，变异（50 倍）必红。
+        const int samples = 5;
+        var loadBytes = new long[samples];
+        var pageBytes = new long[samples];
+        var pageTimes = new long[samples];
+
+        var query = PagedTaskQuery.ForDataRoot(dataRoot);
+
+        // 预热：把 JIT、静态初始化、首轮文件缓存排到计量窗口之外（它们是与页大小无关的固定成本，
+        // 夹在窗口里只会稀释比值）。预热的这一步同时也验证了接线是通的。
+        _ = await query.QueryAsync(0, PagedTaskQuery.DefaultLimit, CancellationToken.None);
+        _ = new TaskStore(dataRoot).Load();
+
+        PagedResult<TaskSummary> page = null!;
+        for (var i = 0; i < samples; i++)
+        {
+            loadBytes[i] = Measure(() => new TaskStore(dataRoot).Load().Count);
+
+            var stopwatch = Stopwatch.StartNew();
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            page = await query.QueryAsync(0, PagedTaskQuery.DefaultLimit, CancellationToken.None);
+            pageBytes[i] = GC.GetTotalAllocatedBytes(precise: true) - before;
+            pageTimes[i] = stopwatch.ElapsedMilliseconds;
+
+            Assert.Equal(total, page.TotalCount);
+            Assert.Equal(PagedTaskQuery.DefaultLimit, page.Items.Count);
+        }
+
+        // 分页语义先钉住（分配量下降不能靠「少干活」换来）。
+        Assert.Equal(total, page.TotalCount);
+        Assert.Equal(PagedTaskQuery.DefaultLimit, page.Items.Count);
+
+        var singleLoad = Median(loadBytes);
+        var pageAllocated = Median(pageBytes);
+        var pageTime = Median(pageTimes);
+
+        Assert.True(singleLoad > 0, "基准测量失败：单次 Load 竟然零分配。");
+
+        // ★ 主判据：一页的分配量不得超过单次 Load 的 4 倍（倍数来历见上）。
+        var ratio = pageAllocated / (double)singleLoad;
+        Assert.True(
+            pageAllocated <= singleLoad * 4,
+            $"一页的分配量是单次 Load 的 {ratio:F1} 倍（{pageAllocated / 1024.0 / 1024.0:F1} MB vs " +
+            $"基准 {singleLoad / 1024.0 / 1024.0:F1} MB），超过 4 倍红线。" +
+            "典型病因：每补全一条摘要就按 taskId 回查仓库（TaskStore.Find 内部又是全量 Load），" +
+            "页大小 50 就是把成本放大成 51 倍。");
+
+        // 耗时兜底：分配量才是主判据（它不受机器快慢影响）。这条只拦「不算分但慢一个量级」的回归。
+        // 1 万任务单次 Load 在本机是 ~20 ms 量级，2 秒已经松了一个量级。
+        Assert.True(
+            pageTime < 2000,
+            $"一页查询耗时中位数 {pageTime} ms，超过 2 秒兜底线。");
+    }
+
+    /// <summary>量一次动作的托管分配增量。</summary>
+    private static long Measure(Func<int> action)
+    {
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        action();
+        return GC.GetTotalAllocatedBytes(precise: true) - before;
+    }
+
+    /// <summary>取中位数（样本量很小，不必插值：偶数个时取偏小的那个，判据方向更保守）。</summary>
+    private static long Median(long[] values)
+    {
+        var copy = values.OrderBy(value => value).ToArray();
+        return copy[(copy.Length - 1) / 2];
+    }
+
+
     // ------------------------------------------------------------ 夹具
 
     private static TaskDefinition MakeDefinition(int index) => new()
@@ -357,20 +455,57 @@ public sealed class PagedTaskQueryTests : IDisposable
         ConflictPolicy = ConflictPolicy.KeepBoth,
     };
 
-    private static ValueTask<TaskSummary?> Describe(string taskId, CancellationToken ct)
+    private static ValueTask<TaskSummary?> Describe(TaskDefinition definition, CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(definition);
         ct.ThrowIfCancellationRequested();
 
         return ValueTask.FromResult<TaskSummary?>(new TaskSummary
         {
-            TaskId = taskId,
-            Name = taskId,
-            RootA = @"C:\a",
-            RootB = @"D:\b",
-            Direction = SyncDirection.TwoWay,
-            ConflictPolicy = ConflictPolicy.KeepBoth,
+            TaskId = definition.TaskId,
+            Name = definition.Name,
+            RootA = definition.RootA,
+            RootB = definition.RootB,
+            Direction = definition.Direction,
+            ConflictPolicy = definition.ConflictPolicy,
             State = TaskRunState.Idle,
         });
+    }
+
+    /// <summary>
+    /// 用**真 TaskStore** 写出一份 <paramref name="count"/> 条任务的 <c>tasks.json</c>。
+    ///
+    /// 不用 <see cref="TaskStore.Add"/> 逐条加：那是 N 次「读全量 + 写全量」，平方级 O(N²)。
+    /// 这里自己拼 JSON 一次写完 —— 落盘格式与 <c>TaskStore</c> 的私有 JsonOptions 对齐
+    /// （camelCase、SchemaVersion=1、枚举写成名字）：形状不对的话 <c>Load()</c> 会直接报错，
+    /// 用例不会静默变绿（下面就有一次自检）。
+    /// </summary>
+    private static void WriteRealTaskStore(string dataRoot, int count)
+    {
+        Directory.CreateDirectory(dataRoot);
+
+        var builder = new System.Text.StringBuilder(count * 220);
+        builder.Append("{\n  \"schemaVersion\": 1,\n  \"tasks\": [");
+
+        for (var i = 0; i < count; i++)
+        {
+            var id = $"task-{i:D5}";
+            builder.Append(i == 0 ? "\n" : ",\n");
+            builder.Append("    {\n");
+            builder.Append("      \"taskId\": \"").Append(id).Append("\",\n");
+            builder.Append("      \"name\": \"任务 ").Append(i).Append("\",\n");
+            builder.Append("      \"rootA\": \"C:\\\\a-").Append(id).Append("\",\n");
+            builder.Append("      \"rootB\": \"D:\\\\b-").Append(id).Append("\",\n");
+            builder.Append("      \"direction\": \"TwoWay\",\n");
+            builder.Append("      \"conflictPolicy\": \"KeepBoth\"\n");
+            builder.Append("    }");
+        }
+
+        builder.Append("\n  ]\n}\n");
+        File.WriteAllText(Path.Combine(dataRoot, "tasks.json"), builder.ToString());
+
+        // 前置：形状自检。写错格式的话后面所有断言都是无意义的，所以在这里就红。
+        Assert.Equal(count, new TaskStore(dataRoot).Load().Count);
     }
 
     /// <summary>稳定性用的确定性散列（不要 <c>string.GetHashCode</c>：它每个进程不一样）。</summary>
@@ -396,28 +531,28 @@ public sealed class PagedTaskQueryTests : IDisposable
     {
         private readonly IEnumerable<TaskDefinition> _items;
 
-        private readonly Func<string, CancellationToken, ValueTask<TaskSummary?>> _describe;
+        private readonly Func<TaskDefinition, CancellationToken, ValueTask<TaskSummary?>> _describe;
 
         public CountingSource(IEnumerable<TaskDefinition> items)
         {
             // 默认用静态夹具；要量「补全了几次」的用例自己传带计数的委托。
             _items = items;
-            _describe = (taskId, ct) => PagedTaskQueryTests.Describe(taskId, ct);
+            _describe = (definition, ct) => PagedTaskQueryTests.Describe(definition, ct);
         }
 
         public CountingSource(
             IEnumerable<TaskDefinition> items,
-            Func<string, CancellationToken, ValueTask<TaskSummary?>> describe)
+            Func<TaskDefinition, CancellationToken, ValueTask<TaskSummary?>> describe)
         {
             _items = items;
             _describe = describe;
         }
 
         /// <summary>带计数的摘要补全（要被测的实现调用的是**这一个**）。</summary>
-        public ValueTask<TaskSummary?> Describe(string taskId, CancellationToken ct)
+        public ValueTask<TaskSummary?> Describe(TaskDefinition definition, CancellationToken ct)
         {
             Described++;
-            return _describe(taskId, ct);
+            return _describe(definition, ct);
         }
 
         /// <summary>源被枚举过的条目数（累计）。</summary>
