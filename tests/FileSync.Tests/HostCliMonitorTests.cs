@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
 using FileSync.Abstractions.State;
+using FileSync.Engine.Monitoring;
 using FileSync.Host;
+using FileSync.Host.Commands;
 using FileSync.Storage.Journal;
 
 namespace FileSync.Tests;
@@ -68,6 +70,25 @@ public sealed class HostCliMonitorTests : IDisposable
         var result = Run("monitor");
 
         Assert.Equal(ExitCodes.UsageError, result.Code);
+    }
+
+    [Fact]
+    public void 退出码三档_不可达6_需人工5_正常0()
+    {
+        // 端点不可达 → 6
+        Assert.Equal(
+            ExitCodes.EndpointUnavailable,
+            MonitorCommand.ResolveExitCode(new MonitorLoopReport { EndpointAvailable = false }));
+
+        // 有轮次要人拍板（远端看起来被清空 / 恢复未收敛）→ 5
+        Assert.Equal(
+            ExitCodes.ManualInterventionRequired,
+            MonitorCommand.ResolveExitCode(new MonitorLoopReport { EndpointAvailable = true, ManualRounds = 1 }));
+
+        // 正常结束 → 0
+        Assert.Equal(
+            ExitCodes.Success,
+            MonitorCommand.ResolveExitCode(new MonitorLoopReport { EndpointAvailable = true }));
     }
 
     [Fact]

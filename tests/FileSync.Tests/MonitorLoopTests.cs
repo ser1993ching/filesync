@@ -161,6 +161,43 @@ public sealed class MonitorLoopTests
     }
 
     [Fact]
+    public async Task 需要人工处理的轮_单独计数_不算失败轮()
+    {
+        var runner = new RecordingRunner
+        {
+            Outcomes = [MonitorRoundOutcome.RequiresManualIntervention],
+        };
+
+        var loop = NewLoop(runner, maxRounds: 1);
+
+        var report = await loop.RunAsync(CancellationToken.None);
+
+        // 「要人拍板」与「重试一下就会好」是两回事，计数必须分开。
+        Assert.Equal(1, report.ManualRounds);
+        Assert.Equal(0, report.FailedRounds);
+        Assert.Equal(0, report.UnavailableWaits);
+        Assert.True(report.EndpointAvailable);
+    }
+
+    [Fact]
+    public async Task 需要人工处理_不影响后续轮次_监控继续跑()
+    {
+        var runner = new RecordingRunner
+        {
+            Outcomes = [MonitorRoundOutcome.RequiresManualIntervention, MonitorRoundOutcome.Success],
+        };
+
+        var loop = NewLoop(runner, maxRounds: 2);
+        loop.HasChangeAsync = _ => Task.FromResult(true);
+
+        var report = await loop.RunAsync(CancellationToken.None);
+
+        // 本地侧还在变化，仍然需要有人看着 → 监控不因为一次「要人拍板」就退出。
+        Assert.Equal(2, runner.Calls.Count);
+        Assert.Equal(1, report.ManualRounds);
+    }
+
+    [Fact]
     public async Task 其它失败_算失败轮_但不算NAS掉线()
     {
         var runner = new RecordingRunner

@@ -237,6 +237,7 @@ public static class MonitorCommand
                 ["periodicRounds"] = report.PeriodicRounds,
                 ["failedRounds"] = report.FailedRounds,
                 ["unavailableWaits"] = report.UnavailableWaits,
+                ["manualRounds"] = report.ManualRounds,
                 ["endpointAvailable"] = report.EndpointAvailable,
                 ["recoveredAfterOutage"] = report.RecoveredAfterOutage,
                 ["interval"] = AuditOptions.FormatDuration(interval),
@@ -288,12 +289,23 @@ public static class MonitorCommand
                 lines.Add($"⚠ 有 {report.FailedRounds} 轮失败：{report.LastError}");
             }
 
-            // 端点始终不可达 → 退出码 6：不能让脚本以为「同步正常结束」。
-            if (!report.EndpointAvailable)
+            if (report.ManualRounds > 0)
             {
-                var message =
-                    "端点始终不可达：监控期间没有完成任何同步。"
-                    + $"最后错误：{report.LastError}";
+                lines.Add(
+                    $"⚠ 有 {report.ManualRounds} 轮需要人工处理：{report.LastError}"
+                    + "（监控不会替你做破坏性动作）。");
+            }
+
+            // 退出码是对外契约：端点始终不可达 → 6；有轮次要人拍板 → 5；否则 0。
+            // 不能让脚本以为「同步正常结束」。
+            var exitCode = ResolveExitCode(report);
+
+            if (exitCode != ExitCodes.Success)
+            {
+                var message = exitCode == ExitCodes.EndpointUnavailable
+                    ? "端点始终不可达：监控期间没有完成任何同步。"
+                        + $"最后错误：{report.LastError}"
+                    : $"监控期间有 {report.ManualRounds} 轮需要人工处理：{report.LastError}";
 
                 if (!context.Json)
                 {
@@ -303,17 +315,34 @@ public static class MonitorCommand
                     }
                 }
 
-                return CommandOutput.Fail(
-                    context,
-                    "monitor",
-                    ExitCodes.EndpointUnavailable,
-                    message,
-                    diagnostics,
-                    result);
+                return CommandOutput.Fail(context, "monitor", exitCode, message, diagnostics, result);
             }
 
             return CommandOutput.Succeed(context, "monitor", result, diagnostics, lines);
         }
+    }
+
+    /// <summary>
+    /// 监控跑完之后该返回哪个退出码（纯函数，便于逐个情形断言）。
+    ///
+    /// 三档语义：
+    /// <list type="bullet">
+    /// <item><b>6（端点不可用）</b>：端点自始至终不可达 —— 监控什么也没同步成；</item>
+    /// <item><b>5（需人工处理）</b>：有轮次要人拍板（远端看起来被清空 / 恢复未收敛）；</item>
+    /// <item><b>0</b>：正常结束。</item>
+    /// </list>
+    /// 「不可达」优先于「需人工处理」：端点从来没通的时候，先解决连通性。
+    /// </summary>
+    public static int ResolveExitCode(MonitorLoopReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        if (!report.EndpointAvailable)
+        {
+            return ExitCodes.EndpointUnavailable;
+        }
+
+        return report.ManualRounds > 0 ? ExitCodes.ManualInterventionRequired : ExitCodes.Success;
     }
 
     /// <summary>触发原因的人话。</summary>
@@ -366,11 +395,16 @@ public static class MonitorCommand
         }
         catch (EmptySideGuardException ex)
         {
-            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
+            // 远端看起来被清空 —— 要人拍板，不是「再试一次就会好」。
+            return new MonitorRoundResult(
+                MonitorRoundOutcome.RequiresManualIntervention,
+                ex.Message);
         }
         catch (RecoveryBlockedException ex)
         {
-            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
+            return new MonitorRoundResult(
+                MonitorRoundOutcome.RequiresManualIntervention,
+                ex.Message);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -27,6 +27,14 @@ public enum MonitorRoundOutcome
 
     /// <summary>其它失败（权限、空间、计划过期……）：算失败轮，但不当作「NAS 掉线」。</summary>
     Failed = 2,
+
+    /// <summary>
+    /// 需要人工处理才能继续（远端看起来被清空、恢复未收敛）。
+    ///
+    /// 这类情况**不是**「再试一次就会好」：它要的是人拍板（确认远端确实被清空、
+    /// 处理残留操作）。监控必须把它单独报出来，而不是混进「失败轮」里。
+    /// </summary>
+    RequiresManualIntervention = 3,
 }
 
 /// <summary>一轮同步的结果（由调用方填充，循环只关心结局与错误）。</summary>
@@ -97,6 +105,9 @@ public sealed record MonitorLoopReport
 
     /// <summary>端点不可达导致的等待次数。</summary>
     public int UnavailableWaits { get; init; }
+
+    /// <summary>需要人工处理的轮数（远端看起来被清空 / 恢复未收敛）。</summary>
+    public int ManualRounds { get; init; }
 
     /// <summary>结束时端点是否可用（false = 一直在等，从没连上过）。</summary>
     public bool EndpointAvailable { get; init; } = true;
@@ -176,6 +187,7 @@ public sealed class MonitorLoop
         var periodicRounds = 0;
         var failedRounds = 0;
         var unavailableWaits = 0;
+        var manualRounds = 0;
         var needsRecovery = false;
         var announcedWait = false;
         string? lastError = null;
@@ -211,6 +223,14 @@ public sealed class MonitorLoop
             nextRoundAllowedAt = _clock() + startupWait;
             announcedWait = true;
             EnteredWait?.Invoke(startupWait);
+        }
+        else if (startupResult.Outcome == MonitorRoundOutcome.RequiresManualIntervention)
+        {
+            manualRounds++;
+            needsRecovery = true;
+            lastError = startupResult.Error;
+            _failureStreak++;
+            nextRoundAllowedAt = _clock() + FailureDelay(_failureStreak);
         }
         else
         {
@@ -312,6 +332,16 @@ public sealed class MonitorLoop
 
                         break;
 
+                    case MonitorRoundOutcome.RequiresManualIntervention:
+                        // 需要人拍板的事：单独计数（不混进失败轮），但**不结束监控** ——
+                        // 本地侧仍在变化，仍然需要有人看着。监控结束时由 Host 报成退出码 5。
+                        manualRounds++;
+                        needsRecovery = true;
+                        lastError = result.Error;
+                        _failureStreak++;
+                        nextRoundAllowedAt = _clock() + FailureDelay(_failureStreak);
+                        break;
+
                     default:
                         failedRounds++;
                         needsRecovery = true;
@@ -343,6 +373,7 @@ public sealed class MonitorLoop
             PeriodicRounds = periodicRounds,
             FailedRounds = failedRounds,
             UnavailableWaits = unavailableWaits,
+            ManualRounds = manualRounds,
             EndpointAvailable = !_waitPolicy.IsWaiting,
             EverUnavailable = _waitPolicy.EverUnavailable,
             RecoveredAfterOutage = recoveredAfterOutage,
