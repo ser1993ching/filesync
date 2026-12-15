@@ -115,6 +115,21 @@ public sealed record SyncEngineOptions
     /// null = 不接入监控（默认）：行为与阶段 2 完全一致。
     /// </summary>
     public string? MonitorStatePath { get; init; }
+
+    /// <summary>
+    /// 任务租约接入（T2.4 第二刀）。
+    ///
+    /// null = **不接管**（默认）：单客户端行为与以前完全一模一样。
+    /// 配了之后引擎会在开跑前拿租约、每个阶段边界续租、**执行破坏性动作前复核**、结束时释放。
+    ///
+    /// 为什么默认不接管：多客户端互斥一旦打开，行为变化是用户可见的
+    /// （第二个客户端会拿到「另一个客户端正在同步」而不是真的去同步）。
+    /// 何时打开由 Host 决定（与「多客户端模式」开关一起上），而不是默默改掉每一轮的语义。
+    ///
+    /// 预览模式（<see cref="PreviewOnly"/>）**不拿租约**：预览只读、不写任何东西，
+    /// 不应该把真正在同步的那个客户端挡在外面。
+    /// </summary>
+    public LeaseWiring? Lease { get; init; }
 }
 
 /// <summary>
@@ -219,6 +234,18 @@ public sealed record SyncRunResult
     /// <summary>本轮是否收口了上一轮留下的可用性丢失（健康扫描完成；删除权限在再下一轮恢复）。</summary>
     public bool CompensationCleared { get; init; }
 
+    /// <summary>本轮持有的任务租约标识（未接入租约时为 null）。</summary>
+    public string? LeaseId { get; init; }
+
+    /// <summary>
+    /// 执行破坏性动作前是否复核过「租约仍属于本进程」（T2.4）。
+    ///
+    /// 为 true 是本轮执行可信的第三个前提（前两个是「两侧扫描完整」「不在补偿窗口」）。
+    /// 未接入租约时恒为 false，**不代表**「没有复核所以不可信」——
+    /// 单客户端模式下本就没有第二个写者。
+    /// </summary>
+    public bool LeaseVerifiedBeforeExecution { get; init; }
+
     /// <summary>
     /// 本轮是否真的推进了基线。
     ///
@@ -285,6 +312,35 @@ public sealed class SyncEngine
         ArgumentNullException.ThrowIfNull(task);
         ArgumentNullException.ThrowIfNull(journal);
 
+        // T2.4（第二刀）：多客户端互斥。拿不到租约就**整轮不启动** —— 一个字节都不读写。
+        // 未配租约（默认）→ lease 为 null → 下面所有分支的行为与阶段 2 完全一致。
+        var lease = _options.Lease is { } wiring && !_options.PreviewOnly
+            ? await LeaseSession.AcquireAsync(wiring, task.TaskId, ct).ConfigureAwait(false)
+            : null;
+
+        try
+        {
+            return await RunRoundAsync(task, journal, baseStore, lease, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            // 释放放在 finally：中途抛错（端点失败 / 取消）也要把租约还回去，
+            // 否则下一个客户端得白等一个租约周期。
+            if (lease is not null)
+            {
+                await lease.ReleaseAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>一轮同步的实际编排（租约已在 <see cref="RunAsync"/> 里拿到）。</summary>
+    private async Task<SyncRunResult> RunRoundAsync(
+        SyncTask task,
+        IStateStore journal,
+        BaseStore? baseStore,
+        LeaseSession? lease,
+        CancellationToken ct)
+    {
         var availability = new Dictionary<string, EndpointAvailabilityTracker>(StringComparer.Ordinal)
         {
             [SideA] = CreateTracker(SideA),
@@ -342,9 +398,16 @@ public sealed class SyncEngine
         {
             ct.ThrowIfCancellationRequested();
 
+            // 每次尝试开头续租：退避等待可能已经吃掉大半个租约，
+            // 拿着一个即将过期的租约去扫描等于把接管窗口白送给别人。
+            if (lease is not null)
+            {
+                await lease.RenewAsync(ct).ConfigureAwait(false);
+            }
+
             try
             {
-                var result = await RunOnceAsync(task, journal, baseStore, context, ct).ConfigureAwait(false);
+                var result = await RunOnceAsync(task, journal, baseStore, context, lease, ct).ConfigureAwait(false);
 
                 // 整轮真的跑完了（两侧都做过实际 IO）——这是唯一能宣告 Healthy 的证据。
                 foreach (var tracker in availability.Values)
@@ -530,6 +593,7 @@ public sealed class SyncEngine
         IStateStore journal,
         BaseStore? baseStore,
         RoundContext context,
+        LeaseSession? lease,
         CancellationToken ct)
     {
         // 1. 启动序列：恢复 → 清理。恢复没收敛就整轮不启动。
@@ -639,6 +703,15 @@ public sealed class SyncEngine
         var destructiveAllowed = IsDestructiveAllowed(scanA, scanB, context);
         var baseStoreForRun = destructiveAllowed ? baseStore : null;
 
+        // T2.4：**破坏性动作之前**复核租约仍属于本进程。
+        // 复核点选在「计划已生成、即将执行」这一刻：扫描可能很久，期间租约可能过期并被
+        // 别的客户端接管；那种情况下执行这份计划就是双写（F10）。
+        // 复核失败直接抛，本轮一个文件都不动。
+        if (lease is not null)
+        {
+            await lease.VerifyAsync(ct).ConfigureAwait(false);
+        }
+
         ExecutionSummary execution;
         try
         {
@@ -671,6 +744,8 @@ public sealed class SyncEngine
             ReconcileRequired = context.ReconcilePending,
             ReconcileForced = context.ForceFullScan && context.ReconcilePending,
             ReconcileReason = context.ReconcileReason,
+            LeaseId = lease?.LeaseId,
+            LeaseVerifiedBeforeExecution = lease is not null,
         };
     }
 
