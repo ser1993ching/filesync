@@ -9,7 +9,14 @@ public enum EndpointCapabilities
     None = 0,
     /// <summary>支持 USN Journal 增量（仅本地 NTFS 可依赖）。</summary>
     UsnJournal = 1 << 0,
-    /// <summary>支持 SMB Change Notification / 文件系统监控提示。</summary>
+    /// <summary>
+    /// 支持 SMB Change Notification / 文件系统监控提示。
+    ///
+    /// **注意语义**：置位只代表「能拿到提示」，**不代表提示可信**。
+    /// 变化通知在任何端上都可能丢事件（缓冲溢出、断线、服务端实现差异），
+    /// 所以 <see cref="FileSync.Abstractions.Changes.IChangeSource.IsReliable"/> 永远可以为 false，
+    /// 最终一致性一律靠周期对账与内容审计。本标志位只影响「要不要装事件源」，不影响对不对账。
+    /// </summary>
     ChangeNotification = 1 << 1,
     /// <summary>支持以不覆盖方式原子创建文件。</summary>
     AtomicCreate = 1 << 2,

@@ -57,6 +57,20 @@ public sealed record TaskSummary
     public string? LeaseOwner { get; init; }
 
     public DateTimeOffset? LeaseExpiresAtUtc { get; init; }
+
+    /// <summary>
+    /// 本任务当前生效的变化提示源类别（如 <c>fsw</c> / <c>smb-cn</c>）；无源为 null。
+    ///
+    /// 这是**能力上报**，不是保证：源存在只意味着「能早一点知道变了」，
+    /// 更不意味着「没收到提示就等于没变」。UI 只能把它当信息展示，不得据此推断同步已完成。
+    /// </summary>
+    public string? ChangeNotificationSource { get; init; }
+
+    /// <summary>
+    /// 该变化提示源是否可信。**当前实现下恒为 false**（FSW 与 SMB CN 都会丢事件），
+    /// 保留该字段是为了让 UI 能如实呈现「本任务只是有提示，不是有保证」。
+    /// </summary>
+    public bool ChangeNotificationReliable { get; init; }
 }
 
 /// <summary>分页结果。</summary>
