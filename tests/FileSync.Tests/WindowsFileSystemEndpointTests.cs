@@ -38,6 +38,34 @@ public sealed class WindowsFileSystemEndpointTests : IDisposable
         _endpoint = WindowsFileSystemEndpoint.CreateProbed(_root, stateRootPath: _stateRoot);
     }
 
+    [Fact]
+    public async Task 根目录消失_枚举失败必须归为端点不可用_而不是路径局部()
+    {
+        // 真机标定（docs/experiments/16-smb-outage-calibration-断联标定.md）：
+        // 远端目录被移走时报 Win32 3（ERROR_PATH_NOT_FOUND）。托管异常的分类把
+        // DirectoryNotFoundException 归成 NotFound —— 而 NotFound 是**路径局部**的
+        // （“跳过这个子树继续扫”）。对**根目录**用那个分类，正好会把
+        // 「整个端点没了」说成「这个子树没了」，于是引擎不写补偿标记、
+        // 监控也不把它记成「NAS 掉线」。
+        //
+        // 另一条硬知识：目录枚举是**惰性**的，错误在第一次 MoveNext 时才抛 ——
+        // 所以错误必须在**迭代处**翻译，否则它会以裸 IOException 冒出扫描器。
+        var endpoint = WindowsFileSystemEndpoint.CreateProbed(_root, stateRootPath: _stateRoot);
+
+        Directory.Delete(_root, recursive: true);
+
+        var exception = await Assert.ThrowsAsync<EndpointException>(async () =>
+        {
+            await foreach (var _ in endpoint.EnumerateAsync(RelativePath.Root, CancellationToken.None))
+            {
+                // 不应该有任何条目。
+            }
+        });
+
+        Assert.Equal(EndpointErrorKind.EndpointUnavailable, exception.Kind);
+        Assert.True(exception.IsAvailabilityLoss, "根目录读不出来 = 端点不可用，必须能触发补偿窗口。");
+    }
+
     public void Dispose()
     {
         foreach (var directory in new[] { _root, _stateRoot })

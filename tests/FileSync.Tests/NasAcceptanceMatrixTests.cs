@@ -234,6 +234,43 @@ public sealed class NasAcceptanceMatrixTests : IDisposable
         Assert.Contains("denied", result.Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    [SmbFact]
+    public void 远端目录消失_这一轮被记为端点不可达_本地文件一个不少()
+    {
+        // 真机标定（docs/experiments/16-smb-outage-calibration-断联标定.md）：
+        // 这台 NAS 上「远端目录被移走」报 Win32 3（ERROR_PATH_NOT_FOUND）。
+        // 它必须被归成**端点不可用**，不能归成「路径局部」——
+        // 否则引擎不会写补偿标记（下一轮就可能把「读不到的远端」当成「空的远端」）。
+        var taskId = AddTask("vanished");
+
+        File.WriteAllText(Path.Combine(_localRoot, "keep.txt"), "基线内容");
+        Assert.Equal(ExitCodes.Success, Run("sync", "--task-id", taskId, "--run").Code);
+
+        // 断线：把远端同步目录改名（共享路径被移走）。
+        var hidden = _nasRoot + "-hidden";
+        Directory.Move(_nasRoot, hidden);
+        _createdOnNas.Remove(_nasRoot);
+        _createdOnNas.Add(hidden);
+
+        var during = Run("--json", "sync", "--task-id", taskId, "--run");
+
+        // 退出码 6 = 端点或环境不可用（不是 3 配置错、也不是 4 同步失败）。
+        Assert.Equal(ExitCodes.EndpointUnavailable, during.Code);
+
+        // 诊断必须带原始 Win32 错误码（现场排障的第一手证据）。
+        // 注意：--json 模式下诊断在 **输出** 里（stderr 只给人类可读行）。
+        var payload = during.Output;
+        Assert.Contains("Win32 错误 3", payload, StringComparison.Ordinal);
+        Assert.Contains("endpoint_unavailable", payload, StringComparison.Ordinal);
+
+        // 零删除。
+        Assert.True(File.Exists(Path.Combine(_localRoot, "keep.txt")), "端点不可用期间本地文件被删了 —— 数据破坏。");
+
+        Directory.Move(hidden, _nasRoot);
+        _createdOnNas.Remove(hidden);
+        _createdOnNas.Add(_nasRoot);
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     /// <summary>建任务并返回 task id。</summary>

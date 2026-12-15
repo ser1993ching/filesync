@@ -139,8 +139,35 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     {
         ct.ThrowIfCancellationRequested();
 
-        var probe = new EndpointCapabilityProbe(Descriptor.CanonicalRootPath);
-        var report = probe.Probe();
+        EndpointCapabilityReport report;
+
+        try
+        {
+            report = new EndpointCapabilityProbe(Descriptor.CanonicalRootPath).Probe();
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or System.Security.SecurityException)
+        {
+            // **根**探测失败 = 这一侧整体不可用，不是「某个子路径读不到」。
+            //
+            // 必须归成 EndpointUnavailable（而不是 NotFound / TransientIo）：
+            // 端点不可用期间，依赖「远端缺失」的删除判定必须暂停 ——
+            // 否则「读不到的根」会被当成「空的根」，本地文件就被当成「用户在 NAS 上删了」（伪删除）。
+            //
+            // 真机实测（docs/experiments/16-smb-outage-calibration-断联标定.md）：
+            // 这台 NAS 上「远端目录被移走」报 **Win32 3**（ERROR_PATH_NOT_FOUND），
+            // 而托管异常的分类把 DirectoryNotFoundException 归成 NotFound ——
+            // NotFound 是**路径局部**的（“跳过这个子树继续扫”），
+            // 于是补偿窗口不会打开、监控也不会把它记成「NAS 掉线」。
+            // 同一个探针在 CLI 构造端点时已经被归成 EndpointUnavailable（退出码 6），
+            // 这里必须与它一致：不然「构造时能用、跑起来就不算不可用」会很怪。
+            throw new EndpointException(
+                EndpointErrorKind.EndpointUnavailable,
+                EndpointDiagnostics.Describe(Descriptor.CanonicalRootPath, ex),
+                RelativePath.Root,
+                ex);
+        }
 
         return ValueTask.FromResult(new EndpointProbeResult
         {
@@ -174,25 +201,70 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         var files = EnumerateSafely(() => Directory.EnumerateFiles(absolute), directory);
         var directories = EnumerateSafely(() => Directory.EnumerateDirectories(absolute), directory);
 
-        foreach (var file in files)
+        // 枚举是**惰性**的：目录读不出来这个错误在**第一次 MoveNext 时**才抛，
+        // 不在工厂调用里。所以 try/catch 必须包住**取下一个条目**，而不是包住 EnumerateSafely。
+        //
+        // 不包住的后果（真机实测，docs/experiments/16-smb-outage-calibration-断联标定.md）：
+        // 远端目录被移走时，异常以裸 IOException 形态冒出扫描器 ——
+        // 而扫描器「根目录的失败要当端点级错误抛出」的约定就落空了：
+        // 引擎拿不到结构化分类，于是不写补偿标记、监控也不把它记成「NAS 掉线」。
+        //
+        // 注意：C# 不允许在带 catch 的 try 里 yield return，所以 try 只包住 MoveNext。
+        using (var fileEnumerator = files.GetEnumerator())
         {
-            ct.ThrowIfCancellationRequested();
-
-            var entry = await DescribeAsync(file, ct).ConfigureAwait(false);
-            if (entry is not null)
+            while (true)
             {
-                yield return entry;
+                bool moved;
+                try
+                {
+                    moved = fileEnumerator.MoveNext();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw Translate(ex, directory);
+                }
+
+                if (!moved)
+                {
+                    break;
+                }
+
+                ct.ThrowIfCancellationRequested();
+
+                var entry = await DescribeAsync(fileEnumerator.Current, ct).ConfigureAwait(false);
+                if (entry is not null)
+                {
+                    yield return entry;
+                }
             }
         }
 
-        foreach (var child in directories)
+        using (var directoryEnumerator = directories.GetEnumerator())
         {
-            ct.ThrowIfCancellationRequested();
-
-            var entry = await DescribeAsync(child, ct).ConfigureAwait(false);
-            if (entry is not null)
+            while (true)
             {
-                yield return entry;
+                bool moved;
+                try
+                {
+                    moved = directoryEnumerator.MoveNext();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw Translate(ex, directory);
+                }
+
+                if (!moved)
+                {
+                    break;
+                }
+
+                ct.ThrowIfCancellationRequested();
+
+                var entry = await DescribeAsync(directoryEnumerator.Current, ct).ConfigureAwait(false);
+                if (entry is not null)
+                {
+                    yield return entry;
+                }
             }
         }
     }
@@ -1075,6 +1147,21 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     private static EndpointException Translate(Exception ex, RelativePath? path)
     {
         var kind = WindowsErrorClassifier.Classify(ex);
+
+        // **根目录读不出来 = 这一侧整体不可用**，不是「某个子目录没了」。
+        //
+        // 归成 EndpointUnavailable 的理由：端点不可用期间，依赖「远端缺失」的删除判定必须暂停；
+        // 否则「读不到的根」会被当成「空的根」，本地文件就被当成「用户在 NAS 上删了」（伪删除）。
+        //
+        // 真机实测（docs/experiments/16-smb-outage-calibration-断联标定.md）：
+        // 这台 NAS 上「远端目录被移走」报 Win32 3（ERROR_PATH_NOT_FOUND），
+        // 而 NotFound 是**路径局部**的分类（“跳过这个子树继续扫”）——
+        // 对根目录用那个分类，正好会把「整个端点没了」说成「这个子树没了」。
+        if (path is { IsRoot: true } && kind is EndpointErrorKind.NotFound or EndpointErrorKind.TransientIo)
+        {
+            kind = EndpointErrorKind.EndpointUnavailable;
+        }
+
         return new EndpointException(kind, ex.Message, path, ex);
     }
 }
