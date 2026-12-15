@@ -1,0 +1,97 @@
+using System.Text.Json.Nodes;
+using FileSync.Host.Commands;
+
+namespace FileSync.Host.Ipc;
+
+/// <summary>
+/// IPC 命令：<c>ipc serve [--pipe &lt;名&gt;]</c>。
+///
+/// 它是 Host 的**服务形态**：起来之后阻塞在命名管道上，直到 Ctrl+C（令牌取消）
+/// 或客户端发来 <c>Shutdown</c>。
+///
+/// 未经 <c>--json</c> 时只在 stderr 打一行「正在监听」，给终端里的人一个反馈；
+/// <c>--json</c> 模式下 stdout 只输出**一条**「服务已就绪」信封，然后静默 ——
+/// 脚本按行读 stdout 时不会被日志淹没。结束时（无论成功或取消）都**不**再输出半截字节：
+/// 服务日志属于 stderr。
+///
+/// 这个命令**不写任何文件**：任务清单由别的命令写，这里只读。
+/// </summary>
+public static class IpcCommand
+{
+    private static readonly CommandSpec Spec = new("ipc", ["pipe"], []);
+
+    /// <summary>执行 <c>ipc serve</c>。</summary>
+    public static async Task<int> RunAsync(CliContext context, string[] tokens, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(tokens);
+
+        if (tokens.Length == 0 || tokens[0] != "serve")
+        {
+            return CommandOutput.Fail(
+                context,
+                "ipc",
+                ExitCodes.UsageError,
+                tokens.Length == 0
+                    ? "ipc 需要一个子命令（目前只有 serve）。"
+                    : $"ipc 不认识子命令 '{tokens[0]}'（目前只有 serve）。");
+        }
+
+        var parsed = CliOptions.Parse(tokens[1..], Spec);
+        if (!parsed.Ok)
+        {
+            return CommandOutput.Fail(context, "ipc", ExitCodes.UsageError, parsed.Error!);
+        }
+
+        var pipeName = parsed.Value("pipe") ?? SessionHost.DefaultPipeName();
+
+        var invalid = SessionHost.ValidatePipeName(pipeName);
+        if (invalid is not null)
+        {
+            return CommandOutput.Fail(context, "ipc", ExitCodes.UsageError, invalid);
+        }
+
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        var query = PagedTaskQuery.ForDataRoot(context.DataRoot);
+        var host = new SessionHost(query, stopping.Cancel);
+
+        // 先写就绪信息再开始接受连接：反过来的话脚本读不到「已就绪」就已经有连接进来了。
+        if (context.Json)
+        {
+            context.Output.WriteLine(JsonEnvelope.Success(
+                "ipc",
+                new JsonObject
+                {
+                    ["subcommand"] = "serve",
+                    ["pipe"] = pipeName,
+                    ["maxLimit"] = PagedTaskQuery.MaxLimit,
+                    ["schemaVersion"] = IpcProtocol.SchemaVersion,
+                },
+                new JsonObject
+                {
+                    ["dataRoot"] = context.DataRoot,
+                    ["startedAtUtc"] = DateTimeOffset.UtcNow.ToString(
+                        "O",
+                        System.Globalization.CultureInfo.InvariantCulture),
+                }));
+        }
+        else
+        {
+            context.Output.WriteLine($"IPC 服务已就绪：管道 {pipeName}（Ctrl+C 退出）");
+        }
+
+        try
+        {
+            await host.RunAsync(pipeName, stopping.Token).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 同名管道已被另一个进程持有：这是「环境已占用」，不是配置错误。
+            return CommandOutput.Fail(context, "ipc", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+
+        // Ctrl+C 与 Shutdown 都是**正常结束**（退出码 0）：用户主动停服务不是失败。
+        return ExitCodes.Success;
+    }
+}

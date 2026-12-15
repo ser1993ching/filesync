@@ -1,0 +1,490 @@
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using FileSync.Abstractions.Ipc;
+
+namespace FileSync.Host.Ipc;
+
+/// <summary>
+/// 命名管道上的 IPC 服务端（T4.1）。
+///
+/// ### 管道名为什么必须带用户标识
+///
+/// 命名管道在 Windows 上是**全局命名空间**（<c>\\.\pipe\&lt;name&gt;</c>）：
+/// 一个固定的名字意味着同一台机器上的多个用户、多个登录会话共用同一个名字。
+/// 后果不是「连不上」，而是更糟的几种：
+/// <list type="bullet">
+/// <item>第二个用户启动 Host 时报「管道已存在」或**把第一个用户的 Host 挤掉**；</item>
+/// <item>更危险的方向：一个冒充者先建同名管道，等 UI 连上来 —— UI 会把自己的
+/// 请求（任务路径、任务 id）送给它。名字带当前用户 SID 后，两件事都不会发生。</item>
+/// </list>
+/// 因此默认名是 <c>FileSync.Host.&lt;用户 SID&gt;</c>，并且**只用**
+/// <see cref="PipeOptions.CurrentUserOnly"/> 建管道（在名字之外再加一道内核层的门）：
+/// 名字是给人看的，权限位才是真正拦人的。
+///
+/// ### 协议
+///
+/// 请求一行 JSON，应答一行 JSON（见 <see cref="IpcProtocol"/>）。连接是**短连接**：
+/// 一条连接上可以连发多条请求，每条都立刻得到一条应答；应答对象用完即弃，
+/// 服务端不缓存任何请求/应答（UI 侧同样只存当前页）。
+///
+/// ### 输入长度上限
+///
+/// 一行超过 <see cref="MaxRequestBytes"/> 就直接回 <c>ok=false</c> 并丢弃这条连接。
+/// 没有上限的话，一个恶意或有 bug 的客户端只要不停写、不写换行，就能让 Host
+/// （一个常驻服务进程）把整条数据无限缓冲进内存 —— 那是「用 3 个字节的服务费打挂服务端」。
+/// 上限取 64 KiB：正常请求是 200 字节级，留三个数量级的余量给将来的字段，
+/// 又远小于任何真实列表数据（列表在应答里，不在请求里）。
+///
+/// ### 取消
+///
+/// 每条连接与整个接受循环都吃同一个 <see cref="CancellationToken"/>。取消时：
+/// 连接处理返回、<see cref="NamedPipeServerStream"/> 在 <c>finally</c> 里被 Dispose
+/// （内核会撤掉管道名），<see cref="RunAsync"/> 正常返回而不是抛异常。
+/// </summary>
+public sealed class SessionHost
+{
+    /// <summary>默认管道名前缀；完整名字是「前缀 + 当前用户 SID」。</summary>
+    public const string DefaultPipePrefix = "FileSync.Host";
+
+    /// <summary>单行请求的字节上限（64 KiB，不含换行）。</summary>
+    public const int MaxRequestBytes = 64 * 1024;
+
+    /// <summary>管道名里不允许出现的字符（Windows 管道名就是文件名的一部分）。</summary>
+    private static readonly char[] InvalidPipeNameChars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+    private readonly PagedTaskQuery _query;
+
+    private readonly Action? _onShutdownRequested;
+
+    /// <summary>
+    /// 构造服务端。
+    /// </summary>
+    /// <param name="query">分页查询（ListTasks 用）。</param>
+    /// <param name="onShutdownRequested">
+    /// 收到 <c>Shutdown</c> 后的回调（<c>ipc serve</c> 用它停掉接受循环）。
+    /// 为 null 时只应答、不停止 —— 单元测试可以直接驱动单条连接而不停服务。
+    /// </param>
+    public SessionHost(PagedTaskQuery query, Action? onShutdownRequested = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        _query = query;
+        _onShutdownRequested = onShutdownRequested;
+    }
+
+    /// <summary>
+    /// 本机默认管道名：<c>FileSync.Host.&lt;用户 SID&gt;</c>。
+    /// 取不到 SID（理论上只有非 Windows 才会发生）时回落到用户名，再加一段进程级说明，
+    /// 而不是回落到一个全局固定名。
+    /// </summary>
+    public static string DefaultPipeName()
+    {
+        string identity;
+
+        try
+        {
+            // CA1416 的“可到达所有平台”是分析器的保守推断：FileSync.Host 只在 Windows 上跑
+            // （整个 Platform.Windows 模块都是 Win32），这里显式判一次平台只是让分析器闭嘴，
+            // 非 Windows 分支也不会被跑到。
+            identity = OperatingSystem.IsWindows()
+                ? WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
+                : Environment.UserName;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or InvalidOperationException)
+        {
+            identity = Environment.UserName;
+        }
+
+        // SID 里全是 S-1-5-... 这种字符，管道名合法；只是统一做一次过滤，将来换成别的东西也不会出事。
+        var sanitized = new string([.. identity.Where(ch => !InvalidPipeNameChars.Contains(ch))]);
+
+        return DefaultPipePrefix + "." + (sanitized.Length == 0 ? "unknown" : sanitized);
+    }
+
+    /// <summary>
+    /// 校验管道名能否直接用作 <c>\\.\pipe\</c> 下的名字。
+    /// </summary>
+    /// <returns>合法返回 null，否则返回可读原因。</returns>
+    public static string? ValidatePipeName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "管道名不能为空。";
+        }
+
+        if (name.Length > 200)
+        {
+            return $"管道名过长（{name.Length} 个字符，上限 200）。";
+        }
+
+        var bad = name.FirstOrDefault(ch => InvalidPipeNameChars.Contains(ch));
+        if (bad != default)
+        {
+            return $"管道名里不能包含 '{bad}'。";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 接受连接直到取消或收到 <c>Shutdown</c>。
+    ///
+    /// 串行处理连接：UI 是单进程单窗口、请求都是小查询；并发写同一份状态的收益抵不上
+    /// 「两个请求交错改同一件事」的复杂度。真需要并发时再按需加，而不是现在猜。
+    /// </summary>
+    /// <param name="pipeName">管道名（见 <see cref="DefaultPipeName"/>）。</param>
+    /// <param name="ct">取消令牌。</param>
+    public async Task RunAsync(string pipeName, CancellationToken ct)
+    {
+        var invalid = ValidatePipeName(pipeName);
+        if (invalid is not null)
+        {
+            throw new ArgumentException(invalid, nameof(pipeName));
+        }
+
+        var stopping = new CancellationTokenSource();
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
+
+        try
+        {
+            while (!linked.IsCancellationRequested)
+            {
+                // 每次 accept 用一条新的服务端流：NamedPipeServerStream 连过一次就不能再 accept
+                // （Disconnect 之后复用有竞态，且会留下「已连接」状态）。
+                NamedPipeServerStream server;
+                try
+                {
+                    server = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.InOut,
+                        maxNumberOfServerInstances: 1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+                    // 注意：这条 server 在 finally 里 Dispose —— 包括 accept 被取消的情形。
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    throw new InvalidOperationException(
+                        $"无法创建命名管道 '{pipeName}'：{ex.Message}（可能已有同名管道由别的进程持有）。",
+                        ex);
+                }
+
+                try
+                {
+                    await server.WaitForConnectionAsync(linked.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    server.Dispose();
+                    break;
+                }
+                catch (IOException)
+                {
+                    // accept 失败（客户端在连上的一瞬间放弃）不是故障：下一条连接照常接受。
+                    server.Dispose();
+                    continue;
+                }
+
+                try
+                {
+                    await HandleConnectionAsync(server, stopping, linked.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    server.Dispose();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        {
+            // 取消是正常退出路径，不往上抛。
+        }
+        finally
+        {
+            stopping.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 处理一条已连接的管道：逐行读请求、逐行写应答。
+    ///
+    /// 断开时静默结束（客户端关了连接是正常事件），只有「行太长 / JSON 坏了」才主动断开。
+    /// </summary>
+    public async Task HandleConnectionAsync(
+        Stream stream,
+        CancellationTokenSource? stopping,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        using var reader = new StreamReader(
+            stream,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            detectEncodingFromByteOrderMarks: false,
+            bufferSize: 4096,
+            leaveOpen: true);
+
+        using var writer = new StreamWriter(
+            stream,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            bufferSize: 4096,
+            leaveOpen: true)
+        {
+            AutoFlush = true,
+            NewLine = "\n",
+        };
+
+        while (!ct.IsCancellationRequested)
+        {
+            var line = await ReadLineLimitedAsync(reader, MaxRequestBytes, ct).ConfigureAwait(false);
+
+            if (line is not { } request)
+            {
+                // 对端正常关闭。
+                return;
+            }
+
+            if (request.Overflowed)
+            {
+                // 超长：先回一条可读的失败应答再断连接。不断连接的话，剩下的半行会被当成下一条请求，
+                // 于是「一个坏客户端」会持续污染后续所有请求。
+                await WriteAsync(
+                    writer,
+                    ErrorResponse.From(
+                        null,
+                        $"请求行超过 {MaxRequestBytes} 字节上限，已丢弃并断开该连接。"),
+                    ct).ConfigureAwait(false);
+
+                return;
+            }
+
+            if (request.Text.Length == 0)
+            {
+                // 空行：keep-alive 探活或写方手抖，跳过不报错（否则探活会被当成协议错）。
+                continue;
+            }
+
+            var (response, shutdown) = await DispatchAsync(request.Text, ct).ConfigureAwait(false);
+
+            await WriteAsync(writer, response, ct).ConfigureAwait(false);
+
+            if (shutdown)
+            {
+                // Shutdown：应答先送出去，再停服务。
+                //
+                // 顺序不能反：先停会把客户端要的那条应答吞掉，客户端只看到「连接被重置」，
+                // 分不清是「服务端有序退出」还是「服务端崩了」。
+                //
+                // 回调与 stopping 都要走：回调是构造方给的外声（<c>ipc serve</c> 用它停掉接受循环），
+                // stopping 停的是本次连接的读循环。但是如果在收到 shutdown 后要 return，
+                // 这里只做「通知」，返回由外层处理。
+                stopping?.Cancel();
+
+                _onShutdownRequested?.Invoke();
+
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 处理一行请求，返回应答与「是否要求服务端退出」。
+    ///
+    /// **任何失败都变成应答，不抛给调用方**：IPC 的可靠性靠「每条请求必有一条应答」，
+    /// 一个 500 的异常把连接打掉，UI 就没法解释发生了什么。
+    /// </summary>
+    public async ValueTask<(IpcResponse Response, bool Shutdown)> DispatchAsync(string line, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+
+        IpcRequestEnvelope? envelope;
+
+        try
+        {
+            envelope = JsonSerializer.Deserialize<IpcRequestEnvelope>(line, IpcProtocol.Options);
+        }
+        catch (JsonException ex)
+        {
+            return (ErrorResponse.From(null, $"请求不是合法 JSON：{ex.Message}"), false);
+        }
+
+        if (envelope is null)
+        {
+            return (ErrorResponse.From(null, "请求是空 JSON（null）。"), false);
+        }
+
+        var request = envelope.ToRequest(out var envelopeError);
+
+        if (request is null)
+        {
+            return (ErrorResponse.From(envelope.Kind, envelopeError ?? "请求无法识别。"), false);
+        }
+
+        switch (request)
+        {
+            case ListTasksRequest list:
+                return (await ListTasksAsync(list, ct).ConfigureAwait(false), false);
+
+            case GetTaskStatusRequest status:
+                return (await GetTaskStatusAsync(status, ct).ConfigureAwait(false), false);
+
+            case ShutdownRequest:
+                return (new ShutdownResponse(), true);
+
+            default:
+                // 理论上不可达（ToRequest 已经穷举），但留一条可读的兜底而不是 throw。
+                return (ErrorResponse.From(request.Kind, $"Host 不支持请求类型 '{request.Kind}'。"), false);
+        }
+    }
+
+    private async ValueTask<IpcResponse> ListTasksAsync(ListTasksRequest request, CancellationToken ct)
+    {
+        try
+        {
+            var page = await _query.QueryAsync(request.Offset, request.Limit, ct).ConfigureAwait(false);
+
+            return new ListTasksResponse { Page = page };
+        }
+        catch (TaskQueryException ex)
+        {
+            // 用法错误与「任务清单坏了」都回 ok=false：UI 的处理都是「显示这句话」，不分支。
+            return new ListTasksResponse { Ok = false, Error = ex.Message };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            // 兜底：IPC 端口上绝不能因为一次读盘失败就断连接。
+            return new ListTasksResponse { Ok = false, Error = $"查询任务列表失败：{ex.Message}" };
+        }
+    }
+
+    private async ValueTask<IpcResponse> GetTaskStatusAsync(GetTaskStatusRequest request, CancellationToken ct)
+    {
+        try
+        {
+            // 单条查询复用同一份分页管道：首页拿不到就按页往后找（每页 MaxLimit 条），
+            // 不在 Host 里另写一套「全量 Load + FirstOrDefault」—— 那正是要被消掉的形状。
+            var page = await _query.QueryAsync(0, PagedTaskQuery.MaxLimit, ct).ConfigureAwait(false);
+
+            var found = page.Items.FirstOrDefault(item =>
+                string.Equals(item.TaskId, request.TaskId, StringComparison.OrdinalIgnoreCase));
+
+            if (found is null && page.TotalCount > page.Items.Count)
+            {
+                found = await FindLaterPageAsync(request.TaskId, page.TotalCount, ct).ConfigureAwait(false);
+            }
+
+            return found is null
+                ? new GetTaskStatusResponse { Ok = false, Error = $"任务不存在：{request.TaskId}" }
+                : new GetTaskStatusResponse { Task = found };
+        }
+        catch (TaskQueryException ex)
+        {
+            return new GetTaskStatusResponse { Ok = false, Error = ex.Message };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return new GetTaskStatusResponse { Ok = false, Error = $"查询任务状态失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>按页往后找（每页 <see cref="PagedTaskQuery.MaxLimit"/> 条）。</summary>
+    private async ValueTask<TaskSummary?> FindLaterPageAsync(string taskId, int totalCount, CancellationToken ct)
+    {
+        for (var offset = PagedTaskQuery.MaxLimit; offset < totalCount; offset += PagedTaskQuery.MaxLimit)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var page = await _query.QueryAsync(offset, PagedTaskQuery.MaxLimit, ct).ConfigureAwait(false);
+
+            var found = page.Items.FirstOrDefault(item =>
+                string.Equals(item.TaskId, taskId, StringComparison.OrdinalIgnoreCase));
+
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    private static async ValueTask WriteAsync(StreamWriter writer, IpcResponse response, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // 应答即用即抛：序列化成字符串后立刻写掉，不在服务端保留任何应答对象。
+        await writer.WriteLineAsync(IpcProtocol.Serialize(response).AsMemory(), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 读一行，**带硬上限**。
+    /// </summary>
+    /// <returns>
+    /// null = 对端已关闭；否则给出文本与「是否超限」（超限时文本是被丢弃后的残余，调用方不应使用）。
+    /// </returns>
+    private static async ValueTask<LineResult?> ReadLineLimitedAsync(
+        StreamReader reader,
+        int maxBytes,
+        CancellationToken ct)
+    {
+        var builder = new StringBuilder();
+        var buffer = new char[1024];
+        var bytes = 0;
+
+        while (true)
+        {
+            int read;
+            try
+            {
+                read = await reader.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // 客户端在写一半时断开：当作正常结束，不是服务端故障。
+                return null;
+            }
+
+            if (read == 0)
+            {
+                return builder.Length == 0 ? null : new LineResult(builder.ToString(), false);
+            }
+
+            for (var i = 0; i < read; i++)
+            {
+                var ch = buffer[i];
+
+                if (ch == '\n')
+                {
+                    // 去掉 \r（允许 CRLF），返回这一行。
+                    var text = builder.ToString();
+                    return new LineResult(text.EndsWith('\r') ? text[..^1] : text, false);
+                }
+
+                // 用 UTF-8 的最坏情况（3 字节/char 足够覆盖 BMP；中文 3 字节）估算字节数，
+                // 不必真的编码一遍：这里要的是「有没有明显超限」，不是精确计数。
+                bytes += ch <= 0x7F ? 1 : ch <= 0x7FF ? 2 : 3;
+
+                if (bytes > maxBytes)
+                {
+                    return new LineResult(string.Empty, true);
+                }
+
+                builder.Append(ch);
+            }
+        }
+    }
+
+    private readonly record struct LineResult(string Text, bool Overflowed);
+}
