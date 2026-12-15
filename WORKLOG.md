@@ -1523,3 +1523,64 @@ filesync monitor --task-id <id> [--interval 15m] [--poll-interval 1s] [--max-rou
 - 空闲时段内的**限速**、**分级扫描**（T2.6 另外两项）、后台定时器：未做。
 - T2.7 真实 NAS 验收：NAS 掉线，脚本就绪待重跑（四类验收里「断线恢复」「权限撤销」仍需管理员权限，
   见 `docs/experiments/10-真实NAS实测-能力矩阵与空侧数据破坏.md` §7）。
+
+## 54. 2026-12-15：T2.2 凭据部分 —— 凭据走 Windows 凭据管理器（不落明文）
+
+> NAS 仍然掉线（`ping` 丢包 100%、445 不可达），T2.7 验收继续挂着；
+> 于是做 T2.2 里唯一还没动的部分：**凭据**。
+> 规范要求「凭据走 Windows Credential Manager / DPAPI，**不得落明文配置/日志**」（`docs/任务计划.md` §2）。
+
+### 54.1 为什么不是「自己加密一个文件」
+
+自己加密就得自己管密钥，密钥又得有地方放 —— 最后往往会退化成「配置文件里一串 base64」，
+一旦进了日志/备份/工单截图就是泄密。凭据管理器是 OS 提供的、按用户加密的实现：
+**我们既不决定算法也不持有密钥材料，磁盘上根本没有明文。**
+所以这一刀只做「把凭据交给 OS」，不做任何自定义加密（DPAPI 也是同一类方案，此处不需要）。
+
+### 54.2 实现（`src/FileSync.Platform.Windows/Credentials/`）
+
+`WindowsCredentialStore` + `Native/CredentialNative.cs`（`CredWriteW` / `CredReadW` / `CredDeleteW` / `CredFree`，
+通用凭据 + `CRED_PERSIST_LOCAL_MACHINE`）。几条刻意的选择：
+
+| 选择 | 为什么 |
+|---|---|
+| 目标名按**共享**归一：`\\NAS\Share\项目\A` → `FileSync:\\nas\share` | 同一个共享有无数种写法，凭据不该「配了却不生效」 |
+| 目标名里**不含密钥材料** | 它可能出现在 `cmdkey /list`、日志、截图里 |
+| 密钥块 **UTF-16LE** | 与 Windows 自己的密码块一致，中文/①②③ 往返不变形 |
+| 超 2560 字节（`CRED_MAX_CREDENTIAL_BLOB_SIZE`）**明确拒绝** | 让系统截断的话，密码只会在认证时以「失败」出现，几乎无法排查 |
+| 不抛异常，返回 `CredentialStoreResult` | 「没配凭据」是正常状态，不是 bug；调用方要能按状态降级 |
+| 错误分类含 `EnvironmentUnsupported`（Win32 1312） | 服务账户/CI 没有交互式登录会话，要说人话，而不是甩一个数字 |
+| `StoredCredential.ToString()` 遮蔽密钥、结果对象与消息**永不含密钥** | 凭据对象最容易被顺手打进日志 |
+
+### 54.3 用例（15 项，真写当前用户的凭据管理器）
+
+真存真读真删（目标名 `FileSync:test-<guid>`，用完即清，跑完 `cmdkey /list` 无残留）：
+
+1. 保存后能读回，用户名与密钥一字不差（含中文与 ①②③）；
+2. 删除后读不到，且删除**幂等**（不存在也算成功）；
+3. 不存在的目标返回 `NotFound` 而不是抛异常；
+4. 同名目标重复保存 → 后写覆盖前写；
+5. 空目标 / 空用户名 / 空密钥 → 拒绝（3 个 Theory）；
+6. 超长密钥 → 明确拒绝且消息里**不含密钥内容**；
+7. `StoredCredential.ToString()` 与结果对象都不泄露密钥；
+8. 端点路径归一化 5 种写法 → 同一目标名（另加一条：不同共享必须不同）。
+
+环境差异用**显式断言**处理：没有交互式登录会话时 `Save` 返回
+`EnvironmentUnsupported`/`AccessDenied`，用例断言「确实是这两个码之一」后跳过后续步骤 ——
+不是静默通过（拿到别的错误码照样红）。
+
+变异检验：让 `TryRead` 返回空密钥 → **2 项变红**；还原后 15/15 绿。
+
+### 54.4 门禁
+
+- Build：**0 warning / 0 error**。
+- 凭据用例 **15 项**全绿；全量 **886 项 = 874 通过 / 12 SMB 跳过 / 0 失败**。
+- `dotnet format --verify-no-changes`：干净。
+- `cmdkey /list | grep -c 'FileSync:test'` = **0**（无残留）。
+
+### 54.5 这一刀没做的（T2.2 剩下的）
+
+- **CLI 接线**：`task add --credential` / `credential set|list|remove` 子命令没做（`Host/Commands` 属并行会话工作面）。
+- **凭据过期诊断**：认证失败（Win32 1326 / 86）与「凭据存在但过期」的区分还没做。
+- 真正**使用**凭据去连 NAS：目前连接完全依赖 Windows 重定向器读取凭据管理器里的条目，
+  我们只保证「能把它写进去、读回来、删得掉」；端到端（写入 → 同步成功）需要 NAS 在线才能验。
