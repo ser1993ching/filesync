@@ -132,6 +132,14 @@ public static class CommandLine
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "monitor", tokens, ct)
                     .ConfigureAwait(false);
 
+            case "audit":
+                // T2.6 剩余项：后台定时触发周期对账（audit daemon --task-id <id>）。
+                return await AuditDaemonCommand.RunAsync(
+                        CreateContext(output, error, json, globalOptions.DataRoot!),
+                        tokens,
+                        ct)
+                    .ConfigureAwait(false);
+
             case "ipc":
                 // T4.1：IPC 服务端（命名管道）。只加分支，不改动已有命令，
                 // 因此不走 RunWithContextAsync 的 switch（那里每个命令一支，改它风险更大）。
@@ -431,6 +439,9 @@ public static class CommandLine
         writer.WriteLine("              持续监控：本地卷 FSW 变化提示 → 置脏 → 下一轮强制全量对账；");
         writer.WriteLine("              周期轮次是最终一致性的兜底（--interval 0 = 只在有变化时跑）；");
         writer.WriteLine("              恢复未收敛时拒绝启动（退出码 5）；远端事件提示待 T3.3");
+        writer.WriteLine("  audit daemon --task-id <id> [--interval 1m] [--max-cycles <n>] [--dry-run]");
+        writer.WriteLine("              后台定时触发周期对账：按任务定义的 audit-interval 判定到期并跑一轮 sync；");
+        writer.WriteLine("              判定与 status 同一份实现（AuditSchedule.Decide）；--dry-run 只判定不执行");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  ipc serve   [--pipe <名>]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
         writer.WriteLine("              支持 ListTasks / GetTaskStatus / Shutdown，单页上限 100 条；Ctrl+C 退出");

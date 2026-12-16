@@ -554,7 +554,7 @@ public static class MonitorCommand
     /// 而监控的轮询间隔需要毫秒精度（<c>200ms</c>）。
     /// 两处语法不同是**故意的**，不是遗漏。
     /// </summary>
-    private static bool TryParseDuration(string text, out TimeSpan duration)
+    internal static bool TryParseDuration(string text, out TimeSpan duration)
     {
         duration = default;
 

@@ -22,7 +22,8 @@
   + **过期诊断拿到真错误码 1326** + 修掉「凭据同时套两侧」这个致命 bug（改为按侧）；
   fnOS NAS 上那一遍待网络恢复（§62.5）；T2.4 ✅（租约实现 §42/§46、真机验收与「双持有」缺陷修复 §51、
   接进 `SyncEngine` §52、**Host 侧开关 `task add --lease` + 心跳续租 §63**）；T2.6 🟡（判定/配置持久化/可复核报告/status 下次到期已落
-  §38–§40、§43–§44，**后台定时与空闲时段审计待做**）；T2.5 / T2.7 🟡（要真机）。
+  §38–§40、§43–§44，**后台定时触发已落（`audit daemon`，§65）**，只剩空闲时段审计与分级限速待做）；
+  T2.5 / T2.7 🟡（要真机）。
   **T2.7 真机验收矩阵已跑（§59）**：NAS→本地 / 本地→NAS 逐字节一致、断线恢复（退出码 6、0.093 s、零删除）、
   端点不可达（Win32 67、零删除）三类通过；**权限撤销未做**（这台 NAS 客户端改 ACL 不生效，需管理员配合）。
 - 阶段 3 **已开工**：T3.1 🟡、T3.3 🟡（SMB 变化通知：实现 + 能力探测 + 接线 + 真机验收，§58；
@@ -33,11 +34,11 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **999 项**（设上真机 SMB 则 **998 通过 / 1 跳过 / 0 失败**；
+- 最新本地门禁：Build 0 warning / 0 error；Test **1017 项**（设上真机 SMB 则 **1016 通过 / 1 跳过 / 0 失败**；
   1 跳过 = 权限撤销待管理员配合；不设 SMB 时部分 SMB 用例跳过）；Architecture Gate 全通过。
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
   T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28；T2.2 凭据端到端与过期诊断 +17；
-  T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红。）
+  T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红；T2.6 后台定时 +18（§65）。）
 - **真实 NAS 当前不在本机网段**（2026-12-16）：本机已换到 `10.63.201.0/24`，到 `192.168.1.0/24` 无路由
   （ping 100% 丢包、445 不可达）⇒ 依赖 fnOS NAS 的用例暂时只能等网络恢复。
   凭据那一刀改用**两个真 SMB 服务端**做了等价验证（本机 `\\localhost\C$` 真 1326 + WSL Samba 端到端成功，见 §62）。
@@ -52,6 +53,7 @@
 **T2.4 第三刀已收口（§63）** —— Host 侧 `--lease` 开关 + 心跳续租（能力门槛 ReliableLease）；
 **T2.7 验收矩阵已跑完三类**（§59，权限撤销待管理员配合）；
 **X2 断联标定已做**（§60）；
+**T2.6 后台定时触发已落**（`audit daemon`，§65）—— 只剩空闲时段审计与分级限速；
 还剩 **monitor 的断线可观测性**（§60.4：断线期间监控报告完全静默 —— **需要产品拍板**）。
 不需要 NAS 的还有 monitor 服务化、T4.2 UI 窗口骨架。
 T3.3 SMB Change Notification **已做**（§58）。
@@ -64,7 +66,7 @@ T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 |---|---|---|
 | 阶段 1 | T1.4 目录判定/创建事务、T1.5 回收区与仅空目录回收、T1.6 七行恢复判定表、T1.7 孤儿清理与隔离区、T1.8 扫描 checkpoint、T1.9 本地端到端、T1.10 随机模型、T1.11 故障注入矩阵、T1.12 低内存验收（差距经产品负责人签署接受）、T1.13 Host CLI 完整化、G1 收口 | §16–§28 |
 | 迁移 | .NET 8 → .NET 11（SDK 钉 11.0.101 + 跨版本状态兼容用例） | §23 |
-| 阶段 2 | T2.1 能力判定表、T2.3 三刀、逐侧删除策略、真实 NAS 接入、端点级数据目录、T2.2 三条语义、Card D、T2.6 四刀、journal 压缩两刀、租约四刀、用户文档首刀、**T2.7 真机验收矩阵（三类通过）**、**T2.4 Host 侧开关与心跳续租（§63）** | §29–§46、§59、§63 |
+| 阶段 2 | T2.1 能力判定表、T2.3 三刀、逐侧删除策略、真实 NAS 接入、端点级数据目录、T2.2 三条语义、Card D、T2.6 四刀 + **后台定时触发（§65）**、journal 压缩两刀、租约四刀、用户文档首刀、**T2.7 真机验收矩阵（三类通过）**、**T2.4 Host 侧开关与心跳续租（§63）** | §29–§46、§59、§63、§65 |
 | 阶段 3 | 第一刀 FSW 事件源 + 置脏强制全量；第二刀 Host `monitor` 命令；第三刀 F13 丢事件收敛验收；第四刀 NAS 断开韧性（跨轮退避 + 退出码 6 + 修 CLI 崩溃）；第五刀 伪删除防线验收（「链路恢复但数据没回来」）+ monitor 退出码第三档；**第六刀 SMB Change Notification**（远端变化提示源 + 能力探测 + `monitor` 接线 + 真机验收） | §47–§50、§56、§58 |
 
 未完成清单：
@@ -2290,3 +2292,88 @@ NAS 侧端点不可用 → 退出码 6 + 零删除 + 可区分诊断（§59.1 �
 
 **判定**：另立卡（建议改法：把 `--max-rounds 2` 的触发条件改成「轮询到 B 侧出现为止」，
 不钉死 `changeRounds == 1`；但这属于改测试语义，需要监督者/产品确认后再动）。本卡**未改**。
+
+## 65. 2026-12-16：T2.6 剩余项 —— 后台定时触发周期对账（`audit daemon`）
+
+### 65.1 背景：判定与配置都做完了，就是没人按点去跑
+
+§38–§40 已经把 T2.6 的三块做完：**该不该审计**的判定（`AuditSchedule.Decide`）、
+**配置持久化**（`task add --audit-interval`，落到 `TaskDefinition`）、**可复核报告**
+（`reports/audit-<UTC>.md`），`status` 还能报「预计下次」。
+但到期判定**只在有人敲 `sync` 时发生** —— 没人敲命令就永远不到期，周期对账等于摆设。
+`monitor` 那条长期进程本来每轮都会判定一次，所以只有「不跑 monitor 的任务」真正缺这一块。
+
+### 65.2 做法（只动 Host，引擎语义零改动）
+
+- **`src/FileSync.Host/AuditDaemon.cs`（新）**：闹钟。三件事——
+  ①`CheckAsync` 读 journal 的审计状态并按当前时刻判定（**调的就是 `AuditSchedule.Decide`**，
+  这里没有一行时间比较，所以不会出现「status 说没到期、闹钟说该跑」）；
+  ②`RunAsync` 每 `Interval` 醒来一次**重新判定**（而不是一次睡到 `nextDueUtc`——
+  配置可能在两拍之间被改短或关掉，长睡眠会错过）；
+  ③`ResolveSchedule(definition)` 把任务定义翻成审计配置（没配 → `null` = 关着，
+  不拿默认值把审计悄悄打开）。
+- **`src/FileSync.Host/Commands/AuditDaemonCommand.cs`（新）**：`audit daemon --task-id <id>
+  [--interval 1m] [--max-cycles <n>] [--dry-run]`。到期就调 `SyncCommand.RunAsync(--run)`——
+  一轮对账牵涉恢复、清理、租约、删除熔断、报告、退出码，复制一遍必然分叉成
+  「手动跑的 sync」和「后台跑的对账」两套行为。
+- **`CommandLine`**：加 `audit` 分支 + 帮助两行。`monitor` 的毫秒时长解析由 `private`
+  改为 `internal` 供复用（`MonitorCommand.TryParseDuration`，**不新建第三份解析**）。
+
+### 65.3 三条纪律（写进代码注释，也写在这里）
+
+1. **闹钟不写 journal**：「审计已发生」只能是引擎跑完那一轮时写的 `FullAuditPerformed`。
+   闹钟要是也写一条，就会出现「闹钟说审过了、引擎其实没跑」的假账——而且更糟：
+   这条假记录会让真正的审计**永远不再到期**。
+2. **到期处理失败不终止闹钟**：一次审计失败（NAS 掉线、权限）不等于「以后不用审计了」。
+   异常被记进报告后继续等下一拍；唯一的退出方式是取消 / 跑满 `--max-cycles`。
+3. **一轮对账的输出走 stderr**：后台轮次用自己的 `CliContext(json: false, Output: Error)`。
+   第一版复用主上下文，`--json` 下 stdout 变成「一份 sync 信封 + 一份 audit 信封」，
+   脚本解析必碎（用例直接撞成 `JsonReaderException`，见 §65.5 坑 1）。
+
+### 65.4 用例（+18，`tests/FileSync.Tests/AuditDaemonTests.cs`）
+
+- **闹钟（9）**：从没审计过 → 第一拍到期且原因 `NeverAudited` / 没配周期 → `CheckAsync` 返回 null
+  不当成错误 / `ResolveSchedule` 没配就是 null、配了用定义里的轮数、只配间隔时用默认轮数
+  （不把 24 写死进任务定义）/ 每拍重新判定（注入时钟，9 拍永不因「没写记录」而停止到期）/
+  每拍都看新时刻（4 拍的 `check.Now` 精确等于 +15m 的等差）/ 到期处理抛异常 → 3 拍 3 个错误且不终止 /
+  没配周期时 `OnTick` 报「未配置」且 `ExitWhenNotConfigured` 一拍收工 / 取消标记立即收工 /
+  等待抛 `OperationCanceledException` 当成正常收工。
+- **与 status 同一份判定（1）**：同一份 journal、同一份配置下，闹钟算出的 `NextDueUtc`
+  与 `status --json` 报的 `nextDueUtc` **逐字符相等**。
+- **命令面（8）**：缺 `--task-id` → 2 / 没配周期 → 3（消息点名 `audit-interval`）/
+  `--interval` 非法 → 2 / `--max-cycles 0` → 2 / `--dry-run` 到期但不执行（`executedRounds=0`）/
+  到期真的跑一轮（文件真的同步过去 + journal 里真有 `FullAuditPerformed` + `RunsSinceLastAudit=0`）/
+  跑完第一拍后第二拍 `NotYetDue`。
+
+### 65.5 坑
+
+1. **`--json` 下 stdout 被写出两份 JSON**：后台轮次复用主 `CliContext` 就会把 sync 的整份信封
+   接在自己的信封后面。修法不是「测 JSON 时用文本模式」，而是**后台输出天生就该归 stderr**。
+2. **`audit` 是两级命令**：`CliOptions.Parse` 把第一个非 `--` token 当「无法识别的参数」→
+   所有用例先红在参数解析。修法：`RunAsync` 先剥子命令（`daemon`），再交给 `RunDaemonAsync`。
+3. **`--dry-run` 写在 `ValueOptions` 里**：`CliOptions` 会把它当成需要取值的选项，
+   `--dry-run --max-cycles 1` 报「缺少取值」→ 退出码 2。**开关必须进 `FlagOptions`**。
+4. **journal 文件名是 `state.log` 不是 `journal.log`**（`TaskWorkspace` / `StatusCommand` 都用
+   `<state root>/journal/state.log`）。写错文件名不会报错——`JournalStateStore` 视不存在的文件为空
+   ——于是「跑完一轮应当看得到 `FullAuditPerformed`」表现为「一条记录都没有」，白白多查一轮。
+5. **不要给「只验判定一致性」的任务配 `audit-interval`**：配了以后那次手动 `sync` 会按配置判定
+   （第一轮已审计过 → 不到期 → 引擎写一条 `AuditDeferred` 把 `RunsSinceLastAudit` 推到 1），
+   用例断言的 `nextDueUtc` 还是对的，但 `LastAuditUtc` 之外的状态被悄悄动了。用例改成不配周期。
+
+### 65.6 门禁
+
+- Build **0 警告 / 0 错误**；`dotnet format --verify-no-changes` exit 0。
+- Test **1017 项 = 1016 通过 / 1 跳过 / 0 失败**（§64 基线 999 → +18；SMB = WSL Samba，
+  四个反斜杠；1 跳过 = 权限撤销待管理员配合）。
+
+### 65.7 明确没做的（都需要产品/架构拍板，不擅自扩大）
+
+- **不是 Windows 服务**：没有 SCM 安装、没有开机自启、没有崩溃重启——那是 T3.4「monitor 服务化」，
+  且需要管理员权限与安装器。本刀交付的是**可被服务宿主复用的核心**（`AuditDaemon`）
+  加一个前台可用形态。
+- **没有「空闲时段审计」**：`AuditIdleWindow` 在引擎里已实现，但 `ResolveSchedule` 只读
+  任务定义里的间隔与轮数，**没有从任务定义接线空闲窗口**（`TaskDefinition` 里没有那几个字段）。
+  要做的话得先定「任务怎么配置空闲时段、跨天窗口怎么表达」。
+- **没有分级限速**：`docs/任务计划.md` T2.6 那一行还列着「分级扫描 + 限速」，未做。
+- 没有把 daemon 塞进 `ipc` 或某个常驻宿主；`monitor` 与 `daemon` 对同一任务同时跑会各自跑一轮
+  对账（语义不冲突，但会白跑），帮助文本与 README 要说清楚「跑 monitor 的任务不用再起 daemon」。
