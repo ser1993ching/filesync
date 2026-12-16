@@ -153,6 +153,12 @@ public static class CommandLine
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "recover", tokens, ct)
                     .ConfigureAwait(false);
 
+            case "autostart":
+                // T3.4 剩余项：开机自启的注册物（**可选、用户自定义**，程序不自己装）。
+                return AutostartCommand.Run(
+                    CreateContext(output, error, json, globalOptions.DataRoot!),
+                    tokens);
+
             default:
                 error.WriteLine($"错误[{ExitCodes.CodeName(ExitCodes.UsageError)}]：未知命令 '{command}'");
                 WriteUsage(error);
@@ -446,6 +452,9 @@ public static class CommandLine
         writer.WriteLine("              [--log-max-bytes 8388608] [--log-max-files 5] [--interval/--poll-interval/--max-rounds 透传]");
         writer.WriteLine("              监控的常驻形态：把 monitor 当子进程拉起，崩了按退出码决定是否重启");
         writer.WriteLine("              （0/2/3/5 不重启， 4/6 与崩溃重启）；日志按大小轮转，磁盘上限可算");
+        writer.WriteLine("  autostart show --task-id <id> [--form scheduled-task|service|startup]");
+        writer.WriteLine("              开机自启的**注册物**（可选、用户自定义）：打印任务计划 XML / 启动文件夹 / sc 命令行；");
+        writer.WriteLine("              本命令**不装任何东西**，接不接、怎么接由用户自己决定");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  ipc serve   [--pipe <名>]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
         writer.WriteLine("              支持 ListTasks / GetTaskStatus / Shutdown，单页上限 100 条；Ctrl+C 退出");
