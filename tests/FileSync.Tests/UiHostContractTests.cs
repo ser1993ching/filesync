@@ -102,6 +102,109 @@ public sealed class UiHostContractTests
     }
 
     [Fact]
+    public void 冲突请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new ListConflictsRequest { RunId = "run-1", Offset = 10, Limit = 20 },
+            typeof(ListConflictsRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var conflicts = Assert.IsType<ListConflictsRequest>(request);
+        Assert.Equal("run-1", conflicts.RunId);
+        Assert.Equal(10, conflicts.Offset);
+        Assert.Equal(20, conflicts.Limit);
+    }
+
+    [Fact]
+    public void 恢复请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new GetRecoveryRequest { TaskId = "t1", Offset = 0, Limit = 30 },
+            typeof(GetRecoveryRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var recovery = Assert.IsType<GetRecoveryRequest>(request);
+        Assert.Equal("t1", recovery.TaskId);
+        Assert.Equal(30, recovery.Limit);
+    }
+
+    [Fact]
+    public void 立即恢复请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new RunRecoveryRequest { TaskId = "t1" },
+            typeof(RunRecoveryRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var recovery = Assert.IsType<RunRecoveryRequest>(request);
+        Assert.Equal("t1", recovery.TaskId);
+    }
+
+    [Fact]
+    public void 日志请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new GetLogTailRequest { TaskId = "t1", FileName = "monitor.log", Lines = 100 },
+            typeof(GetLogTailRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var tail = Assert.IsType<GetLogTailRequest>(request);
+        Assert.Equal("t1", tail.TaskId);
+        Assert.Equal("monitor.log", tail.FileName);
+        Assert.Equal(100, tail.Lines);
+    }
+
+    [Fact]
+    public void 冲突应答_Host序列化后UI能读回来()
+    {
+        var response = new ListConflictsResponse
+        {
+            Policy = new ConflictPolicyInfo
+            {
+                Name = "全保留（KeepBoth）",
+                Available = true,
+                Note = "引擎当前只实现了这一种策略。",
+            },
+            Page = new PagedResult<ConflictEntry>
+            {
+                Items =
+                [
+                    new ConflictEntry
+                    {
+                        Path = "x.txt",
+                        TargetSide = "b",
+                        ConflictCopyName = "x.txt.filesync-conflict-b",
+                        ActualAction = "B 侧旧版本改名为「x.txt.filesync-conflict-b」",
+                        LengthA = 5,
+                        LengthB = 4,
+                    },
+                ],
+                TotalCount = 1,
+                Offset = 0,
+                Limit = 50,
+            },
+        };
+
+        var json = IpcProtocol.Serialize(response);
+
+        var parsed = JsonSerializer.Deserialize<ListConflictsResponse>(json, HostBridge.Json);
+
+        Assert.NotNull(parsed);
+        Assert.NotNull(parsed!.Policy);
+        Assert.Contains("KeepBoth", parsed.Policy!.Name, StringComparison.Ordinal);
+        Assert.Single(parsed.Page.Items);
+        Assert.Equal("x.txt.filesync-conflict-b", parsed.Page.Items[0].ConflictCopyName);
+    }
+
+    [Fact]
     public void 预览页应答_Host序列化后UI能读回来()
     {
         var response = new GetPreviewPageResponse

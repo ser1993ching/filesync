@@ -85,6 +85,12 @@ public sealed record IpcRequestEnvelope
     /// <summary>策略名（<c>StartSync</c> 用；字符串，避免枚举名变更影响线上协议）。</summary>
     public string? Decision { get; init; }
 
+    /// <summary>日志文件名（<c>GetLogTail</c> 用；**纯文件名**，含目录一律拒绝）。</summary>
+    public string? FileName { get; init; }
+
+    /// <summary>行数（<c>GetLogTail</c> 用）。</summary>
+    public int? Lines { get; init; }
+
     /// <summary>
     /// 转成具体请求。
     /// </summary>
@@ -224,12 +230,121 @@ public sealed record IpcRequestEnvelope
                     Decision = decision,
                 };
 
+            case "ListConflicts":
+                if (string.IsNullOrWhiteSpace(RunId))
+                {
+                    error = "ListConflicts 需要 runId。";
+                    return null;
+                }
+
+                if (Offset is { } conflictOffset && conflictOffset < 0)
+                {
+                    error = $"offset 不能为负（收到 {conflictOffset}）。";
+                    return null;
+                }
+
+                if (Limit is { } conflictLimit && conflictLimit <= 0)
+                {
+                    error = $"limit 必须为正整数（收到 {conflictLimit}）。";
+                    return null;
+                }
+
+                if (Limit is { } conflictTooLarge && conflictTooLarge > PagedTaskQuery.MaxLimit)
+                {
+                    error = $"limit 超过上限 {PagedTaskQuery.MaxLimit}（收到 {conflictTooLarge}）。";
+                    return null;
+                }
+
+                return new ListConflictsRequest
+                {
+                    RunId = RunId,
+                    Offset = Offset ?? 0,
+                    Limit = Limit ?? PagedTaskQuery.DefaultLimit,
+                };
+
+            case "GetRecovery":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "GetRecovery 需要 taskId。";
+                    return null;
+                }
+
+                if (Offset is { } recoveryOffset && recoveryOffset < 0)
+                {
+                    error = $"offset 不能为负（收到 {recoveryOffset}）。";
+                    return null;
+                }
+
+                if (Limit is { } recoveryLimit && recoveryLimit <= 0)
+                {
+                    error = $"limit 必须为正整数（收到 {recoveryLimit}）。";
+                    return null;
+                }
+
+                if (Limit is { } recoveryTooLarge && recoveryTooLarge > PagedTaskQuery.MaxLimit)
+                {
+                    error = $"limit 超过上限 {PagedTaskQuery.MaxLimit}（收到 {recoveryTooLarge}）。";
+                    return null;
+                }
+
+                return new GetRecoveryRequest
+                {
+                    TaskId = TaskId,
+                    Offset = Offset ?? 0,
+                    Limit = Limit ?? PagedTaskQuery.DefaultLimit,
+                };
+
+            case "RunRecovery":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "RunRecovery 需要 taskId。";
+                    return null;
+                }
+
+                return new RunRecoveryRequest { TaskId = TaskId };
+
+            case "ListLogs":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "ListLogs 需要 taskId。";
+                    return null;
+                }
+
+                return new ListLogsRequest { TaskId = TaskId };
+
+            case "GetLogTail":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "GetLogTail 需要 taskId。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(FileName))
+                {
+                    error = "GetLogTail 需要 fileName。";
+                    return null;
+                }
+
+                if (Lines is { } tailLines && tailLines <= 0)
+                {
+                    error = $"lines 必须为正整数（收到 {tailLines}）。";
+                    return null;
+                }
+
+                return new GetLogTailRequest
+                {
+                    TaskId = TaskId,
+                    FileName = FileName,
+                    Lines = Lines ?? 200,
+                };
+
             default:
                 // 不认识的 kind 是**可读的应答**而不是断连接 / 抛异常：
                 // 断连接会让 UI 无法区分「Host 死了」和「这个版本不认识这条命令」，
                 // 两者处置完全不同（前者重启 Host，后者升级 UI / 降级功能）。
                 error = $"不认识请求类型 '{Kind}'。"
-                    + "支持：ListTasks / GetTaskStatus / StartPreview / GetRunProgress / GetPreviewPage / StartSync / Shutdown。";
+                    + "支持：ListTasks / GetTaskStatus / StartPreview / GetRunProgress / GetPreviewPage / StartSync / "
+                    + "ListConflicts / GetRecovery / RunRecovery / ListLogs / GetLogTail / Shutdown。";
                 return null;
         }
     }
@@ -289,6 +404,37 @@ public sealed record IpcRequestEnvelope
                 PreviewRunId = sync.PreviewRunId,
                 Fingerprint = sync.Fingerprint,
                 Decision = sync.Decision.ToString(),
+            },
+            ListConflictsRequest conflicts => new IpcRequestEnvelope
+            {
+                Kind = conflicts.Kind,
+                RunId = conflicts.RunId,
+                Offset = conflicts.Offset,
+                Limit = conflicts.Limit,
+            },
+            GetRecoveryRequest recovery => new IpcRequestEnvelope
+            {
+                Kind = recovery.Kind,
+                TaskId = recovery.TaskId,
+                Offset = recovery.Offset,
+                Limit = recovery.Limit,
+            },
+            RunRecoveryRequest runRecovery => new IpcRequestEnvelope
+            {
+                Kind = runRecovery.Kind,
+                TaskId = runRecovery.TaskId,
+            },
+            ListLogsRequest logs => new IpcRequestEnvelope
+            {
+                Kind = logs.Kind,
+                TaskId = logs.TaskId,
+            },
+            GetLogTailRequest tail => new IpcRequestEnvelope
+            {
+                Kind = tail.Kind,
+                TaskId = tail.TaskId,
+                FileName = tail.FileName,
+                Lines = tail.Lines,
             },
             _ => new IpcRequestEnvelope { Kind = request.Kind },
         };

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Paths;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Sync;
 using FileSync.Host.Commands;
@@ -239,6 +240,98 @@ public sealed class SyncRunManager : IDisposable
             summary);
     }
 
+    /// <summary>
+    /// 取冲突中心的一页冲突（**只读**：不重跑、不重扫）。
+    ///
+    /// 数据来自那次预览写下的**冲突专用索引**（只含 Conflict 类），
+    /// 所以翻页不必全量解析整份清单。
+    /// </summary>
+    /// <param name="runId">预览运行号。</param>
+    /// <param name="offset">起始下标。</param>
+    /// <param name="limit">本页最多多少条。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>本页冲突与策略说明；运行不存在 / 不是预览时返回 null。</returns>
+    public async Task<(PagedResult<ConflictEntry> Page, ConflictPolicyInfo Policy)?> GetConflictsAsync(
+        string runId,
+        int offset,
+        int limit,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || limit <= 0)
+        {
+            return null;
+        }
+
+        if (!_runs.TryGetValue(runId, out var run) || run.Kind != IpcRunKind.Preview)
+        {
+            return null;
+        }
+
+        var conflictPath = run.ConflictIndexPath;
+
+        if (conflictPath is null)
+        {
+            return null;
+        }
+
+        var (entries, total) = await PreviewIndex
+            .ReadPageAsync(conflictPath, Math.Max(0, offset), limit, ct)
+            .ConfigureAwait(false);
+
+        var page = new PagedResult<ConflictEntry>
+        {
+            Items = [.. entries.Select(ToConflictEntry)],
+            TotalCount = total,
+            Offset = Math.Max(0, offset),
+            Limit = limit,
+        };
+
+        return (page, CurrentPolicy());
+    }
+
+    /// <summary>
+    /// 当前冲突策略的说明。
+    ///
+    /// ★ 这里必须写清「引擎只实现了全保留」：冲突中心如果摆一排按不动的策略按钮，
+    /// 用户会以为「以 A 为准」也能用 —— 那是在暗示一个不存在的能力。
+    /// </summary>
+    private static ConflictPolicyInfo CurrentPolicy() => new()
+    {
+        Name = "全保留（KeepBoth）",
+        Available = true,
+        Note = "冲突时两个版本都保留：目标端旧版本改名为冲突副本，源端内容写到正式路径。"
+            + "引擎当前只实现了这一种策略 —— 「以 A 为准 / 以 B 为准 / 只同步新增」在判定表里无语义，"
+            + "Host 会明确拒绝，不会静默退化成全保留。",
+    };
+
+    /// <summary>
+    /// 把一条冲突条目翻译成「当前策略下实际会怎么做」。
+    ///
+    /// 规则与计划器一致（<c>Planner.Map</c>：KeepBothConflict → KeepBoth / ToB）：
+    /// 落点是 B 侧，源是 A 侧，旧版本改名成 <c>&lt;文件名&gt;.conflict-b</c>。
+    /// </summary>
+    private static ConflictEntry ToConflictEntry(PreviewEntry entry)
+    {
+        var name = Path.GetFileName(entry.Path.Replace('\\', '/'));
+        var copyName = string.IsNullOrEmpty(name)
+            ? entry.Path
+            : ReservedPaths.ConflictFileName(name, "b");
+
+        return new ConflictEntry
+        {
+            Path = entry.Path,
+            LengthA = entry.LengthA,
+            LengthB = entry.LengthB,
+            HashA = entry.HashA,
+            HashB = entry.HashB,
+            ModifiedA = entry.ModifiedA,
+            ModifiedB = entry.ModifiedB,
+            TargetSide = "b",
+            ConflictCopyName = copyName,
+            ActualAction = $"B 侧旧版本改名为「{copyName}」，A 侧内容写到正式路径「{entry.Path}」。",
+        };
+    }
+
     public void Dispose()
     {
         _disposed = true;
@@ -374,9 +467,16 @@ public sealed class SyncRunManager : IDisposable
     {
         var indexPath = Path.Combine(workspace.Layout.DataRoot, "preview", run.RunId + ".jsonl");
 
+        // 冲突索引单独一份：冲突中心要的是「冲突那一类」，
+        // 而冲突在整份清单里可能只占千分之一 —— 每次翻页都全量解析一遍太贵。
+        var conflictIndexPath = Path.Combine(
+            workspace.Layout.DataRoot,
+            "preview",
+            run.RunId + ".conflict.jsonl");
+
         // 一个任务只留**一份**预览索引：旧的删掉。
         // 否则每预览一次就积一份（10 万条差异约 10 MB），任务数据目录会被慢慢吃满。
-        DeleteOtherPreviewIndexes(workspace.Layout.DataRoot, indexPath);
+        DeleteOtherPreviewIndexes(workspace.Layout.DataRoot, indexPath, conflictIndexPath);
 
         var reconciler = new Reconciler(new ReconcileOptions { NameComparison = workspace.Comparison });
 
@@ -395,6 +495,7 @@ public sealed class SyncRunManager : IDisposable
         long total = 0;
 
         using (var writer = new PreviewIndex.Writer(indexPath))
+        using (var conflictWriter = new PreviewIndex.Writer(conflictIndexPath))
         {
             await foreach (var decision in reconciler
                 .ReconcileAsync(result.ScanA, result.ScanB, baseIndexPath, ct)
@@ -437,12 +538,18 @@ public sealed class SyncRunManager : IDisposable
                 }
 
                 await writer.WriteAsync(entry, ct).ConfigureAwait(false);
+
+                if (entry.Category == PreviewCategory.Conflict)
+                {
+                    await conflictWriter.WriteAsync(entry, ct).ConfigureAwait(false);
+                }
             }
 
             await writer.CompleteAsync(ct).ConfigureAwait(false);
+            await conflictWriter.CompleteAsync(ct).ConfigureAwait(false);
         }
 
-        run.SetPreviewIndexPath(indexPath);
+        run.SetPreviewIndexPath(indexPath, conflictIndexPath);
 
         return new PreviewSummary
         {
@@ -462,7 +569,7 @@ public sealed class SyncRunManager : IDisposable
     }
 
     /// <summary>删掉同一个任务下的其它预览索引（只保留本次的）。</summary>
-    private static void DeleteOtherPreviewIndexes(string taskStateRoot, string keepPath)
+    private static void DeleteOtherPreviewIndexes(string taskStateRoot, params string[] keepPaths)
     {
         var directory = Path.Combine(taskStateRoot, "preview");
 
@@ -471,11 +578,18 @@ public sealed class SyncRunManager : IDisposable
             return;
         }
 
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in keepPaths)
+        {
+            keep.Add(Path.GetFullPath(path));
+        }
+
         try
         {
             foreach (var file in Directory.EnumerateFiles(directory, "*.jsonl"))
             {
-                if (string.Equals(Path.GetFullPath(file), Path.GetFullPath(keepPath), StringComparison.OrdinalIgnoreCase))
+                if (keep.Contains(Path.GetFullPath(file)))
                 {
                     continue;
                 }
@@ -586,6 +700,9 @@ public sealed class SyncRunManager : IDisposable
 
         public string? PreviewIndexPath { get; private set; }
 
+        /// <summary>冲突专用索引路径（只含 Conflict 类）。</summary>
+        public string? ConflictIndexPath { get; private set; }
+
         public DateTimeOffset? FinishedAtUtc { get; private set; }
 
         public int SucceededCount { get; private set; }
@@ -621,11 +738,12 @@ public sealed class SyncRunManager : IDisposable
         }
 
         /// <summary>设置差异索引文件路径（跑完之后才知道）。</summary>
-        public void SetPreviewIndexPath(string path)
+        public void SetPreviewIndexPath(string path, string? conflictPath = null)
         {
             lock (_sync)
             {
                 PreviewIndexPath = path;
+                ConflictIndexPath = conflictPath;
             }
         }
 
@@ -711,28 +829,34 @@ public sealed class SyncRunManager : IDisposable
         public void DeletePreviewIndex()
         {
             string? path;
+            string? conflictPath;
 
             lock (_sync)
             {
                 path = PreviewIndexPath;
+                conflictPath = ConflictIndexPath;
                 PreviewIndexPath = null;
+                ConflictIndexPath = null;
             }
 
-            if (path is null)
+            foreach (var candidate in new[] { path, conflictPath })
             {
-                return;
-            }
-
-            try
-            {
-                if (File.Exists(path))
+                if (candidate is null)
                 {
-                    File.Delete(path);
+                    continue;
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // 清不掉就留着：它只是任务数据目录里的一个文件，不是用户数据。
+
+                try
+                {
+                    if (File.Exists(candidate))
+                    {
+                        File.Delete(candidate);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // 清不掉就留着：它只是任务数据目录里的一个文件，不是用户数据。
+                }
             }
         }
 

@@ -27,8 +27,7 @@ public sealed class UiRunViewTests
         var view = new UiRunView();
         view.BeginPreview("run-1");
 
-        Assert.False(view.BeginConfirm());
-        Assert.False(view.Confirming);
+        Assert.Null(view.TryBeginDecisionConfirm());
     }
 
     [Fact]
@@ -39,8 +38,8 @@ public sealed class UiRunViewTests
         view.SelectDecision(IpcDecision.KeepBoth);
 
         // 没有摘要 = 预览还没给出结果。
-        Assert.False(view.BeginConfirm());
-        Assert.False(view.Confirming);
+        Assert.Null(view.TryBeginDecisionConfirm());
+        Assert.Contains("预览还没完成", view.Status!, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -60,11 +59,19 @@ public sealed class UiRunViewTests
         });
 
         view.SelectDecision(IpcDecision.KeepBoth);
-        Assert.True(view.BeginConfirm());
-        Assert.True(view.Confirming);
 
-        Assert.True(view.ConfirmSubmit());
-        Assert.False(view.Confirming);
+        var text = view.TryBeginDecisionConfirm();
+
+        Assert.NotNull(text);
+        Assert.Contains("全保留", text!, StringComparison.Ordinal);
+
+        // 确认层本身是共享的一份（UiConfirm）：按 Y 才会真的提交。
+        var confirm = new UiConfirm();
+        confirm.Open(UiConfirmKind.Decision, text!);
+
+        Assert.True(confirm.Active);
+        Assert.True(confirm.Confirm());
+        Assert.False(confirm.Active);
     }
 
     [Fact]
@@ -84,12 +91,19 @@ public sealed class UiRunViewTests
         });
 
         view.SelectDecision(IpcDecision.KeepBoth);
-        Assert.True(view.BeginConfirm());
 
-        view.CancelConfirm();
+        var text = view.TryBeginDecisionConfirm();
+        Assert.NotNull(text);
 
-        Assert.False(view.Confirming);
-        Assert.False(view.ConfirmSubmit());
+        var confirm = new UiConfirm();
+        confirm.Open(UiConfirmKind.Decision, text!);
+
+        confirm.Cancel();
+
+        Assert.False(confirm.Active);
+
+        // 取消之后按 Y 什么也不会发生（确认层已关）。
+        Assert.False(confirm.Confirm());
     }
 
     [Fact]

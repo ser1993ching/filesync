@@ -59,7 +59,10 @@ public static class IpcCommand
         // UI 只发命令与读分页结果。
         using var runs = new SyncRunManager(context.DataRoot);
 
-        var host = new SessionHost(query, stopping.Cancel, runs);
+        // 中心服务（恢复中心 / 日志）：同样是 Host 侧的事，UI 只读分页结果。
+        var centers = new TaskCenterService(context.DataRoot);
+
+        var host = new SessionHost(query, stopping.Cancel, runs, centers);
 
         // 先写就绪信息再开始接受连接：反过来的话脚本读不到「已就绪」就已经有连接进来了。
         if (context.Json)

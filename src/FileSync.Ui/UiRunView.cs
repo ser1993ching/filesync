@@ -2,19 +2,6 @@ using FileSync.Abstractions.Ipc;
 
 namespace FileSync.Ui;
 
-/// <summary>窗口的三个画面。</summary>
-public enum UiScreen
-{
-    /// <summary>任务列表（T4.2 的骨架画面）。</summary>
-    TaskList = 0,
-
-    /// <summary>首次同步预览（统计 + 差异明细 + 决策面）。</summary>
-    Preview,
-
-    /// <summary>运行进度（预览或执行）。</summary>
-    Progress,
-}
-
 /// <summary>
 /// 「一次运行」在 UI 侧的**纯状态**（T4.3）。
 ///
@@ -62,9 +49,6 @@ public sealed class UiRunView
     /// <summary>已选策略（还没选时为 null）。</summary>
     public IpcDecision? Decision { get; private set; }
 
-    /// <summary>是否停在二次确认浮层上。</summary>
-    public bool Confirming { get; private set; }
-
     /// <summary>状态行（一句话说明当前发生了什么）。</summary>
     public string? Status { get; private set; }
 
@@ -108,7 +92,6 @@ public sealed class UiRunView
         TotalEntries = 0;
         Offset = 0;
         Decision = null;
-        Confirming = false;
         Completed = 0;
         Total = 0;
         Problem = null;
@@ -184,52 +167,30 @@ public sealed class UiRunView
     }
 
     /// <summary>
-    /// 进入二次确认（Enter）。
+    /// 试着进入「提交决策」的二次确认。
     /// </summary>
-    /// <returns>能不能进入（没选策略、预览没跑完、已经在确认层时返回 false）。</returns>
-    public bool BeginConfirm()
+    /// <returns>
+    /// 确认文案（可以提交时）；不能提交时返回 null，并把原因写进 <see cref="Status"/>。
+    /// </returns>
+    /// <remarks>
+    /// 二次确认本身由 <see cref="UiConfirm"/> 管（共享一份），
+    /// 本方法只回答「现在能不能提交」。
+    /// </remarks>
+    public string? TryBeginDecisionConfirm()
     {
         if (Screen != UiScreen.Preview || Decision is not { } decision)
         {
             Status = "先按 1–5 选一个策略，再按 Enter 确认。";
-            return false;
+            return null;
         }
 
         if (Summary is null)
         {
             Status = "预览还没完成，不能提交决策。";
-            return false;
+            return null;
         }
 
-        Confirming = true;
-        Status = "将按「" + DecisionText(decision) + "」执行本轮；按 Y 确认，按 N 取消。";
-        return true;
-    }
-
-    /// <summary>取消二次确认（Esc / N）。</summary>
-    public void CancelConfirm()
-    {
-        if (!Confirming)
-        {
-            return;
-        }
-
-        Confirming = false;
-        Status = "已取消提交；仍停在预览画面。";
-    }
-
-    /// <summary>
-    /// 确认提交（Y）—— 返回是否真的提交。
-    /// </summary>
-    public bool ConfirmSubmit()
-    {
-        if (!Confirming || Decision is null)
-        {
-            return false;
-        }
-
-        Confirming = false;
-        return true;
+        return "将按「" + DecisionText(decision) + "」执行本轮；按 Y 确认，按 N 取消。";
     }
 
     /// <summary>切换到进度画面（执行开始）。</summary>
@@ -251,7 +212,6 @@ public sealed class UiRunView
 
         Problem = message;
         Status = null;
-        Confirming = false;
     }
 
     /// <summary>
@@ -272,7 +232,6 @@ public sealed class UiRunView
     public void BackToTasks()
     {
         Screen = UiScreen.TaskList;
-        Confirming = false;
         Problem = null;
         Decision = null;
     }

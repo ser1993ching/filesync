@@ -67,6 +67,15 @@ public enum UiAction
     /// <summary>确认层里的「否」（N）。</summary>
     No,
 
+    /// <summary>打开冲突中心（C）。</summary>
+    OpenConflicts,
+
+    /// <summary>打开恢复中心（R）。</summary>
+    OpenRecovery,
+
+    /// <summary>打开日志（L）。</summary>
+    OpenLogs,
+
     /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
     Escape,
 
@@ -451,6 +460,15 @@ public static class UiKeyMap
     /// <summary>字符 'N'</summary>
     public const int VkN = 0x4E;
 
+    /// <summary>字符 'C'</summary>
+    public const int VkC = 0x43;
+
+    /// <summary>字符 'R'</summary>
+    public const int VkR = 0x52;
+
+    /// <summary>字符 'L'</summary>
+    public const int VkL = 0x4C;
+
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
     /// <param name="shift">Shift 是否按下（Shift+Tab 反向切区）。</param>
@@ -473,6 +491,9 @@ public static class UiKeyMap
         Vk5 => UiAction.Select5,
         VkY => UiAction.Yes,
         VkN => UiAction.No,
+        VkC => UiAction.OpenConflicts,
+        VkR => UiAction.OpenRecovery,
+        VkL => UiAction.OpenLogs,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

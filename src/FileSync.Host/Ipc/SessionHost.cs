@@ -58,6 +58,8 @@ public sealed class SessionHost
 
     private readonly SyncRunManager? _runs;
 
+    private readonly TaskCenterService? _centers;
+
     private readonly Action? _onShutdownRequested;
 
     /// <summary>
@@ -72,16 +74,21 @@ public sealed class SessionHost
     /// 运行管理（首次同步三段式用）。为 null 时相关命令一律回「不支持」，
     /// 而不是假装成功 —— 单测只需要列表功能时不必装配整套运行能力。
     /// </param>
+    /// <param name="centers">
+    /// 中心服务（恢复中心 / 日志用）。为 null 时相关命令一律回「不支持」。
+    /// </param>
     public SessionHost(
         PagedTaskQuery query,
         Action? onShutdownRequested = null,
-        SyncRunManager? runs = null)
+        SyncRunManager? runs = null,
+        TaskCenterService? centers = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
         _query = query;
         _onShutdownRequested = onShutdownRequested;
         _runs = runs;
+        _centers = centers;
     }
 
     /// <summary>
@@ -403,6 +410,21 @@ public sealed class SessionHost
             case StartSyncRequest sync:
                 return (StartSync(sync), false);
 
+            case ListConflictsRequest conflicts:
+                return (await ListConflictsAsync(conflicts, ct).ConfigureAwait(false), false);
+
+            case GetRecoveryRequest recovery:
+                return (await GetRecoveryAsync(recovery, ct).ConfigureAwait(false), false);
+
+            case RunRecoveryRequest runRecovery:
+                return (await RunRecoveryAsync(runRecovery, ct).ConfigureAwait(false), false);
+
+            case ListLogsRequest logs:
+                return (ListLogs(logs), false);
+
+            case GetLogTailRequest tail:
+                return (GetLogTail(tail), false);
+
             case ShutdownRequest:
                 return (new ShutdownResponse(), true);
 
@@ -558,6 +580,125 @@ public sealed class SessionHost
             request.PreviewRunId,
             request.Fingerprint,
             request.Decision);
+    }
+
+    /// <summary>列冲突中心的一页。</summary>
+    private async ValueTask<IpcResponse> ListConflictsAsync(ListConflictsRequest request, CancellationToken ct)
+    {
+        if (_runs is null)
+        {
+            return new ListConflictsResponse { Ok = false, Error = "Host 未装配运行管理，无法列出冲突。" };
+        }
+
+        try
+        {
+            var result = await _runs
+                .GetConflictsAsync(request.RunId, request.Offset, request.Limit, ct)
+                .ConfigureAwait(false);
+
+            return result is null
+                ? new ListConflictsResponse { Ok = false, Error = $"预览运行不存在或尚未完成：{request.RunId}" }
+                : new ListConflictsResponse { Page = result.Value.Page, Policy = result.Value.Policy };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return new ListConflictsResponse { Ok = false, Error = $"读取冲突列表失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>恢复中心（只读）。</summary>
+    private async ValueTask<IpcResponse> GetRecoveryAsync(GetRecoveryRequest request, CancellationToken ct)
+    {
+        if (_centers is null)
+        {
+            return new GetRecoveryResponse { Ok = false, Error = "Host 未装配中心服务，无法查看恢复中心。" };
+        }
+
+        try
+        {
+            var result = await _centers
+                .GetRecoveryAsync(request.TaskId, request.Offset, request.Limit, ct)
+                .ConfigureAwait(false);
+
+            return new GetRecoveryResponse { Page = result.Page, Summary = result.Summary };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return new GetRecoveryResponse { Ok = false, Error = $"读取恢复中心失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>立即执行一次恢复（**写操作**：用户已确认过）。</summary>
+    private async ValueTask<IpcResponse> RunRecoveryAsync(RunRecoveryRequest request, CancellationToken ct)
+    {
+        if (_centers is null)
+        {
+            return new RunRecoveryResponse { Ok = false, Error = "Host 未装配中心服务，无法执行恢复。" };
+        }
+
+        try
+        {
+            var report = await _centers.RunRecoveryAsync(request.TaskId, ct).ConfigureAwait(false);
+
+            return new RunRecoveryResponse { Report = report };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or InvalidDataException
+                                      or TaskConfigurationException
+                                      or TaskStoreException
+                                      or FileSync.Abstractions.Endpoints.EndpointException)
+        {
+            return new RunRecoveryResponse { Ok = false, Error = $"恢复失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>列日志文件。</summary>
+    private IpcResponse ListLogs(ListLogsRequest request)
+    {
+        if (_centers is null)
+        {
+            return new ListLogsResponse { Ok = false, Error = "Host 未装配中心服务，无法列出日志。" };
+        }
+
+        var (files, error) = _centers.ListLogs(request.TaskId);
+
+        return error is null
+            ? new ListLogsResponse { Files = files }
+            : new ListLogsResponse { Ok = false, Error = error };
+    }
+
+    /// <summary>读日志尾部。</summary>
+    private IpcResponse GetLogTail(GetLogTailRequest request)
+    {
+        if (_centers is null)
+        {
+            return new GetLogTailResponse { Ok = false, Error = "Host 未装配中心服务，无法读取日志。" };
+        }
+
+        var (lines, truncated, error) = _centers.GetLogTail(request.TaskId, request.FileName, request.Lines, CancellationToken.None);
+
+        return error is null
+            ? new GetLogTailResponse
+            {
+                FileName = request.FileName,
+                Lines = lines,
+                TotalLines = lines.Count,
+                Truncated = truncated,
+            }
+            : new GetLogTailResponse { Ok = false, Error = error };
     }
 
     private static async ValueTask WriteAsync(StreamWriter writer, IpcResponse response, CancellationToken ct)

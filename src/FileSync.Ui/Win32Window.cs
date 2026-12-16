@@ -131,6 +131,15 @@ internal sealed class Win32Window : IDisposable
     /// <summary>预览 / 进度画面的状态（T4.3）。</summary>
     private readonly UiRunView _run = new();
 
+    /// <summary>冲突中心 / 恢复中心 / 日志的状态（T4.4）。</summary>
+    private readonly UiCenterView _centers = new();
+
+    /// <summary>二次确认状态（预览决策与立即恢复共用一份）。</summary>
+    private readonly UiConfirm _confirm = new();
+
+    /// <summary>预览跑完之后要去的中心（None = 停在预览画面）。</summary>
+    private CenterTarget _afterPreview = CenterTarget.None;
+
     /// <summary>预览差异列表的选中状态（与任务列表分开，互不干扰）。</summary>
     private UiSelection _previewSelection = new();
 
@@ -156,6 +165,12 @@ internal sealed class Win32Window : IDisposable
 
     /// <summary>预览 / 进度状态（测试与诊断用）。</summary>
     public UiRunView RunView => _run;
+
+    /// <summary>中心状态（测试与诊断用）。</summary>
+    public UiCenterView CenterView => _centers;
+
+    /// <summary>二次确认状态（测试与诊断用）。</summary>
+    public UiConfirm Confirm => _confirm;
 
     public void Dispose()
     {
@@ -333,16 +348,17 @@ internal sealed class Win32Window : IDisposable
 
         // 二次确认浮层是最上面的一层：它没关掉之前，下面的键一律不生效。
         // （规范 §5：破坏性操作要二次确认；确认层必须「独占」键盘。）
-        if (_run.Confirming)
+        if (_confirm.Active)
         {
             switch (action)
             {
                 case UiAction.Yes:
-                    SubmitDecision();
+                    OnConfirmAccepted();
                     break;
                 case UiAction.No:
                 case UiAction.Escape:
-                    _run.CancelConfirm();
+                    _confirm.Cancel();
+                    _run.Notify("已取消；什么都没做。");
                     break;
                 default:
                     break;
@@ -360,7 +376,7 @@ internal sealed class Win32Window : IDisposable
             return;
         }
 
-        switch (_run.Screen)
+        switch (CurrentScreen())
         {
             case UiScreen.TaskList:
                 HandleTaskListKey(hwnd, action);
@@ -374,11 +390,34 @@ internal sealed class Win32Window : IDisposable
                 HandleProgressKey(hwnd, action);
                 break;
 
+            case UiScreen.ConflictCenter:
+                HandleConflictKey(hwnd, action);
+                break;
+
+            case UiScreen.RecoveryCenter:
+                HandleRecoveryKey(hwnd, action);
+                break;
+
+            case UiScreen.LogView:
+                HandleLogKey(hwnd, action);
+                break;
+
             default:
                 break;
         }
 
         InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    /// <summary>当前画面（运行画面与中心画面各管各的，取「最近打开的那个」）。</summary>
+    private UiScreen CurrentScreen()
+    {
+        if (_run.Screen != UiScreen.TaskList)
+        {
+            return _run.Screen;
+        }
+
+        return _centers.Screen;
     }
 
     /// <summary>任务列表画面的按键。</summary>
@@ -428,7 +467,21 @@ internal sealed class Win32Window : IDisposable
 
             case UiAction.Confirm:
                 // Enter = 打开这个任务的首次同步预览（只读）。
-                StartPreview();
+                StartPreview(CenterTarget.None);
+                break;
+
+            case UiAction.OpenConflicts:
+                // 冲突中心：先跑一次只读预览（冲突来自那一轮的判定结果），
+                // 预览跑完自动进冲突中心。
+                StartPreview(CenterTarget.Conflicts);
+                break;
+
+            case UiAction.OpenRecovery:
+                OpenRecoveryCenter();
+                break;
+
+            case UiAction.OpenLogs:
+                OpenLogView();
                 break;
 
             case UiAction.Escape:
@@ -466,8 +519,16 @@ internal sealed class Win32Window : IDisposable
                 break;
 
             case UiAction.Confirm:
-                _run.BeginConfirm();
-                break;
+                {
+                    var text = _run.TryBeginDecisionConfirm();
+
+                    if (text is not null)
+                    {
+                        _confirm.Open(UiConfirmKind.Decision, text);
+                    }
+
+                    break;
+                }
 
             case UiAction.MoveUp:
                 MovePreviewSelection(-1);
@@ -519,10 +580,184 @@ internal sealed class Win32Window : IDisposable
             case UiAction.Escape:
                 // 回任务列表；**不取消运行** —— 后台那一轮继续跑，Host 侧管它。
                 _run.BackToTasks();
+
+                // 用户已经离开了：预览跑完也不要再把他拽回冲突中心。
+                _afterPreview = CenterTarget.None;
                 break;
 
             default:
                 return;
+        }
+    }
+
+    /// <summary>冲突中心的按键。</summary>
+    private void HandleConflictKey(IntPtr hwnd, UiAction action)
+    {
+        switch (action)
+        {
+            case UiAction.MoveDown:
+                LoadConflictPage(_centers.ConflictOffset + _layout.PageSize);
+                break;
+
+            case UiAction.MoveUp:
+                LoadConflictPage(Math.Max(0, _centers.ConflictOffset - _layout.PageSize));
+                break;
+
+            case UiAction.PageDown:
+                LoadConflictPage(_centers.ConflictOffset + _layout.PageSize);
+                break;
+
+            case UiAction.PageUp:
+                LoadConflictPage(Math.Max(0, _centers.ConflictOffset - _layout.PageSize));
+                break;
+
+            case UiAction.Refresh:
+                LoadConflictPage(_centers.ConflictOffset);
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                _centers.BackToTasks();
+                break;
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>恢复中心的按键。</summary>
+    private void HandleRecoveryKey(IntPtr hwnd, UiAction action)
+    {
+        switch (action)
+        {
+            case UiAction.MoveDown:
+                LoadRecoveryPage(_centers.RecoveryOffset + _layout.PageSize);
+                break;
+
+            case UiAction.MoveUp:
+                LoadRecoveryPage(Math.Max(0, _centers.RecoveryOffset - _layout.PageSize));
+                break;
+
+            case UiAction.PageDown:
+                LoadRecoveryPage(_centers.RecoveryOffset + _layout.PageSize);
+                break;
+
+            case UiAction.PageUp:
+                LoadRecoveryPage(Math.Max(0, _centers.RecoveryOffset - _layout.PageSize));
+                break;
+
+            case UiAction.Confirm:
+                {
+                    // 「立即恢复」是**写操作**（可能重放提交、删临时文件、推进基线），
+                    // 所以必须二次确认。
+                    var pending = _centers.RecoverySummary?.PendingCount ?? 0;
+
+                    if (pending == 0)
+                    {
+                        _centers.Notify("没有未完成的操作，不需要恢复。");
+                        break;
+                    }
+
+                    _confirm.Open(
+                        UiConfirmKind.RunRecovery,
+                        $"将立即执行一次恢复：最多 {pending} 个未完成操作会被取证判定，"
+                        + "可能重放提交、删除临时文件并推进基线。");
+
+                    break;
+                }
+
+            case UiAction.Refresh:
+                LoadRecoveryPage(_centers.RecoveryOffset);
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                _centers.BackToTasks();
+                break;
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>日志画面的按键。</summary>
+    private void HandleLogKey(IntPtr hwnd, UiAction action)
+    {
+        switch (action)
+        {
+            case UiAction.MoveDown:
+                if (_centers.MoveLogFile(1))
+                {
+                    LoadLogTail();
+                }
+
+                break;
+
+            case UiAction.MoveUp:
+                if (_centers.MoveLogFile(-1))
+                {
+                    LoadLogTail();
+                }
+
+                break;
+
+            case UiAction.PageDown:
+                _centers.ScrollLogLines(_layout.VisibleRows, _layout.VisibleRows);
+                break;
+
+            case UiAction.PageUp:
+                _centers.ScrollLogLines(-_layout.VisibleRows, _layout.VisibleRows);
+                break;
+
+            case UiAction.Confirm:
+                LoadLogTail();
+                break;
+
+            case UiAction.Refresh:
+                LoadLogFiles();
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                _centers.BackToTasks();
+                break;
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>二次确认被接受（Y）：按种类分别执行。</summary>
+    private void OnConfirmAccepted()
+    {
+        var kind = _confirm.Kind;
+
+        if (!_confirm.Confirm())
+        {
+            return;
+        }
+
+        switch (kind)
+        {
+            case UiConfirmKind.Decision:
+                SubmitDecision();
+                break;
+
+            case UiConfirmKind.RunRecovery:
+                RunRecoveryNow();
+                break;
+
+            default:
+                break;
         }
     }
 
@@ -678,12 +913,13 @@ internal sealed class Win32Window : IDisposable
     // ---------------------------------------------------------------- 预览 / 进度
 
     /// <summary>
-    /// 启动一次只读预览（任务列表里按 Enter）。
+    /// 启动一次只读预览（任务列表里按 Enter，或按 C 去冲突中心）。
     ///
     /// 这是**首次同步的强制只读步骤**：不预览就没有决策，决策不了就不能执行。
     /// UI 自己不发任何写命令，只发一条「开始预览」。
     /// </summary>
-    private void StartPreview()
+    /// <param name="after">预览跑完之后要去哪个中心。</param>
+    private void StartPreview(CenterTarget after)
     {
         var selected = _selection.SelectedIndex;
 
@@ -708,6 +944,7 @@ internal sealed class Win32Window : IDisposable
         _runTaskId = task.TaskId;
         _run.BeginPreview(response.RunId);
         _previewSelection = new UiSelection();
+        _afterPreview = after;
 
         StartProgressTimer();
     }
@@ -746,10 +983,215 @@ internal sealed class Win32Window : IDisposable
             LoadPreviewPage(0);
         }
 
+        // 预览是为了去冲突中心：跑完就切过去。
+        if (_afterPreview == CenterTarget.Conflicts && _run.Phase == IpcRunPhase.Completed)
+        {
+            _afterPreview = CenterTarget.None;
+            _run.BackToTasks();
+            OpenConflictCenter();
+        }
+
         if (_run.Finished)
         {
             StopProgressTimer();
         }
+    }
+
+    /// <summary>打开冲突中心（冲突来自最近一次预览）。</summary>
+    private void OpenConflictCenter()
+    {
+        if (_run.RunId is null || _runTaskId.Length == 0)
+        {
+            _centers.OpenConflictShell();
+            return;
+        }
+
+        _centers.OpenConflicts(_runTaskId, CurrentTaskName());
+        LoadConflictPage(0);
+    }
+
+    /// <summary>取冲突中心的一页。</summary>
+    private void LoadConflictPage(int offset)
+    {
+        if (_run.RunId is null)
+        {
+            return;
+        }
+
+        var limit = Math.Max(1, _layout.PageSize);
+
+        var (response, error) = HostBridge.Send<ListConflictsResponse>(
+            new ListConflictsRequest
+            {
+                RunId = _run.RunId,
+                Offset = Math.Max(0, offset),
+                Limit = limit,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _centers.Fail(error ?? "取不到冲突列表。");
+            return;
+        }
+
+        _centers.ApplyConflicts(
+            response.Page.Items,
+            response.Page.TotalCount,
+            response.Page.Offset,
+            response.Policy);
+    }
+
+    /// <summary>打开恢复中心（只读）。</summary>
+    private void OpenRecoveryCenter()
+    {
+        var selected = _selection.SelectedIndex;
+
+        if (selected < 0 || selected >= _page.Items.Count)
+        {
+            _run.Notify("先选中一个任务再按 R。");
+            return;
+        }
+
+        var task = _page.Items[selected];
+
+        _centers.OpenRecovery(task.TaskId, task.Name);
+        LoadRecoveryPage(0);
+    }
+
+    /// <summary>取恢复中心的一页（只读）。</summary>
+    private void LoadRecoveryPage(int offset)
+    {
+        if (_centers.TaskId is null)
+        {
+            return;
+        }
+
+        var limit = Math.Max(1, _layout.PageSize);
+
+        var (response, error) = HostBridge.Send<GetRecoveryResponse>(
+            new GetRecoveryRequest
+            {
+                TaskId = _centers.TaskId,
+                Offset = Math.Max(0, offset),
+                Limit = limit,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _centers.Fail(error ?? "取不到恢复中心的数据。");
+            return;
+        }
+
+        _centers.ApplyRecovery(
+            response.Page.Items,
+            response.Page.TotalCount,
+            response.Page.Offset,
+            response.Summary);
+    }
+
+    /// <summary>立即执行一次恢复（**写操作**，已二次确认）。</summary>
+    private void RunRecoveryNow()
+    {
+        if (_centers.TaskId is null)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<RunRecoveryResponse>(
+            new RunRecoveryRequest { TaskId = _centers.TaskId },
+            _pipeName);
+
+        if (response?.Report is null)
+        {
+            _centers.Fail(error ?? "恢复没跑起来。");
+            return;
+        }
+
+        _centers.ApplyRecoveryReport(response.Report);
+        LoadRecoveryPage(0);
+    }
+
+    /// <summary>打开日志画面。</summary>
+    private void OpenLogView()
+    {
+        var selected = _selection.SelectedIndex;
+
+        if (selected < 0 || selected >= _page.Items.Count)
+        {
+            _run.Notify("先选中一个任务再按 L。");
+            return;
+        }
+
+        var task = _page.Items[selected];
+
+        _centers.OpenLogs(task.TaskId, task.Name);
+        LoadLogFiles();
+    }
+
+    /// <summary>列日志文件。</summary>
+    private void LoadLogFiles()
+    {
+        if (_centers.TaskId is null)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<ListLogsResponse>(
+            new ListLogsRequest { TaskId = _centers.TaskId },
+            _pipeName);
+
+        if (response is null)
+        {
+            _centers.Fail(error ?? "取不到日志列表。");
+            return;
+        }
+
+        _centers.ApplyLogFiles(response.Files);
+
+        if (_centers.LogFileIndex >= 0)
+        {
+            LoadLogTail();
+        }
+    }
+
+    /// <summary>读选中日志文件的尾部。</summary>
+    private void LoadLogTail()
+    {
+        if (_centers.TaskId is null
+            || _centers.LogFileIndex < 0
+            || _centers.LogFileIndex >= _centers.LogFiles.Count)
+        {
+            return;
+        }
+
+        var file = _centers.LogFiles[_centers.LogFileIndex];
+
+        var (response, error) = HostBridge.Send<GetLogTailResponse>(
+            new GetLogTailRequest
+            {
+                TaskId = _centers.TaskId,
+                FileName = file.Name,
+                Lines = 500,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _centers.Fail(error ?? "读不到日志内容。");
+            return;
+        }
+
+        _centers.ApplyLogLines(response.Lines);
+    }
+
+    /// <summary>当前选中任务的显示名（中心的标题用）。</summary>
+    private string CurrentTaskName()
+    {
+        var selected = _selection.SelectedIndex;
+
+        return selected >= 0 && selected < _page.Items.Count ? _page.Items[selected].Name : string.Empty;
     }
 
     /// <summary>取预览差异的一页（只保留这一页）。</summary>
@@ -784,11 +1226,6 @@ internal sealed class Win32Window : IDisposable
     /// <summary>提交决策（确认层里按 Y）。</summary>
     private void SubmitDecision()
     {
-        if (!_run.ConfirmSubmit())
-        {
-            return;
-        }
-
         var decision = _run.Decision ?? IpcDecision.KeepBoth;
         var fingerprint = _run.Summary?.Fingerprint ?? string.Empty;
 
@@ -905,7 +1342,7 @@ internal sealed class Win32Window : IDisposable
 
             DrawTitle(dc);
 
-            switch (_run.Screen)
+            switch (CurrentScreen())
             {
                 case UiScreen.Preview:
                     DrawPreviewSummary(dc);
@@ -917,6 +1354,24 @@ internal sealed class Win32Window : IDisposable
                     DrawProgressSummary(dc);
                     DrawProgressDetail(dc);
                     DrawActionBar(dc);
+                    break;
+
+                case UiScreen.ConflictCenter:
+                    DrawConflictSummary(dc);
+                    DrawConflictList(dc);
+                    DrawCenterActionBar(dc, _centers.Status, _centers.Problem);
+                    break;
+
+                case UiScreen.RecoveryCenter:
+                    DrawRecoverySummary(dc);
+                    DrawRecoveryList(dc);
+                    DrawCenterActionBar(dc, _centers.Status, _centers.Problem);
+                    break;
+
+                case UiScreen.LogView:
+                    DrawLogSummary(dc);
+                    DrawLogList(dc);
+                    DrawCenterActionBar(dc, _centers.Status, _centers.Problem);
                     break;
 
                 default:
@@ -931,7 +1386,7 @@ internal sealed class Win32Window : IDisposable
                 DrawHelpOverlay(dc);
             }
 
-            if (_run.Confirming)
+            if (_confirm.Active)
             {
                 DrawConfirmOverlay(dc);
             }
@@ -945,10 +1400,13 @@ internal sealed class Win32Window : IDisposable
     private void DrawTitle(IntPtr dc)
     {
         var rect = new Rect { Left = 12, Top = 4, Right = _layout.ClientWidth - 12, Bottom = 24 };
-        var text = _run.Screen switch
+        var text = CurrentScreen() switch
         {
             UiScreen.Preview => "FileSync — 首次同步预览（只读）",
             UiScreen.Progress => $"FileSync — 运行进度  {PhaseText(_run.Phase)}",
+            UiScreen.ConflictCenter => $"FileSync — 冲突中心  {_centers.TaskName}",
+            UiScreen.RecoveryCenter => $"FileSync — 恢复中心  {_centers.TaskName}",
+            UiScreen.LogView => $"FileSync — 日志  {_centers.TaskName}",
             _ => _page.Available
                 ? $"FileSync — 任务列表  {_page.RangeText}"
                 : "FileSync — 任务列表",
@@ -1246,7 +1704,7 @@ internal sealed class Win32Window : IDisposable
 
         // 与规范 §5 的底栏一致：动作 + 快捷键提示。真正的决策面（1–5 + Enter）在 T4.3 接，
         // 这里先把「底栏存在、键盘有提示」这件事画出来，不假装能点。
-        var shortcuts = "↑↓ 移动    PgUp/PgDn 翻页    Home/End 首末    Tab 切区    Enter 预览    F5 刷新    F1 帮助    Esc 退出";
+        var shortcuts = "↑↓ 移动    PgUp/PgDn 翻页    Enter 预览    C 冲突    R 恢复    L 日志    F5 刷新    F1 帮助    Esc 退出";
 
         DrawTextBlock(
             dc,
@@ -1268,7 +1726,7 @@ internal sealed class Win32Window : IDisposable
 
         y += line;
 
-        var notice = _run.Problem ?? _run.Status;
+        var notice = _run.Problem ?? _centers.Problem ?? _run.Status ?? _centers.Status;
 
         if (notice is not null)
         {
@@ -1276,7 +1734,7 @@ internal sealed class Win32Window : IDisposable
                 dc,
                 new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
                 notice,
-                _run.Problem is null ? ColorMuted : ColorWarning,
+                _run.Problem is null && _centers.Problem is null ? ColorMuted : ColorWarning,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1328,6 +1786,16 @@ internal sealed class Win32Window : IDisposable
 
         if (summary is null)
         {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                PhaseText(_run.Phase),
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_SINGLELINE);
+
+            y += _layout.RowHeight;
+
             DrawTextBlock(
                 dc,
                 new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight * 4 },
@@ -1663,27 +2131,19 @@ internal sealed class Win32Window : IDisposable
         DrawPanel(dc, area, ColorBackground);
         DrawFrame(dc, area, ColorAccent);
 
-        var summary = _run.Summary;
-        var decision = _run.Decision ?? IpcDecision.KeepBoth;
-
         var lines = new List<string>
         {
-            "确认提交决策",
+            _confirm.Kind == UiConfirmKind.RunRecovery ? "确认执行恢复" : "确认提交决策",
             string.Empty,
-            "策略：" + UiRunView.DecisionText(decision),
         };
 
-        if (summary is not null)
+        foreach (var part in Wrap(_confirm.Text, 46))
         {
-            lines.Add("将复制/更新 " + (summary.OnlyOnACount + summary.OnlyOnBCount + summary.DifferentCount).ToString(CultureInfo.InvariantCulture) + " 项");
-            lines.Add("冲突 " + summary.ConflictCount.ToString(CultureInfo.InvariantCulture)
-                + " 项，删除 " + summary.DeleteCount.ToString(CultureInfo.InvariantCulture)
-                + " 项，待人工 " + summary.AttentionCount.ToString(CultureInfo.InvariantCulture) + " 项");
+            lines.Add(part);
         }
 
         lines.Add(string.Empty);
-        lines.Add("执行前 Host 会重新扫描并比对指纹；数据变了会拒绝执行。");
-        lines.Add("[Y] 确认提交    [N] 取消");
+        lines.Add("[Y] 确认    [N] 取消");
 
         var y = area.Top + 10;
 
@@ -1751,6 +2211,477 @@ internal sealed class Win32Window : IDisposable
         return value.ToString(unit == 0 ? "F0" : "F1", CultureInfo.InvariantCulture) + " " + units[unit];
     }
 
+    /// <summary>
+    /// 冲突中心的统计区。
+    ///
+    /// ★ 抬头必须写清「当前策略下实际会怎么做」与「哪些策略不可用」——
+    /// 摆一排按不动的策略按钮就是在暗示不存在的能力。
+    /// </summary>
+    private void DrawConflictSummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "当前策略",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += line + 4;
+
+        var policy = _centers.Policy;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            policy?.Name ?? "（未知）",
+            policy is { Available: false } ? ColorWarning : ColorAccent,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line + 6;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "冲突总数 " + _centers.ConflictTotal.ToString(CultureInfo.InvariantCulture),
+            ColorText,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += line + 8;
+
+        // 策略说明可能很长：折行显示（自绘的折行是按字符数切的，不追求排版质量）。
+        if (policy is not null)
+        {
+            foreach (var part in Wrap(policy.Note, Math.Max(8, (_layout.SummaryWidth - 24) / 12)))
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+                    part,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                y += line;
+            }
+        }
+    }
+
+    /// <summary>冲突中心的列表区。</summary>
+    private void DrawConflictList(IntPtr dc)
+    {
+        var header = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + 26 + _layout.RowHeight,
+        };
+
+        DrawPanel(dc, header, ColorPanel);
+        DrawTextBlock(
+            dc,
+            Inset(header, 8),
+            "路径                            A 大小        B 大小      实际会怎么做",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        var top = header.Bottom;
+        var bottom = _layout.DetailTop + _layout.DetailHeight;
+        var visible = Math.Max(1, (bottom - top) / Math.Max(1, _layout.RowHeight));
+
+        for (var i = 0; i < visible && i < _centers.Conflicts.Count; i++)
+        {
+            var rowTop = top + (i * _layout.RowHeight);
+            var row = new Rect
+            {
+                Left = _layout.DetailLeft,
+                Top = rowTop,
+                Right = _layout.DetailLeft + _layout.DetailWidth,
+                Bottom = rowTop + _layout.RowHeight,
+            };
+
+            var conflict = _centers.Conflicts[i];
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + 8, Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.34), Bottom = row.Bottom },
+                conflict.Path,
+                ColorText,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.34), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.44), Bottom = row.Bottom },
+                FormatBytes(conflict.LengthA),
+                ColorMuted,
+                _fontMono,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.44), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.54), Bottom = row.Bottom },
+                FormatBytes(conflict.LengthB),
+                ColorMuted,
+                _fontMono,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.54), Top = row.Top, Right = row.Right - 8, Bottom = row.Bottom },
+                conflict.ActualAction,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        if (_centers.Conflicts.Count == 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = _layout.DetailLeft + 12, Top = top + 8, Right = _layout.DetailLeft + _layout.DetailWidth - 12, Bottom = top + _layout.RowHeight * 3 },
+                "没有冲突。",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+        }
+    }
+
+    /// <summary>恢复中心的统计区。</summary>
+    private void DrawRecoverySummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var lineHeight = _layout.RowHeight + 4;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+            "恢复",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += lineHeight + 4;
+
+        var summary = _centers.RecoverySummary;
+
+        var rows = new (string Label, string Value)[]
+        {
+            ("未完成操作", (_centers.RecoverySummary?.PendingCount ?? 0).ToString(CultureInfo.InvariantCulture)),
+            ("记录不可读", (_centers.RecoverySummary?.UnreadableRecordCount ?? 0).ToString(CultureInfo.InvariantCulture)),
+            ("隔离区条目", (_centers.RecoverySummary?.QuarantineCount ?? 0).ToString(CultureInfo.InvariantCulture)),
+        };
+
+        foreach (var (label, value) in rows)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = x + _layout.SummaryWidth / 2, Bottom = y + _layout.RowHeight },
+                label,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + _layout.SummaryWidth / 2, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                value,
+                ColorText,
+                _fontMono,
+                DT_RIGHT | DT_SINGLELINE);
+
+            y += lineHeight;
+        }
+
+        y += 8;
+
+        if (summary is not null)
+        {
+            foreach (var part in Wrap(summary.Note, Math.Max(8, (_layout.SummaryWidth - 24) / 12)))
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                    part,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                y += _layout.RowHeight;
+            }
+        }
+
+        var report = _centers.LastRecoveryReport;
+
+        if (report is not null)
+        {
+            y += 8;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                "上次恢复：已收敛 " + report.ResolvedCount.ToString(CultureInfo.InvariantCulture)
+                    + "，需重试 " + report.RetryableCount.ToString(CultureInfo.InvariantCulture)
+                    + "，需人工 " + report.ManualCount.ToString(CultureInfo.InvariantCulture),
+                report.ManualCount > 0 ? ColorWarning : ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    /// <summary>恢复中心的列表区。</summary>
+    private void DrawRecoveryList(IntPtr dc)
+    {
+        var header = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + 26 + _layout.RowHeight,
+        };
+
+        DrawPanel(dc, header, ColorPanel);
+        DrawTextBlock(
+            dc,
+            Inset(header, 8),
+            "侧  动作              最后记录                  路径",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        var top = header.Bottom;
+        var bottom = _layout.DetailTop + _layout.DetailHeight;
+        var visible = Math.Max(1, (bottom - top) / Math.Max(1, _layout.RowHeight));
+
+        for (var i = 0; i < visible && i < _centers.Recoveries.Count; i++)
+        {
+            var rowTop = top + (i * _layout.RowHeight);
+            var row = new Rect
+            {
+                Left = _layout.DetailLeft,
+                Top = rowTop,
+                Right = _layout.DetailLeft + _layout.DetailWidth,
+                Bottom = rowTop + _layout.RowHeight,
+            };
+
+            var entry = _centers.Recoveries[i];
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + 8, Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.05), Bottom = row.Bottom },
+                entry.Side.ToUpperInvariant(),
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.05), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.2), Bottom = row.Bottom },
+                entry.Action,
+                ColorText,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.2), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.45), Bottom = row.Bottom },
+                entry.LastRecord,
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.45), Top = row.Top, Right = row.Right - 8, Bottom = row.Bottom },
+                entry.Path,
+                ColorText,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+        }
+
+        if (_centers.Recoveries.Count == 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = _layout.DetailLeft + 12, Top = top + 8, Right = _layout.DetailLeft + _layout.DetailWidth - 12, Bottom = top + _layout.RowHeight * 3 },
+                "没有未完成的操作。",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+        }
+    }
+
+    /// <summary>日志画面的统计区（文件列表 + 当前文件）。</summary>
+    private void DrawLogSummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "日志文件",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += line + 6;
+
+        for (var i = 0; i < _centers.LogFiles.Count && i < 20; i++)
+        {
+            var file = _centers.LogFiles[i];
+            var selected = i == _centers.LogFileIndex;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+                (selected ? "▶ " : "  ") + file.Name,
+                selected ? ColorAccent : ColorMuted,
+                selected ? _fontBold : _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += line;
+        }
+    }
+
+    /// <summary>日志画面内容区。</summary>
+    private void DrawLogList(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + _layout.DetailHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var visible = Math.Max(1, _layout.VisibleRows);
+        var offset = Math.Clamp(_centers.LogLineOffset, 0, Math.Max(0, _centers.LogLines.Count - visible));
+        var y = area.Top + 4;
+
+        for (var i = 0; i < visible && offset + i < _centers.LogLines.Count; i++)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = area.Left + 8, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                _centers.LogLines[offset + i],
+                ColorText,
+                _fontMono,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += _layout.RowHeight;
+        }
+
+        if (_centers.LogLines.Count == 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = area.Left + 12, Top = area.Top + 8, Right = area.Right - 12, Bottom = area.Top + _layout.RowHeight * 3 },
+                "（还没有内容，或还没选文件）",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+        }
+    }
+
+    /// <summary>中心画面的通用底栏（状态 / 错误 + 快捷键提示）。</summary>
+    private void DrawCenterActionBar(IntPtr dc, string? status, string? problem)
+    {
+        var area = new Rect
+        {
+            Left = 0,
+            Top = _layout.ActionBarTop,
+            Right = _layout.ClientWidth,
+            Bottom = _layout.ClientHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            status ?? string.Empty,
+            problem is null ? ColorMuted : ColorWarning,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        var hints = CurrentScreen() switch
+        {
+            UiScreen.ConflictCenter => "PgUp/PgDn 翻页    F5 刷新    Esc 返回任务列表",
+            UiScreen.RecoveryCenter => "PgUp/PgDn 翻页    Enter 立即恢复（需再按 Y 确认）    F5 刷新    Esc 返回任务列表",
+            _ => "↑↓ 选文件    PgUp/PgDn 滚内容    F5 刷新    Esc 返回任务列表",
+        };
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            hints,
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        if (problem is not null)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+                problem,
+                ColorWarning,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
     private void DrawHelpOverlay(IntPtr dc)
     {
         // 自绘浮层而不是 MessageBox：MessageBox 是系统对话框，样式与内存都不受控（规范 §5）。
@@ -1773,6 +2704,7 @@ internal sealed class Win32Window : IDisposable
             "Home/End  跳到首行 / 末行",
             "Tab       切换区域（统计 / 明细 / 底栏）",
             "Enter     任务列表：打开首次同步预览（只读）",
+            "C / R / L 任务列表：冲突中心 / 恢复中心 / 日志",
             "1 – 5     预览画面：选策略（全保留 / 以A / 以B / 只新增 / 不同步）",
             "Enter     预览画面：提交决策（需再按 Y 二次确认）",
             "F5        重新取当前页 / 刷新进度",
