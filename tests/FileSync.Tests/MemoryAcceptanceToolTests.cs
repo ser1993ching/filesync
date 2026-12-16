@@ -62,7 +62,15 @@ public sealed class MemoryAcceptanceToolTests : IDisposable
     {
         using var sampler = new ProcessMemorySampler(intervalMilliseconds: 10);
 
-        Thread.Sleep(200);
+        // 定时器回调是在**线程池**上跑的：全量并行跑测试时线程池被打满，10ms 的 Timer
+        // 可能过了几百毫秒才拿到第一个回调（实测出现过 0 个样本）。这里改成「等到够用为止」，
+        // 断言一条都不放松：还是要 ≥2 个样本、还是要时间单调不减，只是不再假设
+        // 「睡 200ms 就一定调度过」。
+        var deadline = Environment.TickCount64 + 30_000;
+        while (sampler.Samples.Count < 2 && Environment.TickCount64 < deadline)
+        {
+            Thread.Sleep(10);
+        }
 
         var samples = sampler.Samples;
 

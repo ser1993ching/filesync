@@ -1,11 +1,43 @@
-﻿using FileSync.Ui;
+﻿using System.Runtime.InteropServices;
+using FileSync.Ui;
 
 internal static class Program
 {
+    /// <summary>PER_MONITOR_AWARE_V2：窗口跨屏时按各屏 DPI 自绘（规范 §4 DPI 一行）。</summary>
+    private static readonly IntPtr PerMonitorAwareV2 = new(-4);
+
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
-        using var window = new Win32Window("FileSync");
+        // DPI 感知必须在**建窗口之前**设：设完再建窗口系统才会按物理像素给消息，
+        // 否则窗口会被系统按 96 DPI 拉伸（125%/150% 下文字发虚）。
+        TryEnableDpiAwareness();
+
+        string? pipeName = null;
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--pipe" when i + 1 < args.Length:
+                    pipeName = args[++i];
+                    break;
+
+                case "--help":
+                case "-h":
+                    Console.WriteLine(
+                        "FileSync.Ui [--pipe <命名管道>]\n"
+                        + "  自绘窗口（Win32 + GDI，无 UI 框架）。数据只经 Host/IPC 分页读取。\n"
+                        + "  默认管道名与 `filesync ipc serve` 一致（FileSync.Host.<用户 SID>）。");
+                    return 0;
+
+                default:
+                    Console.Error.WriteLine($"未识别的参数：{args[i]}");
+                    return 2;
+            }
+        }
+
+        using var window = new Win32Window("FileSync — 任务列表", pipeName);
 
         var exitCode = window.Run();
         if (exitCode != 0)
@@ -15,4 +47,20 @@ internal static class Program
 
         return exitCode;
     }
+
+    private static void TryEnableDpiAwareness()
+    {
+        try
+        {
+            SetProcessDpiAwarenessContext(PerMonitorAwareV2);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // 老系统没有这个入口：不致命，退化成系统默认缩放。
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 }

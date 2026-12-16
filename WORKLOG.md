@@ -34,11 +34,12 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **1017 项**（设上真机 SMB 则 **1016 通过 / 1 跳过 / 0 失败**；
+- 最新本地门禁：Build 0 warning / 0 error；Test **1059 项**（设上真机 SMB 则 **1058 通过 / 1 跳过 / 0 失败**；
   1 跳过 = 权限撤销待管理员配合；不设 SMB 时部分 SMB 用例跳过）；Architecture Gate 全通过。
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
   T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28；T2.2 凭据端到端与过期诊断 +17；
-  T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红；T2.6 后台定时 +18（§65）。）
+  T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红；T2.6 后台定时 +18（§65）；
+  T4.2 UI 骨架 +42（§66）；§66.6 把「采样器按间隔采到样本」从时间假设改成等够为止，断言未放松。）
 - **真实 NAS 当前不在本机网段**（2026-12-16）：本机已换到 `10.63.201.0/24`，到 `192.168.1.0/24` 无路由
   （ping 100% 丢包、445 不可达）⇒ 依赖 fnOS NAS 的用例暂时只能等网络恢复。
   凭据那一刀改用**两个真 SMB 服务端**做了等价验证（本机 `\\localhost\C$` 真 1326 + WSL Samba 端到端成功，见 §62）。
@@ -54,8 +55,9 @@
 **T2.7 验收矩阵已跑完三类**（§59，权限撤销待管理员配合）；
 **X2 断联标定已做**（§60）；
 **T2.6 后台定时触发已落**（`audit daemon`，§65）—— 只剩空闲时段审计与分级限速；
+**T4.2 UI 窗口骨架已落**（§66）—— 三区 + 底栏 + 全键盘可达就位，下一步 T4.3 接任务列表；
 还剩 **monitor 的断线可观测性**（§60.4：断线期间监控报告完全静默 —— **需要产品拍板**）。
-不需要 NAS 的还有 monitor 服务化、T4.2 UI 窗口骨架。
+不需要 NAS 的还有 monitor 服务化（T3.4 剩余项，下一刀）。
 T3.3 SMB Change Notification **已做**（§58）。
 T3.2 USN 已定为**可选加速器**（实验 13），不是门槛。
 （并行会话同期还推进了：T3.3 契约面冻结、T2.5 首刀、10 个项目的 README、T4.1 IPC 服务端与 Host 真分页。）
@@ -2377,3 +2379,105 @@ NAS 侧端点不可用 → 退出码 6 + 零删除 + 可区分诊断（§59.1 �
 - **没有分级限速**：`docs/任务计划.md` T2.6 那一行还列着「分级扫描 + 限速」，未做。
 - 没有把 daemon 塞进 `ipc` 或某个常驻宿主；`monitor` 与 `daemon` 对同一任务同时跑会各自跑一轮
   对账（语义不冲突，但会白跑），帮助文本与 README 要说清楚「跑 monitor 的任务不用再起 daemon」。
+
+## 66. 2026-12-17：T4.2 UI 窗口骨架 —— 三区 + 底栏 + 全键盘可达（窗格 dongfang-tasks）
+
+### 66.1 背景：`src/FileSync.Ui` 只有一个 303 行的空壳
+
+T4.1 已经把 Host 侧的 IPC 面（`SessionHost` / `PagedTaskQuery` / `ListTasks`）做完了，
+但 `src/FileSync.Ui` 还只是一个能开窗、能退出、什么都不显示的自绘空壳。
+本刀按 `docs/UI方案-自绘低内存.md` 把**窗口骨架**补齐：三区布局、底栏、虚拟列表与全键盘导航，
+并按 `docs/任务计划.md` G4 的 DoD 卡住两条硬边界 —— **只走 Host/IPC**、**永不持有全量清单**。
+
+### 66.2 做法（四块新文件 + 一个被重写的窗口）
+
+- **`src/FileSync.Ui/HostBridge.cs`（新）**：命名管道 IPC 客户端。一条连接读一页——
+  `LoadFirstPage(pipeName, offset, limit, timeoutMs)` 发 `{"kind":"ListTasks","offset":..,"limit":..}`，
+  `ParsePage(line, offset, limit)` 是**纯函数**（给一行 JSON 出 `TaskPage`），所以分页解析可以离线测。
+  读数用自己写的 `ReadLine`（4 KB 栈缓冲、一次只读一行），**不用 `StreamReader`**——
+  那玩意儿的缓冲区会吃几百 KB，与「UI 内存 4–7 MB」直接冲突（§66.5 坑 1）。
+  管道名 `<prefix>.<用户 SID>`，非法字符过滤逻辑与 Host 的 `SessionHost.DefaultPipeName()` 完全一致。
+- **`src/FileSync.Ui/UiLayout.cs`（新）**：**纯几何 + 纯状态，没有一行 Win32**，所以能脱离窗口单测。
+  `UiLayout.Compute(clientWidth, clientHeight, dpi)` 给出三分区矩形（摘要区 / 明细区 / 底栏），
+  240 px 以下自动收窄摘要区、720 px 以下进「紧凑模式」；`UiSelection` 是虚拟列表的选中状态机
+  （页内移动、跨页只发换页请求、换页后按方向接续页首/页尾）；`UiKeyMap.Translate` 把虚拟键码翻成
+  `UiAction`，`NextRegion` 是 Tab/Shift+Tab 的环形切换。
+- **`src/FileSync.Ui/Win32Window.cs`（重写，~1300 行）**：三区自绘 + 底栏快捷键提示 + F1 帮助浮层。
+  字体在 `CreateFonts(dpi)` 里建一次、`WM_DESTROY` 里释放，**绝不在 `WM_PAINT` 里建**；
+  不做双缓冲（那要一张和客户区等大的位图，几十 MB，与低内存目标相反）。
+- **`src/FileSync.Ui/Program.cs`**：`[STAThread]` + 建窗前设 `PER_MONITOR_AWARE_V2`，
+  支持 `--pipe <name>`。
+
+### 66.3 两条硬边界是怎么被门禁卡住的（不是靠自觉）
+
+1. **只走 IPC**：`ArchitectureTests` 里 `FileSync.Ui` 的允许依赖**精确等于** `["FileSync.Abstractions"]`
+   —— 引用不到 Engine/Storage/Core，就调不到基线；
+   `NativeInteropAllowed` 只给了 `FileSync.Platform.Windows` 与 `FileSync.Ui`，
+   但 UI 这边的 P/Invoke **全部是 user32/gdi32/kernel32 的窗口与字体调用**
+   （`GetModuleHandle` 是取模块句柄，不是文件 API），唯一的对外通道是 `NamedPipeClientStream`。
+2. **永不持有全量清单**：`Win32Window` 里**没有任何累积容器**（只有当前页的 `IReadOnlyList<TaskSummary>`），
+   统计数字（「本页同步中 3 项」）只对当前页算，不跨页累加。跨页只发 `NeedsPageReload` 请求，
+   窗口拿到新一页再 `Load` + `LoadFollowing`。
+   另有一条**源码扫描**门禁（`ForbiddenFileApis`）盯 `File.Write*/File.Delete/Directory.Delete/...`
+   ——程序集引用挡得住「引用 Engine」，挡不住「自己 P/Invoke 一个 `CreateFileW` 去改文件」。
+
+### 66.4 踩的坑
+
+1. **`StreamReader` 与低内存目标冲突**：它的内部缓冲 + `char` 解码在 256 KB 上限的协议下纯属浪费，
+   还会让一次性读入的字节数不可控。自写 `ReadLine` 只留 4 KB 栈缓冲，读一行返回一行。
+2. **字体与画笔的生命周期**：第一版在 `WM_PAINT` 里 `CreateFont`，一拖动窗口句柄数就涨、
+   重绘一多就撞 GDI 句柄上限。改成建窗时建一次、`WM_DESTROY` 释放；
+   画笔/画刷是**每次绘制建、用完立刻删**（它们便宜且无状态），字体是**贵且无状态**，所以反过来。
+3. **`WM_ERASEBKGND` 必须返回 1**：否则每次重绘先刷一遍背景再画一遍，闪烁且多一次全屏填充。
+4. **`FrameRectNative` 的 `EntryPoint`**：`FrameRect` 在 user32，但 C# 的 `FrameRect` 名字会和
+   别处冲突，所以 P/Invoke 声明名叫 `FrameRectNative`、`EntryPoint = "FrameRect"`。
+5. **`InternalsVisibleTo` 不存在**：仓库里没有这个设置，所以 `UiLayout` / `HostBridge` 的类型
+   特意做成 `public`——测试才够得着。**不是**为了给生产代码开测试钩子（`src/**` 里没有一行测试专用分支）。
+
+### 66.5 一个自己挖的坑：那两条「莫名其妙」的失败用例
+
+写测试时 `选中_底下回卷时只是停住_不换页` 与 `选中_换页后按方向接续_上翻选页尾下翻选页首`
+一直红，`Expected: 9 / Actual: 1`，但**源码读起来完全正确**。这一节记下来是因为排查绕了很远，
+后来者别再重复：
+
+- **根因 1（测试写错）**：`Load(90, 10, 100)` 的 `keepAbsolute` 默认是 `-1`，意思是「选这一页的**第一行**」，
+  不是「停在最后一行」。所以 `SelectedIndex` 是 0，按一下 ↓ 走到 1 是**对的**。
+  想测「最后一页再按 ↓ 停住」，得 `Load(90, 10, 100, keepAbsolute: 99)`。
+- **根因 2（真实产品 bug）**：`UiSelection.Load` 里有一行 `_tail = false;` 把「换页后该落在页尾」这个意图
+  一起清掉了，于是 `LoadFollowing()` 永远走 `SelectedIndex = 0`——「↑ 到头了翻上一页」应该落在
+  上一页最后一行，实际落在第一行。**已删掉那行**：`Load` 只清「要不要再换页」（`NeedsPageReload`），
+  不清「换到哪一头」（`_tail`）。这条是测试**帮我抓出来的真 bug**，不是测试错。
+- **排查路上的自伤**：中途为排查写了很多 `ZzProbe*.cs` 探针，其中几个是**并行**写盘又立刻编译的，
+  于是出现过「同一个方法，探针里给 1、正式用例里给 9」这种自相矛盾的读数——那是我在跟自己的
+  脏文件赛跑，不是编译器/运行时不一致。教训：**探针文件写一个、跑一个、删一个**，
+  不要批量 `write` 完再一次性 `build`。另外手工解 IL 一遍时把 `0xFE` 前缀当成了独立指令，
+  读出来的分支结构是错的，差点据此改坏正确代码——**要解 IL 就用 `System.Reflection.Emit.OpCode`
+  双字节表**，别手搓。
+
+### 66.6 顺手修的一条既有 flake（不是本刀引入）
+
+全量并行跑时 `MemoryAcceptanceToolTests.采样器_按间隔采到样本_且时间单调递增` 会红
+（`采样点太少：0`），单跑 3 轮 8/8 全绿。根因与 §64 同源：**`new Timer(10ms)` 的回调跑在线程池上，
+线程池被打满时几百毫秒都轮不到**，而用例是 `Thread.Sleep(200)` 之后直接数样本。
+改成「等到够用为止（上限 30 s）」：**断言一条没放松**（还是要 ≥2 个样本、还是要时间单调不减），
+只是不再假设「睡 200 ms 就一定已经调度过」。同理 `采样器_单点样本的六口径齐全` 也偶发红过一次，
+但那是同步调 `Sample()`、没有时间假设，本轮三轮全量未再复现，暂记为观察项。
+
+### 66.7 门禁
+
+- Build **0 warning / 0 error**。
+- Test **1059 项 = 1058 通过 / 1 跳过 / 0 失败**（SMB = WSL Samba；1 跳过 = 权限撤销待管理员配合），
+  连跑 **3 轮**一致。（§65 基线 1017 → +42，全部是 `UiSkeletonTests`。）
+- `dotnet format --verify-no-changes` exit 0。
+- 新增用例分布：布局几何 10（含 480×320…3840×2160、4 档 DPI、紧凑模式、病态小尺寸）、
+  按键映射 13、选中状态机 9、分页解析 6、分层与源码门禁 4。
+
+### 66.8 明确没做的事
+
+- **不接真实数据**：窗口起来只读第一页（offset 0），没有「下一页」按钮、没有刷新后的 diff，
+  那是因为 **T4.3 才做任务列表**；本刀只钉骨架与导航面。
+- **没有决策面**：`UiKeyMap` 里没有 Enter/确认/1–5 选择（`docs/任务计划.md` T4.3 才有决策语义）。
+- **没有 UI 内存实测**：4–7 MB 的验收点是 **T4.6**；本刀只保证「不做会超预算的事」
+  （不用 `StreamReader`、不做双缓冲、不在 paint 里建字体），**没有跑内存测量**。
+- **没有把 UI 接进 Host 常驻进程**：现在是 `FileSync.Ui.exe` 启动时自己去连已存在的管道，
+  Host 不在就显示「连不上，按 R 重试」。

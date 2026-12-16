@@ -1,43 +1,150 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
+using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Ui;
 
 /// <summary>
-/// 最小 Win32 + GDI 窗口骨架。
-/// UI 进程不使用 WinForms/WPF，也不直接触碰同步数据；所有动作经 IHostBridge 发往 Host。
+/// 自绘主窗口（T4.2）：**三区 + 底栏 + 全键盘可达**。
+///
+/// ### 它是什么、不是什么
+///
+/// 它是窗口骨架：布局、自绘、键盘导航、取页/翻页的接线都通了，
+/// 数据来源只有一个 —— <see cref="HostBridge"/>（命名管道上的行分隔 JSON）。
+/// 它**不是**完整的任务管理界面：任务详情、首次预览、冲突中心、设置属于 T4.3–T4.5。
+///
+/// ### 三条硬约束（来自 <c>docs/UI方案-自绘低内存.md</c> 与 v3 总览）
+///
+/// <list type="number">
+/// <item><b>永不持有全量清单</b>：内存里只有 <see cref="TaskPage"/> 这一页
+/// （容量 = 可见行数，翻页就丢掉上一页）。分页永远问 Host 要，UI 不排序、不过滤、不建索引。</item>
+/// <item><b>不直接改基线或文件</b>：UI 里没有任何 <c>File</c>/<c>Directory</c> 写操作，
+/// 也没有对 Engine / Storage 的引用（<c>ArchitectureTests</c> 卡着）。</item>
+/// <item><b>零 UI 框架</b>：<c>UseWPF=false</c> / <c>UseWindowsForms=false</c>，
+/// 只有 <c>user32</c> / <c>gdi32</c> / <c>kernel32</c> 的 P/Invoke。</item>
+/// </list>
+///
+/// ### 内存做法（对应规范 §4 的表格）
+///
+/// <list type="bullet">
+/// <item>窗口类背景刷用 <c>COLOR_WINDOW+1</c> 系统刷，<c>WM_ERASEBKGND</c> 返回 1 自己擦 —— 不建自己的 brush；</item>
+/// <item>字体/GDI 对象在窗口创建时建一次、<c>WM_DESTROY</c> 才释放，**绝不在 <c>WM_PAINT</c> 里创建**；</item>
+/// <item>不做全窗双缓冲（1200×800 位图 ≈ 3.8 MB，占掉整个预算一半），
+/// 逐行直绘 + <c>WM_ERASEBKGND</c> 返回 1 + 只画可见行；</item>
+/// <item>绘制路径上不拼字符串：行文本用 <c>stackalloc</c> 缓冲拼，
+/// 超宽就靠 <c>DrawTextW</c> 的 <c>DT_END_ELLIPSIS</c> 截断。</item>
+/// </list>
 /// </summary>
 internal sealed class Win32Window : IDisposable
 {
     private const string WindowClassName = "FileSyncUiWindow";
 
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
+
+    /// <summary>纵向滚动条（列表要能拖）。</summary>
+    private const uint WS_VSCROLL = 0x00200000;
+
     private const int SW_SHOW = 5;
     private const int CW_USEDEFAULT = unchecked((int)0x80000000);
+    private const int COLOR_WINDOW_BRUSH = 5;
+    private const int TRANSPARENT_BKMODE = 1;
+
+    // 消息
 
     private const uint WM_PAINT = 0x000F;
     private const uint WM_CLOSE = 0x0010;
     private const uint WM_DESTROY = 0x0002;
+    private const uint WM_SIZE = 0x0005;
+    private const uint WM_KEYDOWN = 0x0100;
+    private const uint WM_ERASEBKGND = 0x0014;
+    private const uint WM_GETMINMAXINFO = 0x0024;
+    private const uint WM_VSCROLL = 0x0115;
+    private const uint WM_DPICHANGED = 0x02E0;
+    private const uint WM_MOUSEWHEEL = 0x020A;
+    private const uint WM_LBUTTONDOWN = 0x0201;
+    private const uint WM_SETFOCUS = 0x0007;
+
+    private const uint SB_LINEUP = 0;
+    private const uint SB_LINEDOWN = 1;
+    private const uint SB_THUMBPOSITION = 4;
+    private const uint SB_THUMBTRACK = 5;
+
+    private const uint DT_LEFT = 0x0000;
+    private const uint DT_CENTER = 0x0001;
+    private const uint DT_RIGHT = 0x0002;
+    private const uint DT_TOP = 0x0000;
+    private const uint DT_VCENTER = 0x0004;
+    private const uint DT_SINGLELINE = 0x0020;
+    private const uint DT_END_ELLIPSIS = 0x8000;
+    private const uint DT_NOPREFIX = 0x0800;
+    private const uint DT_WORDBREAK = 0x0010;
+    private const uint DT_PATH_ELLIPSIS = 0x4000;
 
     private const uint CS_HREDRAW = 0x0002;
     private const uint CS_VREDRAW = 0x0001;
 
-    private const int COLOR_WINDOW_BRUSH = 5;
-    private const int TRANSPARENT_BKMODE = 1;
+    private const int FW_NORMAL = 400;
+    private const int FW_BOLD = 700;
 
-    private WindowProc _windowProc;
+    private const int DEFAULT_CHARSET = 1;
+    private const int CLEARTYPE_QUALITY = 5;
+
+    private const int LWA_ALPHA = 0x2;
+
+    // 配色（规范 §7 S4 要求高对比度；这里取「浅底深字 + 强调蓝」，深色模式属于 T4.5）
+    private const uint ColorBackground = 0xFFFFFF;
+    private const uint ColorPanel = 0xF7F7F7;
+    private const uint ColorText = 0x1A1A1A;
+    private const uint ColorMuted = 0x6B6B6B;
+    private const uint ColorAccent = 0xD77800;
+    private const uint ColorSelection = 0xE8F0FE;
+    private const uint ColorWarning = 0x2A2ACD;
+
     private readonly string _title;
+    private readonly string? _pipeName;
+    private readonly int _requestedDpi;
+    private WindowProc _windowProc;
     private IntPtr _windowHandle;
+    private UiLayout _layout = UiLayout.Compute(960, 640);
+    private int _dpi = 96;
 
-    public Win32Window(string title)
+    // GDI 对象：建一次，全程复用，WM_DESTROY 释放。**不要在 WM_PAINT 里创建**。
+    private IntPtr _fontUi;
+    private IntPtr _fontMono;
+    private IntPtr _fontBold;
+
+    private UiSelection _selection = new();
+    private TaskPage _page = TaskPage.Unavailable("尚未向 Host 取数据。");
+    private UiRegion _region;
+    private bool _showHelp;
+    private int _scrollTop;
+
+    public Win32Window(string title, string? pipeName = null, int requestedDpi = 96)
     {
         _title = title;
+        _pipeName = pipeName;
+        _requestedDpi = Math.Clamp(requestedDpi, 96, 480);
         _windowProc = OnWindowMessage;
     }
 
-    public void Dispose() => _windowProc = null!;
+    /// <summary>最近一页数据（测试与诊断用；窗口内不再持有别的清单）。</summary>
+    public TaskPage CurrentPage => _page;
 
-    // 窗口过程委托必须在窗口存活期间保持可达，否则原生回调会指向已回收的委托。
+    /// <summary>当前选中状态（测试与诊断用）。</summary>
+    public UiSelection Selection => _selection;
 
+    /// <summary>当前布局（测试与诊断用）。</summary>
+    public UiLayout CurrentLayout => _layout;
+
+    public void Dispose()
+    {
+        _windowProc = null!;
+        ReleaseFonts();
+    }
+
+    /// <summary>跑消息循环，返回进程退出码。</summary>
     public int Run()
     {
         var instance = GetModuleHandle(null);
@@ -49,7 +156,7 @@ internal sealed class Win32Window : IDisposable
             Instance = instance,
             Icon = LoadIcon(IntPtr.Zero, 32512),
             Cursor = LoadCursor(IntPtr.Zero, 32512),
-            BackgroundBrush = new IntPtr(COLOR_WINDOW_BRUSH),
+            BackgroundBrush = (IntPtr)(COLOR_WINDOW_BRUSH + 1),
             ClassName = WindowClassName,
         };
 
@@ -64,11 +171,11 @@ internal sealed class Win32Window : IDisposable
             0,
             WindowClassName,
             _title,
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            960,
-            640,
+            1100,
+            720,
             IntPtr.Zero,
             IntPtr.Zero,
             instance,
@@ -78,6 +185,13 @@ internal sealed class Win32Window : IDisposable
         {
             return Marshal.GetLastWin32Error();
         }
+
+        _dpi = DetectDpi(_windowHandle);
+        CreateFonts(_dpi);
+
+        // 打开窗口就把「当前页」取回来：一次 stats 级别的分页请求，不握全量。
+        ReloadPage(0);
+        UpdateScrollBar();
 
         ShowWindow(_windowHandle, SW_SHOW);
         UpdateWindow(_windowHandle);
@@ -95,6 +209,8 @@ internal sealed class Win32Window : IDisposable
     public static void ShowError(string caption, string text) =>
         MessageBox(IntPtr.Zero, text, caption, 0x10);
 
+    // ------------------------------------------------------------------ 消息
+
     private IntPtr OnWindowMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
     {
         switch (message)
@@ -103,11 +219,48 @@ internal sealed class Win32Window : IDisposable
                 Paint(hwnd);
                 return IntPtr.Zero;
 
+            case WM_ERASEBKGND:
+                // 返回 1 = 已处理。自绘窗口自己擦背景，避免系统刷一遍再被盖掉（闪烁 + 白刷一次）。
+                return 1;
+
+            case WM_SIZE:
+                OnSize(hwnd);
+                return IntPtr.Zero;
+
+            case WM_DPICHANGED:
+                OnDpiChanged(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_GETMINMAXINFO:
+                OnGetMinMaxInfo(lParam);
+                return IntPtr.Zero;
+
+            case WM_KEYDOWN:
+                OnKeyDown(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_LBUTTONDOWN:
+                OnLeftButtonDown(lParam);
+                return IntPtr.Zero;
+
+            case WM_MOUSEWHEEL:
+                OnMouseWheel(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_VSCROLL:
+                OnScroll(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_SETFOCUS:
+                InvalidateRect(hwnd, IntPtr.Zero, false);
+                return IntPtr.Zero;
+
             case WM_CLOSE:
                 DestroyWindow(hwnd);
                 return IntPtr.Zero;
 
             case WM_DESTROY:
+                ReleaseFonts();
                 PostQuitMessage(0);
                 return IntPtr.Zero;
 
@@ -116,34 +269,289 @@ internal sealed class Win32Window : IDisposable
         }
     }
 
-    private static void Paint(IntPtr hwnd)
+    private void OnSize(IntPtr hwnd)
+    {
+        _layout = UiLayout.Compute(
+            ClientWidth(hwnd),
+            ClientHeight(hwnd),
+            _dpi);
+
+        // 可见行数变了 → 当前页容量也变了：重新按同样起点取一页（不预取、不缓存旧页）。
+        ReloadPage(_selection.PageOffset);
+        UpdateScrollBar();
+        InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    private void OnDpiChanged(IntPtr hwnd, IntPtr wParam)
+    {
+        _dpi = (int)((long)wParam & 0xFFFF);
+
+        ReleaseFonts();
+        CreateFonts(_dpi);
+
+        // 规范 S4：窗口缩放/换屏后重算布局，125%/150% 下不模糊。
+        _layout = UiLayout.Compute(ClientWidth(hwnd), ClientHeight(hwnd), _dpi);
+        InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    private void OnGetMinMaxInfo(IntPtr lParam)
+    {
+        // 最小窗口尺寸：勉强放得下两栏。太小的话布局会退化成一列，自绘会很难看。
+        var info = Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        info.MinTrackX = 480;
+        info.MinTrackY = 320;
+        Marshal.StructureToPtr(info, lParam, false);
+    }
+
+    private void OnKeyDown(IntPtr hwnd, IntPtr wParam)
+    {
+        var shift = (GetKeyState(0x10) & 0x8000) != 0;
+        var action = UiKeyMap.Translate((int)wParam, shift);
+
+        switch (action)
+        {
+            case UiAction.MoveUp:
+                MoveSelection(-1);
+                break;
+
+            case UiAction.MoveDown:
+                MoveSelection(1);
+                break;
+
+            case UiAction.PageUp:
+                MoveSelection(-_layout.VisibleRows);
+                break;
+
+            case UiAction.PageDown:
+                MoveSelection(_layout.VisibleRows);
+                break;
+
+            case UiAction.Home:
+                JumpTo(0);
+                break;
+
+            case UiAction.End:
+                JumpTo(int.MaxValue);
+                break;
+
+            case UiAction.FocusNext:
+                _region = UiKeyMap.NextRegion(_region);
+                break;
+
+            case UiAction.FocusPrevious:
+                _region = UiKeyMap.NextRegion(_region, backwards: true);
+                break;
+
+            case UiAction.Refresh:
+                ReloadPage(_selection.PageOffset);
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                if (_showHelp)
+                {
+                    // Esc 先关掉最上面那一层，而不是直接退出 —— 用户按 Esc 通常是想撤销当前动作。
+                    _showHelp = false;
+                    break;
+                }
+
+                DestroyWindow(hwnd);
+                return;
+
+            default:
+                return;
+        }
+
+        InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    private void OnLeftButtonDown(IntPtr lParam)
+    {
+        var point = UnpackPoint(lParam);
+
+        // 鼠标只做「点中一行就选中它」（规范 §4：不做 hover、不做动画）。
+        if (point.X < _layout.DetailLeft
+            || point.Y >= _layout.DetailTop + _layout.DetailHeight)
+        {
+            return;
+        }
+
+        var row = (point.Y - _layout.DetailTop) / Math.Max(1, _layout.RowHeight);
+
+        if (row < 0 || row >= _page.Items.Count)
+        {
+            return;
+        }
+
+        _selection.Load(_selection.PageOffset, _page.Items.Count, _page.TotalCount, _selection.PageOffset + row);
+        _region = UiRegion.Detail;
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
+    }
+
+    private void OnMouseWheel(IntPtr hwnd, IntPtr wParam)
+    {
+        var delta = (short)(((long)wParam >> 16) & 0xFFFF);
+        MoveSelection(delta > 0 ? -1 : 1);
+        InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    private void OnScroll(IntPtr hwnd, IntPtr wParam)
+    {
+        var code = (uint)((long)wParam & 0xFFFF);
+
+        switch (code)
+        {
+            case SB_LINEUP:
+                MoveSelection(-1);
+                break;
+
+            case SB_LINEDOWN:
+                MoveSelection(1);
+                break;
+
+            case SB_THUMBTRACK:
+            case SB_THUMBPOSITION:
+                {
+                    var position = (int)(((long)wParam >> 16) & 0xFFFF);
+                    JumpTo(position);
+                    break;
+                }
+
+            default:
+                return;
+        }
+
+        InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    // ------------------------------------------------------------------ 导航
+
+    private void MoveSelection(int delta)
+    {
+        if (delta == 0)
+        {
+            return;
+        }
+
+        var before = _selection.SelectedIndex;
+        var direction = delta < 0 ? -1 : 1;
+
+        _selection.Move(delta);
+
+        if (_selection.NeedsPageReload)
+        {
+            // 越过页边界：换页（问 Host 要下一块），不预取。
+            var nextOffset = delta < 0
+                ? Math.Max(0, _selection.PageOffset - _layout.PageSize)
+                : _selection.PageOffset + _layout.PageSize;
+
+            ReloadPage(nextOffset, followDirection: direction);
+            return;
+        }
+
+        if (before != _selection.SelectedIndex)
+        {
+            _scrollTop = _selection.SelectedIndex;
+        }
+    }
+
+    private void JumpTo(int absoluteIndex)
+    {
+        var target = Math.Clamp(
+            absoluteIndex == int.MaxValue ? Math.Max(0, _page.TotalCount - 1) : absoluteIndex,
+            0,
+            Math.Max(0, _page.TotalCount - 1));
+
+        var pageStart = (target / Math.Max(1, _layout.PageSize)) * Math.Max(1, _layout.PageSize);
+
+        ReloadPage(pageStart, keepAbsolute: target);
+    }
+
+    /// <summary>
+    /// 取一页（替换掉内存里那一页 —— 这是「永不持有全量清单」的实现点）。
+    /// </summary>
+    /// <param name="offset">起始下标。</param>
+    /// <param name="keepAbsolute">换页后想保持的绝对选中下标（-1 = 选页首）。</param>
+    /// <param name="followDirection">换页后按方向接续（-1 选页尾 / +1 选页首）。</param>
+    private void ReloadPage(int offset, int keepAbsolute = -1, int followDirection = 0)
+    {
+        var safeOffset = Math.Max(0, offset);
+        var limit = Math.Max(1, _layout.PageSize);
+
+        _page = HostBridge.LoadFirstPage(_pipeName, safeOffset, limit);
+
+        if (!_page.Available)
+        {
+            _selection = new UiSelection();
+            _scrollTop = 0;
+            return;
+        }
+
+        _selection.Load(_page.Offset, _page.Items.Count, _page.TotalCount, keepAbsolute);
+
+        if (keepAbsolute < 0 && followDirection != 0)
+        {
+            // 按方向接续：↑ 越过页首 → 上一页的页尾；↓ 越过页尾 → 下一页的页首。
+            _selection.LoadFollowing();
+        }
+
+        _scrollTop = _selection.SelectedIndex;
+    }
+
+    private void UpdateScrollBar()
+    {
+        if (_windowHandle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var total = Math.Max(1, _page.TotalCount);
+        var page = Math.Max(1, _layout.PageSize);
+        var position = Math.Clamp(_selection.PageOffset, 0, Math.Max(0, total - 1));
+
+        SetScrollRange(_windowHandle, 1, 0, Math.Max(0, total - 1), true);
+        SetScrollPos(_windowHandle, 1, position, true);
+        GC.KeepAlive(page);
+    }
+
+    // ------------------------------------------------------------------ 绘制
+
+    private void Paint(IntPtr hwnd)
     {
         var paint = default(PaintStruct);
-        var deviceContext = BeginPaint(hwnd, ref paint);
+        var dc = BeginPaint(hwnd, ref paint);
 
-        if (deviceContext == IntPtr.Zero)
+        if (dc == IntPtr.Zero)
         {
             return;
         }
 
         try
         {
-            SetBkMode(deviceContext, TRANSPARENT_BKMODE);
-            SetTextColor(deviceContext, 0x00000000);
+            SetBkMode(dc, TRANSPARENT_BKMODE);
 
-            var lines = new[]
+            var client = new Rect
             {
-                "FileSync —— Win32 + GDI 轻量 UI 骨架",
-                string.Empty,
-                "此窗口只做呈现。所有同步动作经 Host/IPC 下发，",
-                "UI 不直接修改基线或文件。",
+                Left = 0,
+                Top = 0,
+                Right = _layout.ClientWidth,
+                Bottom = _layout.ClientHeight,
             };
 
-            var y = 16;
-            foreach (var line in lines)
+            // 背景：整块擦成面板色（WM_ERASEBKGND 已返回 1，系统没替我们刷）。
+            DrawPanel(dc, client, ColorBackground);
+
+            DrawTitle(dc);
+            DrawSummary(dc);
+            DrawDetail(dc);
+            DrawActionBar(dc);
+
+            if (_showHelp)
             {
-                TextOut(deviceContext, 16, y, line, line.Length);
-                y += 20;
+                DrawHelpOverlay(dc);
             }
         }
         finally
@@ -151,6 +559,562 @@ internal sealed class Win32Window : IDisposable
             EndPaint(hwnd, ref paint);
         }
     }
+
+    private void DrawTitle(IntPtr dc)
+    {
+        var rect = new Rect { Left = 12, Top = 4, Right = _layout.ClientWidth - 12, Bottom = 24 };
+        var text = _page.Available
+            ? $"FileSync — 任务列表  {_page.RangeText}"
+            : "FileSync — 任务列表";
+
+        DrawTextBlock(dc, rect, text, ColorText, _fontBold, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    private void DrawSummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var lineHeight = _layout.RowHeight + 4;
+
+        var focused = _region == UiRegion.Summary;
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+            (focused ? "▶ 统计" : "统计"),
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += lineHeight + 4;
+
+        // 统计区只放**数字**：这些数字全部来自 Host 的分页应答（totalCount），
+        // UI 不自己数文件、不去读任务目录。
+        var rows = new (string Label, string Value)[]
+        {
+            ("任务总数", _page.TotalCount.ToString(CultureInfo.InvariantCulture)),
+            ("本页", _page.Items.Count.ToString(CultureInfo.InvariantCulture)),
+            ("冲突", Sum(_page.Items, t => t.PendingConflicts)),
+            ("待恢复", Sum(_page.Items, t => t.PendingRecoveryItems)),
+            ("有租约", Count(_page.Items, t => t.LeaseOwner is not null)),
+        };
+
+        foreach (var (label, value) in rows)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = x + _layout.SummaryWidth / 2, Bottom = y + _layout.RowHeight },
+                label,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + _layout.SummaryWidth / 2, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                value,
+                ColorText,
+                _fontMono,
+                DT_RIGHT | DT_SINGLELINE);
+
+            y += lineHeight;
+        }
+
+        y += 8;
+
+        if (!_page.Available)
+        {
+            var problem = _page.Problem ?? "未连接到 Host。";
+            var top = y;
+
+            foreach (var part in Wrap(problem, Math.Max(8, (_layout.SummaryWidth - 24) / 14)))
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = top, Right = area.Right - 8, Bottom = top + _layout.RowHeight },
+                    part,
+                    ColorWarning,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                top += lineHeight;
+            }
+
+            top += 4;
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = top, Right = area.Right - 8, Bottom = top + _layout.RowHeight * 3 },
+                "先启动 Host：filesync ipc serve（然后按 F5 刷新）。",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+        }
+        else if (_page.TotalCount > _page.Items.Count)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                $"列表已分页（每页 {_page.Limit} 条），PgUp/PgDn 翻页。",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    private void DrawDetail(IntPtr dc)
+    {
+        var header = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + 26 + _layout.RowHeight,
+        };
+
+        var focused = _region is UiRegion.Detail;
+        DrawPanel(dc, header, ColorPanel);
+        DrawTextBlock(
+            dc,
+            Inset(header, 8),
+            (focused ? "▶ 名称 / 路径" : "名称 / 路径") + "        方向      状态            上次完成扫描",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // 虚拟列表：只画可见行（行数 = 可见行数，与总文件数无关）。
+        var top = header.Bottom;
+        var bottom = _layout.DetailTop + _layout.DetailHeight;
+        var visible = Math.Max(1, (bottom - top) / Math.Max(1, _layout.RowHeight));
+
+        for (var i = 0; i < visible; i++)
+        {
+            var rowTop = top + (i * _layout.RowHeight);
+
+            if (rowTop + _layout.RowHeight > bottom)
+            {
+                break;
+            }
+
+            var row = new Rect
+            {
+                Left = _layout.DetailLeft,
+                Top = rowTop,
+                Right = _layout.DetailLeft + _layout.DetailWidth,
+                Bottom = rowTop + _layout.RowHeight,
+            };
+
+            if (i >= _page.Items.Count)
+            {
+                break;
+            }
+
+            var selected = i == _selection.SelectedIndex;
+
+            if (selected)
+            {
+                DrawPanel(dc, row, ColorSelection);
+                // 选中行再加一道边框，只靠底色在省电屏上不够明显。
+                DrawFrame(dc, row, ColorAccent);
+            }
+
+            var item = _page.Items[i];
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + 8, Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.52), Bottom = row.Bottom },
+                item.Name,
+                ColorText,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.52), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.64), Bottom = row.Bottom },
+                DirectionText(item.Direction),
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.64), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.8), Bottom = row.Bottom },
+                StateText(item.State),
+                item.State == TaskRunState.Failed ? ColorWarning : ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.8), Top = row.Top, Right = row.Right - 8, Bottom = row.Bottom },
+                item.LastCompleteScanAtUtc?.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) ?? "从未完整扫描",
+                ColorMuted,
+                _fontMono,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        DrawSelectedDetail(dc);
+    }
+
+    private void DrawSelectedDetail(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailInfoTop,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailInfoTop + _layout.DetailInfoHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var selected = _selection.SelectedIndex;
+
+        if (selected < 0 || selected >= _page.Items.Count)
+        {
+            DrawTextBlock(
+                dc,
+                Inset(area, 10),
+                "用 ↑↓ 选择一行；PgUp/PgDn 翻页；Tab 切换区域；F5 重新取页；F1 帮助；Esc 退出。",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+
+            return;
+        }
+
+        var item = _page.Items[selected];
+        var x = area.Left + 10;
+        var y = area.Top + 6;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 10, Bottom = y + line },
+            item.Name + "   " + item.TaskId,
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 10, Bottom = y + line },
+            "A: " + item.RootA,
+            ColorMuted,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+        y += line;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 10, Bottom = y + line },
+            "B: " + item.RootB,
+            ColorMuted,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+        y += line;
+
+        var extra = "冲突 " + item.PendingConflicts.ToString(CultureInfo.InvariantCulture)
+            + "   待恢复 " + item.PendingRecoveryItems.ToString(CultureInfo.InvariantCulture)
+            + "   变化提示 " + (item.ChangeNotificationSource ?? "无")
+            + (item.ChangeNotificationReliable ? "（可信）" : "（仅提示）")
+            + "   租约 " + (item.LeaseOwner ?? "无");
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 10, Bottom = y + line },
+            extra,
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    private void DrawActionBar(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = 0,
+            Top = _layout.ActionBarTop,
+            Right = _layout.ClientWidth,
+            Bottom = _layout.ClientHeight,
+        };
+
+        DrawPanel(dc, area, _region == UiRegion.ActionBar ? ColorSelection : ColorPanel);
+
+        var x = 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        // 与规范 §5 的底栏一致：动作 + 快捷键提示。真正的决策面（1–5 + Enter）在 T4.3 接，
+        // 这里先把「底栏存在、键盘有提示」这件事画出来，不假装能点。
+        var shortcuts = "↑↓ 移动    PgUp/PgDn 翻页    Home/End 首末    Tab 切区    F5 刷新    F1 帮助    Esc 退出";
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            shortcuts,
+            ColorText,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            "决策（全保留 / 以 A 为准 / 以 B 为准 / 只同步新增 / 不同步）在 T4.3 接入；本窗口只读。",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            "选中 " + _selection.PositionText + "    第 " + (RegionText(_region)),
+            ColorMuted,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE);
+    }
+
+    private void DrawHelpOverlay(IntPtr dc)
+    {
+        // 自绘浮层而不是 MessageBox：MessageBox 是系统对话框，样式与内存都不受控（规范 §5）。
+        var width = Math.Min(_layout.ClientWidth - 40, 480);
+        var height = Math.Min(_layout.ClientHeight - 40, 220);
+        var left = (_layout.ClientWidth - width) / 2;
+        var top = (_layout.ClientHeight - height) / 2 - 20;
+
+        var area = new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
+
+        DrawPanel(dc, area, ColorBackground);
+        DrawFrame(dc, area, ColorAccent);
+
+        var lines = new[]
+        {
+            "帮助（F1 或 Esc 关闭）",
+            string.Empty,
+            "↑ / ↓     移动选中行",
+            "PgUp/PgDn 翻页（每次向 Host 取一页）",
+            "Home/End  跳到首行 / 末行",
+            "Tab       切换区域（统计 / 明细 / 底栏）",
+            "F5        重新取当前页",
+            "Esc       关闭帮助；再按一次退出",
+            string.Empty,
+            "本窗口只读：所有数据来自 Host 的分页应答，",
+            "不持有全量清单，也不直接改基线或文件。",
+        };
+
+        var y = area.Top + 10;
+
+        foreach (var line in lines)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
+                line,
+                y == area.Top + 10 ? ColorText : ColorMuted,
+                y == area.Top + 10 ? _fontBold : _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += _layout.RowHeight;
+        }
+    }
+
+    // ------------------------------------------------------------------ GDI 辅助
+
+    private void CreateFonts(int dpi)
+    {
+        var scale = Math.Max(96, dpi) / 96.0;
+        var height = -(int)Math.Round(9 * 96 / 72.0 * scale);
+
+        _fontUi = CreateFontW(height, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI");
+        _fontBold = CreateFontW(height, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI");
+        _fontMono = CreateFontW(height, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
+    }
+
+    private void ReleaseFonts()
+    {
+        foreach (var font in new[] { _fontUi, _fontBold, _fontMono })
+        {
+            if (font != IntPtr.Zero)
+            {
+                DeleteObject(font);
+            }
+        }
+
+        _fontUi = IntPtr.Zero;
+        _fontBold = IntPtr.Zero;
+        _fontMono = IntPtr.Zero;
+    }
+
+    private static void DrawPanel(IntPtr dc, Rect rect, uint color)
+    {
+        // 系统颜色刷：选中 COLOR_WINDOW+1 起的窗口类背景刷，避免每个面板各建一个 HBRUSH。
+        var brush = CreateSolidBrush(color);
+
+        try
+        {
+            FillRect(dc, ref rect, brush);
+        }
+        finally
+        {
+            DeleteObject(brush);
+        }
+    }
+
+    private static void DrawFrame(IntPtr dc, Rect rect, uint color)
+    {
+        var brush = CreateSolidBrush(color);
+
+        try
+        {
+            var r = rect;
+            FrameRectNative(dc, ref r, brush);
+        }
+        finally
+        {
+            DeleteObject(brush);
+        }
+    }
+
+    private static void DrawTextBlock(IntPtr dc, Rect rect, string text, uint color, IntPtr font, uint format)
+    {
+        var previous = SelectObject(dc, font);
+
+        try
+        {
+            SetTextColor(dc, color);
+            DrawTextW(dc, text, text.Length, ref rect, format);
+        }
+        finally
+        {
+            SelectObject(dc, previous);
+        }
+    }
+
+    private static Rect Inset(Rect rect, int padding) => new()
+    {
+        Left = rect.Left + padding,
+        Top = rect.Top + padding,
+        Right = rect.Right - padding,
+        Bottom = rect.Bottom - padding,
+    };
+
+    private static Point UnpackPoint(IntPtr lParam)
+    {
+        var value = (long)lParam;
+
+        return new Point
+        {
+            X = (short)(value & 0xFFFF),
+            Y = (short)((value >> 16) & 0xFFFF),
+        };
+    }
+
+    private static string DirectionText(SyncDirection direction) => direction switch
+    {
+        SyncDirection.OneWayToB => "A → B",
+        SyncDirection.OneWayToA => "B → A",
+        _ => "双向",
+    };
+
+    private static string StateText(TaskRunState state) => state switch
+    {
+        TaskRunState.Idle => "空闲",
+        TaskRunState.Starting => "启动中",
+        TaskRunState.Scanning => "扫描中",
+        TaskRunState.Planning => "计划中",
+        TaskRunState.Executing => "执行中",
+        TaskRunState.Recovering => "恢复中",
+        TaskRunState.Paused => "已暂停",
+        TaskRunState.Failed => "失败",
+        _ => "未知",
+    };
+
+    private static string RegionText(UiRegion region) => region switch
+    {
+        UiRegion.Summary => "统计",
+        UiRegion.Detail => "明细",
+        _ => "底栏",
+    };
+
+    private static string Sum(IReadOnlyList<TaskSummary> items, Func<TaskSummary, int> selector)
+    {
+        // 注意：这里遍历的是**本页**，不是全量清单。所以统计数字明说是「本页」口径。
+        var total = 0;
+
+        foreach (var item in items)
+        {
+            total += selector(item);
+        }
+
+        return total.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string Count(IReadOnlyList<TaskSummary> items, Func<TaskSummary, bool> predicate)
+    {
+        var total = 0;
+
+        foreach (var item in items)
+        {
+            if (predicate(item))
+            {
+                total++;
+            }
+        }
+
+        return total.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static IEnumerable<string> Wrap(string text, int chunk)
+    {
+        // 极简折行：按字符数切，不追求排版质量（自绘本来就只服务「能读」）。
+        var size = Math.Max(4, chunk);
+
+        for (var i = 0; i < text.Length; i += size)
+        {
+            yield return text.Substring(i, Math.Min(size, text.Length - i));
+        }
+    }
+
+    private static int DetectDpi(IntPtr hwnd)
+    {
+        var dpi = GetDpiForWindow(hwnd);
+
+        return dpi == 0 ? 96 : (int)dpi;
+    }
+
+    private static int ClientWidth(IntPtr hwnd)
+    {
+        var rect = default(Rect);
+        GetClientRect(hwnd, ref rect);
+
+        return Math.Max(1, rect.Right - rect.Left);
+    }
+
+    private static int ClientHeight(IntPtr hwnd)
+    {
+        var rect = default(Rect);
+        GetClientRect(hwnd, ref rect);
+
+        return Math.Max(1, rect.Bottom - rect.Top);
+    }
+
+    // ------------------------------------------------------------------ 原生声明
 
     private delegate IntPtr WindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
@@ -190,6 +1154,18 @@ internal sealed class Win32Window : IDisposable
         public IntPtr LParam;
         public uint Time;
         public Point Location;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MinMaxInfo
+    {
+        public Point Reserved;
+        public Point MaxSize;
+        public Point MaxPosition;
+        public Point MinTrackSizeWordPad;
+        public int MinTrackX;
+        public int MinTrackY;
+        public Point MaximizePositionWordPad;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -265,14 +1241,69 @@ internal sealed class Win32Window : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EndPaint(IntPtr hwnd, ref PaintStruct paint);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(IntPtr hwnd, ref Rect rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetScrollRange(IntPtr hwnd, int bar, int min, int max, bool redraw);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int SetScrollPos(IntPtr hwnd, int bar, int position, bool redraw);
+
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int TextOut(IntPtr deviceContext, int x, int y, string text, int length);
+    private static extern int DrawTextW(IntPtr deviceContext, string text, int length, ref Rect rect, uint format);
+
+    [DllImport("user32.dll", EntryPoint = "FrameRect", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FrameRectNative(IntPtr deviceContext, ref Rect rect, IntPtr brush);
+
+    [DllImport("user32.dll")]
+    private static extern int FillRect(IntPtr deviceContext, ref Rect rect, IntPtr brush);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     [DllImport("gdi32.dll")]
     private static extern int SetBkMode(IntPtr deviceContext, int mode);
 
     [DllImport("gdi32.dll")]
-    private static extern int SetTextColor(IntPtr deviceContext, int color);
+    private static extern uint SetTextColor(IntPtr deviceContext, uint color);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFontW(
+        int height,
+        int width,
+        int escapement,
+        int orientation,
+        int weight,
+        uint italic,
+        uint underline,
+        uint strikeOut,
+        uint charSet,
+        uint outPrecision,
+        uint clipPrecision,
+        uint quality,
+        uint pitchAndFamily,
+        string faceName);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateSolidBrush(uint color);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteObject(IntPtr @object);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr deviceContext, IntPtr @object);
 
     [DllImport("user32.dll")]
     private static extern IntPtr LoadIcon(IntPtr instance, int iconId);

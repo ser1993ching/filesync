@@ -1,0 +1,249 @@
+using System.Globalization;
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using FileSync.Abstractions.Ipc;
+
+namespace FileSync.Ui;
+
+/// <summary>
+/// UI 侧唯一的数据通路：命名管道上的**行分隔 JSON**（<c>docs/UI方案-自绘低内存.md</c> §3、T4.1）。
+///
+/// ### 它绝不做什么
+///
+/// <list type="bullet">
+/// <item>不读 <c>tasks.json</c>、不读 journal、不读扫描索引 —— 那些都属于 Host。
+/// UI 看到的一切都是 Host 按页给它的（<see cref="ListTasksAsync"/> 一次最多 100 条）。</item>
+/// <item>不写任何文件，不改基线。要「做事」只能发请求，由 Host 去做并自己落盘。</item>
+/// <item>不缓存整份清单：<see cref="TaskPage"/> 只保留**当前页**，翻页就丢掉上一页。</item>
+/// </list>
+///
+/// ### 为什么不用 <c>StreamReader</c>
+///
+/// <c>StreamReader</c> 会预读一整块并持有内部缓冲（几十 KB 级），UI 的内存预算只有 4–7 MB，
+/// 而这次交互每次只读**一行**。所以这里自己按行尾扫字节：
+/// 读进一个固定的 4 KB 栈缓冲，凑满一行就返回；行超长直接判定协议错误
+/// （Host 侧同样有硬上限，两边一致）。
+/// </remarks>
+public static class HostBridge
+{
+    /// <summary>默认管道名前缀（与 <c>SessionHost.DefaultPipePrefix</c> 同值）。</summary>
+    public const string PipePrefix = "FileSync.Host";
+
+    /// <summary>单行上限（字节）。超过它说明对端不是本协议，或者有人试图撑爆 UI。</summary>
+    public const int MaxLineBytes = 256 * 1024;
+
+    /// <summary>连不上时的默认超时（毫秒）。UI 不能卡在这里让窗口不响应。</summary>
+    public const int DefaultConnectTimeoutMs = 3000;
+
+    /// <summary>协议序列化选项：与 Host 的 <c>IpcProtocol.Options</c> 保持同一套习惯。</summary>
+    public static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        Converters = { new JsonStringEnumConverter() },
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    /// <summary>
+    /// 本机默认管道名：<c>FileSync.Host.&lt;用户 SID&gt;</c>。
+    ///
+    /// 必须与 Host 侧算出来的一模一样（两边各自计算，不靠共享代码 ——
+    /// UI 只能依赖 <c>FileSync.Abstractions</c>，而 <c>SessionHost</c> 在 Host 模块里）。
+    /// 两边都用 SID 而不是用户名：同一台机器上可能有同名不同 SID 的账号。
+    /// </summary>
+    public static string DefaultPipeName()
+    {
+        string identity;
+
+        try
+        {
+            identity = OperatingSystem.IsWindows()
+                ? WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
+                : Environment.UserName;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or InvalidOperationException)
+        {
+            identity = Environment.UserName;
+        }
+
+        // 与 Host 侧同一份过滤规则（管道名不允许 \ / : * ? " < > |）。
+        var sanitized = new string([.. identity.Where(ch => ch is not ('\\' or '/' or ':' or '*' or '?' or '"' or '<' or '>' or '|'))]);
+
+        return PipePrefix + "." + (sanitized.Length == 0 ? "unknown" : sanitized);
+    }
+
+    /// <summary>
+    /// 连上管道并取一页任务。null / 空页表示「没连上 Host」，由调用方决定怎么显示。
+    /// </summary>
+    /// <param name="pipeName">管道名（null = 默认名）。</param>
+    /// <param name="offset">起始行。</param>
+    /// <param name="limit">本页最多多少条（Host 侧上限 100）。</param>
+    /// <param name="timeoutMs">连接超时。</param>
+    public static TaskPage LoadFirstPage(string? pipeName, int offset, int limit, int timeoutMs = DefaultConnectTimeoutMs)
+    {
+        var name = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName() : pipeName;
+
+        using var pipe = new NamedPipeClientStream(
+            ".",
+            name,
+            PipeDirection.InOut,
+            PipeOptions.None,
+            TokenImpersonationLevel.Impersonation);
+
+        try
+        {
+            pipe.Connect(timeoutMs);
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
+        {
+            return TaskPage.Unavailable($"连不上 Host（管道 {name}）：{ex.Message}");
+        }
+
+        try
+        {
+            var request = new { kind = "ListTasks", offset, limit };
+            WriteLine(pipe, JsonSerializer.Serialize(request, Json));
+
+            var line = ReadLine(pipe);
+
+            if (line is null)
+            {
+                return TaskPage.Unavailable("Host 没有应答（连接被关闭）。");
+            }
+
+            return ParsePage(line, offset, limit);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return TaskPage.Unavailable($"读取任务列表失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>把一行应答翻译成一页（纯函数，便于单测：不碰管道）。</summary>
+    public static TaskPage ParsePage(string line, int offset, int limit)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+
+        var response = JsonSerializer.Deserialize<ListTasksResponse>(line, Json);
+
+        if (response is null)
+        {
+            return TaskPage.Unavailable("Host 应答为空。");
+        }
+
+        if (!response.Ok)
+        {
+            return TaskPage.Unavailable($"Host 拒绝了列表请求：{response.Error ?? "未给出原因"}");
+        }
+
+        return new TaskPage
+        {
+            Available = true,
+            Items = response.Page.Items,
+            TotalCount = response.Page.TotalCount,
+            Offset = response.Page.Offset,
+            Limit = response.Page.Limit == 0 ? limit : response.Page.Limit,
+        };
+    }
+
+    /// <summary>写一行（补换行 + 立即冲刷，Host 按行读）。</summary>
+    private static void WriteLine(Stream stream, string line)
+    {
+        var bytes = Encoding.UTF8.GetBytes(line + "\n");
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush();
+    }
+
+    /// <summary>
+    /// 读一行（不含换行符）。对端关闭返回 null；超长抛 <see cref="JsonException"/>。
+    ///
+    /// 刻意不用 <c>StreamReader</c>：它会预读一大块并常驻缓冲，
+    /// 而这里每次只要一行、每次交互都在 256 KB 以内。
+    /// </summary>
+    private static string? ReadLine(Stream stream)
+    {
+        var buffer = new byte[4096];
+        var chunk = new List<byte>(256);
+
+        while (true)
+        {
+            var read = stream.Read(buffer, 0, buffer.Length);
+
+            if (read <= 0)
+            {
+                return chunk.Count == 0 ? null : Encoding.UTF8.GetString([.. chunk]);
+            }
+
+            for (var i = 0; i < read; i++)
+            {
+                if (buffer[i] == (byte)'\n')
+                {
+                    return Encoding.UTF8.GetString([.. chunk]);
+                }
+
+                chunk.Add(buffer[i]);
+
+                if (chunk.Count > MaxLineBytes)
+                {
+                    throw new JsonException(
+                        $"Host 应答单行超过 {MaxLineBytes} 字节上限，协议不匹配。");
+                }
+            }
+        }
+    }
+}
+
+/// <summary>
+/// 一页任务（**当前页**，不是全量清单）。
+///
+/// 这个类型就是「UI 永不持有全量清单」这条约束的落点：
+/// 它只有 <see cref="Offset"/> 起的 <c>Items</c>，翻页就换一页，
+/// <see cref="TotalCount"/> 只是个数字（给「第 x–y 项 / 共 n 项」用），不是清单。
+/// </summary>
+public sealed record TaskPage
+{
+    /// <summary>是否真的拿到了数据（false = 连不上 Host / Host 报错）。</summary>
+    public required bool Available { get; init; }
+
+    /// <summary>本页条目。</summary>
+    public IReadOnlyList<TaskSummary> Items { get; init; } = [];
+
+    /// <summary>Host 侧的任务总数（数字，不是清单）。</summary>
+    public int TotalCount { get; init; }
+
+    /// <summary>本页起始行。</summary>
+    public int Offset { get; init; }
+
+    /// <summary>本页容量。</summary>
+    public int Limit { get; init; }
+
+    /// <summary>不可用时的原因（人话）。</summary>
+    public string? Problem { get; init; }
+
+    /// <summary>空页（连不上 Host）。</summary>
+    public static TaskPage Unavailable(string problem) => new()
+    {
+        Available = false,
+        Problem = problem,
+    };
+
+    /// <summary>「第 1–3 项 / 共 3 项」这种范围描述。</summary>
+    public string RangeText
+    {
+        get
+        {
+            if (TotalCount == 0 || Items.Count == 0)
+            {
+                return "共 0 项";
+            }
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"第 {Offset + 1}–{Offset + Items.Count} 项 / 共 {TotalCount} 项");
+        }
+    }
+}
