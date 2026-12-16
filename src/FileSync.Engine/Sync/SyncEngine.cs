@@ -130,6 +130,14 @@ public sealed record SyncEngineOptions
     /// 不应该把真正在同步的那个客户端挡在外面。
     /// </summary>
     public LeaseWiring? Lease { get; init; }
+
+    /// <summary>
+    /// 心跳续租的等待实现（测试注入）：默认 <see cref="Task.Delay(TimeSpan, CancellationToken)"/>。
+    ///
+    /// 为什么要可注入：心跳是时间驱动的 —— 测试里用「零真实等待」的延迟函数
+    /// 就能断言「扫描阻塞期间心跳确实续过租」，而不靠真的睡 20 秒。
+    /// </summary>
+    public Func<TimeSpan, CancellationToken, Task>? HeartbeatDelay { get; init; }
 }
 
 /// <summary>
@@ -318,12 +326,44 @@ public sealed class SyncEngine
             ? await LeaseSession.AcquireAsync(wiring, task.TaskId, ct).ConfigureAwait(false)
             : null;
 
+        // 心跳续租（T2.4）：配了 HeartbeatInterval 才启（默认 0 = 不启）。
+        // 自己一个 CancellationTokenSource：轮次提前结束时必须把心跳任务停掉，
+        // 否则它会在租约释放后还继续续——那是在给一个已经不存在的持有关系续命。
+        CancellationTokenSource? heartbeatCts = null;
+        Task? heartbeat = null;
+
+        if (lease is not null && _options.Lease is { HeartbeatInterval: var interval } && interval > TimeSpan.Zero)
+        {
+            heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            heartbeat = lease.RunHeartbeatAsync(
+                interval,
+                _options.HeartbeatDelay ?? Task.Delay,
+                heartbeatCts.Token);
+        }
+
         try
         {
             return await RunRoundAsync(task, journal, baseStore, lease, ct).ConfigureAwait(false);
         }
         finally
         {
+            // 先停心跳，再释放租约（否则心跳可能在释放后又续一次）。
+            if (heartbeatCts is not null)
+            {
+                await heartbeatCts.CancelAsync().ConfigureAwait(false);
+
+                try
+                {
+                    await heartbeat!.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 取消导致的退出：正常。
+                }
+
+                heartbeatCts.Dispose();
+            }
+
             // 释放放在 finally：中途抛错（端点失败 / 取消）也要把租约还回去，
             // 否则下一个客户端得白等一个租约周期。
             if (lease is not null)

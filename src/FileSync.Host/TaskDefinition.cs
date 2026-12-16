@@ -106,6 +106,20 @@ public sealed record TaskDefinition
     public string? CredentialTargetB { get; init; }
 
     /// <summary>
+    /// 多客户端任务租约开关（T2.4 Host 侧开关）。
+    ///
+    /// true：这个任务允许被多个客户端（多台机器/多个进程）共用同一份任务数据 ——
+    /// 每一轮同步前先抢 <c>&lt;任务数据目录&gt;/lease.json</c>，抢不到就**整轮不启动**
+    /// （一个字节都不读写）；破坏性动作前还要复核持有者仍是自己。
+    ///
+    /// false（默认）：单客户端模式，行为与以前完全一样。
+    ///
+    /// 注意：只有两侧端点能力探测都报告了 <c>ReliableLease</c> 才允许开启；
+    /// 能力不成立时运行时明确拒绝（退出码 3）并告知，**不得假装互斥**。
+    /// </summary>
+    public bool Lease { get; init; }
+
+    /// <summary>
     /// 预留字段：排除规则（过滤功能**尚未实现**，见任务计划 T4.5）。
     ///
     /// CLI **不接受写入**（<c>task add --exclude</c> 直接返回退出码 2），

@@ -96,6 +96,13 @@ public static class MonitorCommand
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
 
+        // 多客户端租约（T2.4 Host 侧开关）：任务定义里 --lease 才启用。
+        var lease = LeaseOptions.Resolve(context, definition, task, out var leaseError);
+        if (leaseError is not null)
+        {
+            return CommandOutput.Fail(context, "monitor", ExitCodes.ConfigurationInvalid, leaseError);
+        }
+
         TaskWorkspace workspace;
         try
         {
@@ -184,7 +191,7 @@ public static class MonitorCommand
                 // 上一轮可能留下了半个操作（提交中途失败）。
                 var runStartup = request.Trigger == MonitorTrigger.Startup || request.RequiresRecovery;
 
-                return await RunRoundAsync(context, workspace, task, audit, request.Trigger, runStartup, token)
+                return await RunRoundAsync(context, workspace, task, audit, request.Trigger, runStartup, lease, token)
                     .ConfigureAwait(false);
             };
 
@@ -199,6 +206,14 @@ public static class MonitorCommand
                         + (evt.Result.ReconcileForced ? "，本轮因监控标记强制全量" : string.Empty)
                         + "）。");
 
+                    return;
+                }
+
+                if (evt.Result.Outcome == MonitorRoundOutcome.HeldElsewhere)
+                {
+                    // 不是失败：另一个客户端正在同步这个任务，我们本轮什么都没读写。
+                    context.Error.WriteLine(
+                        $"第 {evt.RoundNumber} 轮跳过（{reason}）：另一个客户端持有任务租约，本轮未读写。（{evt.Result.Error}）");
                     return;
                 }
 
@@ -238,6 +253,12 @@ public static class MonitorCommand
                 ["failedRounds"] = report.FailedRounds,
                 ["unavailableWaits"] = report.UnavailableWaits,
                 ["manualRounds"] = report.ManualRounds,
+                ["leaseHeldRounds"] = report.LeaseHeldRounds,
+                ["lease"] = new JsonObject
+                {
+                    ["enabled"] = definition.Lease,
+                    ["heldRounds"] = report.LeaseHeldRounds,
+                },
                 ["endpointAvailable"] = report.EndpointAvailable,
                 ["recoveredAfterOutage"] = report.RecoveredAfterOutage,
                 ["interval"] = AuditOptions.FormatDuration(interval),
@@ -287,6 +308,11 @@ public static class MonitorCommand
             if (report.FailedRounds > 0)
             {
                 lines.Add($"⚠ 有 {report.FailedRounds} 轮失败：{report.LastError}");
+            }
+
+            if (report.LeaseHeldRounds > 0)
+            {
+                lines.Add($"租约被其它客户端持有：{report.LeaseHeldRounds} 轮（那些轮次未读写任何文件）。");
             }
 
             if (report.ManualRounds > 0)
@@ -361,12 +387,14 @@ public static class MonitorCommand
         FileSync.Engine.Audit.AuditScheduleOptions? audit,
         MonitorTrigger trigger,
         bool runStartupSequence,
+        LeaseWiring? lease,
         CancellationToken ct)
     {
         var options = workspace.BuildEngineOptions(
             previewOnly: false,
             runStartupSequence: runStartupSequence,
-            audit: audit);
+            audit: audit,
+            lease: lease);
 
         try
         {
@@ -392,6 +420,16 @@ public static class MonitorCommand
                 : MonitorRoundOutcome.Failed;
 
             return new MonitorRoundResult(outcome, ex.Message, ex.Kind);
+        }
+        catch (LeaseNotHeldException ex)
+        {
+            // 另一个客户端持有租约：本轮整轮未启动（不读写）——正常的多客户端共存。
+            return new MonitorRoundResult(MonitorRoundOutcome.HeldElsewhere, ex.Message);
+        }
+        catch (LeaseLostException ex)
+        {
+            // 中途丢了租约：已立即停手；下一轮会先做恢复再重试。
+            return new MonitorRoundResult(MonitorRoundOutcome.Failed, ex.Message);
         }
         catch (EmptySideGuardException ex)
         {

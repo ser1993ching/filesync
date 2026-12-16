@@ -508,7 +508,7 @@ public sealed class CredentialCliTests : IDisposable
     // ---------------------------------------------------------------- 辅助
 
     [Fact]
-    public void 本机SMB服务端_密码不对_报1326凭据无效或已过期()
+    public void 本机SMB服务端_密码不对_报1326或86_凭据无效或已过期()
     {
         // 本机自带的 SMB 服务端（管理共享 C$）就是一个**真的 SMB 服务端**：
         // 用错密码去连，服务器会真的走一遍 NTLM 认证并拒绝 —— 拿到的是真 Win32 错误码，不是我们编的。
@@ -532,7 +532,13 @@ public sealed class CredentialCliTests : IDisposable
             return;
         }
 
-        Assert.Equal(SmbCredentialConnector.ErrorLogonFailure, result.Win32Error);
+        // 同一台服务端（localhost C$）不同轮次观察到 1326（ERROR_LOGON_FAILURE）也观察到 86
+        // （ERROR_INVALID_PASSWORD）——两者都是真实的「凭据不对」类拒绝，诊断文案相同，
+        // 所以这里只钉「确实是凭据类拒绝（1326 或 86）」+「文案点明凭据无效或已过期」，
+        // 不能钉死单一数字（那是偶发红）。
+        Assert.True(
+            result.Win32Error is SmbCredentialConnector.ErrorLogonFailure or SmbCredentialConnector.ErrorInvalidPassword,
+            $"期望凭据类拒绝（1326 或 86），实际 Win32 {result.Win32Error}：{result.Message}");
         Assert.Contains("凭据无效或已过期", result.Message, StringComparison.Ordinal);
         Assert.Contains("Win32 错误", result.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(secret, result.Message, StringComparison.Ordinal);

@@ -19,6 +19,19 @@ public sealed record LeaseWiring
     /// 让别人等太久（过期才允许接管）。
     /// </summary>
     public TimeSpan Duration { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// 心跳续租间隔（T2.4 心跳续租）；<see cref="TimeSpan.Zero"/> = 不启用（默认）。
+    ///
+    /// 为什么需要它：扫描一棵大树可能要几分钟，超过 1 分钟的租约时长，
+    /// 没有心跳时租约会在扫描中途过期 → 另一个客户端可以接管 → 我们执行前复核时才发现
+    /// （安全，但白扫一轮）。有心跳时扫描期间租约持续被续，别人的接管会被拒绝。
+    ///
+    /// 心跳只做一件事：周期调一次续租。它**不代替**阶段边界续租与执行前复核 ——
+    /// 心跳失败（已被接管）后只是退出循环，真正停手靠下一处边界/复核抛出。
+    /// 默认 0（不启）：单客户端不产生任何定时器。
+    /// </summary>
+    public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.Zero;
 }
 
 /// <summary>
@@ -80,7 +93,9 @@ internal sealed class LeaseSession
         return new LeaseSession(wiring.Provider, wiring.Duration, result.Lease);
     }
 
-    /// <summary>续租；被拒绝说明租约已经不属于我们，必须停下来。</summary>
+    /// <summary>
+    /// 续租被拒（返回 false）说明租约已经不属于我们 → 抛 <see cref="LeaseLostException"/> 停止。
+    /// </summary>
     public async ValueTask RenewAsync(CancellationToken ct)
     {
         var renewed = await _provider
@@ -137,6 +152,51 @@ internal sealed class LeaseSession
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // 记在结果里没有意义（结果已经返回），交给下一次接管时的过期判定兜底。
+        }
+    }
+
+    /// <summary>
+    /// 心跳续租循环（T2.4）：每 <paramref name="interval"/> 调一次续租，直到 <paramref name="ct"/> 取消。
+    ///
+    /// 两条刻意的选择：
+    /// <list type="bullet">
+    /// <item>心跳失败（续租返回 false → <see cref="LeaseLostException"/>）只退出循环，**不上抛**：
+    /// 后台任务里抛了也没人接；真正停手靠下一处阶段边界续租 / 执行前复核。
+    /// 那些位置在扫描/退避/执行前，能拦住破坏性动作。</item>
+    /// <item>延迟函数由调用方注入（引擎选项 <c>HeartbeatDelay</c>）：测试用零真实等待的延迟，
+    /// 不需要为了让定时器响而真的睡；生产用 <see cref="Task.Delay(TimeSpan, CancellationToken)"/>。</item>
+    /// </list>
+    /// </summary>
+    public async Task RunHeartbeatAsync(
+        TimeSpan interval,
+        Func<TimeSpan, CancellationToken, Task> delay,
+        CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await delay(interval, ct).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                try
+                {
+                    await RenewAsync(ct).ConfigureAwait(false);
+                }
+                catch (LeaseLostException)
+                {
+                    // 已在別处被接管：下一处边界/复核会抛出；这里只是不再白续。
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 轮次结束（或被取消）：正常退出。
         }
     }
 }

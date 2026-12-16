@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Leases;
 using FileSync.Abstractions.Paths;
@@ -230,6 +231,106 @@ public sealed class SyncEngineLeaseTests : IDisposable
         Assert.True(result.IsPreview);
         Assert.Equal(0, provider.AcquireCalls);
         Assert.False(File.Exists(Path.Combine(_rootB, "a.txt")), "预览不写任何东西。");
+    }
+
+    // ---------------------------------------------------------------- 心跳续租
+
+    [Fact]
+    public async Task 心跳续租_扫描被阻塞期间也续租_结束后心跳停止()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "alpha");
+
+        var provider = new FakeLeaseProvider();
+        bool Open() => provider.RenewCalls >= 2; // 1 = 尝试开头的续租，2 = 心跳的那一次
+
+        var gatedTask = _task with { EndpointA = new GatedEndpoint(_task.EndpointA, Open) };
+
+        var options = _workspace.BuildEngineOptions(runStartupSequence: false) with
+        {
+            Lease = new LeaseWiring
+            {
+                Provider = provider,
+                HeartbeatInterval = TimeSpan.FromMinutes(10), // 间隔值不重要：延迟函数是注入的
+            },
+            HeartbeatDelay = async (_, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Yield();
+            },
+        };
+
+        var result = await new SyncEngine(options)
+            .RunAsync(gatedTask, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.Equal("lease-1", result.LeaseId);
+        Assert.True(File.Exists(Path.Combine(_rootB, "a.txt")), "心跳不妨碍正常同步。");
+        Assert.Equal(["lease-1"], provider.Released);
+
+        // 结束后心跳必须停：不能给已经释放的租约继续续命。
+        var atEnd = provider.RenewCalls;
+        await Task.Delay(30);
+        Assert.Equal(atEnd, provider.RenewCalls);
+    }
+
+    [Fact]
+    public async Task 心跳失败只退出循环_不掩盖真正的停手点()
+    {
+        File.WriteAllText(Path.Combine(_rootA, "a.txt"), "alpha");
+
+        // 第 1 次续租（尝试开头）成功，之后（含心跳）全失败：
+        // 心跳自己退出循环，但下一处边界/复核会抛出 LeaseLost；
+        // 这里用 PretendTakenOver 让执行前复核拦住：必须一个文件都不写。
+        var provider = new FakeLeaseProvider { PretendTakenOver = true };
+
+        var options = _workspace.BuildEngineOptions(runStartupSequence: false) with
+        {
+            Lease = new LeaseWiring
+            {
+                Provider = provider,
+                HeartbeatInterval = TimeSpan.FromSeconds(1),
+            },
+            HeartbeatDelay = async (_, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Yield();
+            },
+        };
+
+        await Assert.ThrowsAsync<LeaseLostException>(() => new SyncEngine(options)
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None));
+
+        Assert.False(File.Exists(Path.Combine(_rootB, "a.txt")));
+        Assert.Equal(["lease-1"], provider.Released);
+    }
+
+    /// <summary>
+    /// 枚举时等闸门打开（等心跳把续租次数推上去）——没有心跳就会超时红。
+    ///
+    /// 闸门只在首次枚举阻塞；打开后永久放行。不真的睡时间：每 1 ms 查一次，上限 5 s。
+    /// </summary>
+    private sealed class GatedEndpoint(IFileSystemEndpoint inner, Func<bool> gate) : DelegatingEndpoint(inner)
+    {
+        public override async IAsyncEnumerable<DirectoryEntry> EnumerateAsync(
+            RelativePath directory,
+            [EnumeratorCancellation] CancellationToken ct)
+        {
+            var waited = 0;
+            while (!gate() && waited < 5000)
+            {
+                await Task.Delay(1, ct).ConfigureAwait(false);
+                waited++;
+            }
+
+            if (!gate())
+            {
+                throw new TimeoutException("心跳续租没有发生（闸门未放行）。");
+            }
+
+            await foreach (var entry in base.EnumerateAsync(directory, ct).ConfigureAwait(false))
+            {
+                yield return entry;
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 装配

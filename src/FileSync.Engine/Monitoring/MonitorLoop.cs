@@ -35,6 +35,14 @@ public enum MonitorRoundOutcome
     /// 处理残留操作）。监控必须把它单独报出来，而不是混进「失败轮」里。
     /// </summary>
     RequiresManualIntervention = 3,
+
+    /// <summary>
+    /// 另一个客户端持有任务租约（T2.4）：本轮未获得租约，**整轮不启动**（不读写任何文件）。
+    ///
+    /// 不算「失败轮」也不是「端点不可达」：多客户端共存时这是正常现象，
+    /// 下一轮（或对方释放/租约过期后）再试。
+    /// </summary>
+    HeldElsewhere = 4,
 }
 
 /// <summary>一轮同步的结果（由调用方填充，循环只关心结局与错误）。</summary>
@@ -108,6 +116,14 @@ public sealed record MonitorLoopReport
 
     /// <summary>需要人工处理的轮数（远端看起来被清空 / 恢复未收敛）。</summary>
     public int ManualRounds { get; init; }
+
+    /// <summary>
+    /// 因**另一个客户端持有任务租约**而跳过的轮数（T2.4 Host 侧开关）。
+    ///
+    /// 那几轮**一个字节都没读写**（引擎在抢不到租约时整轮不启动）。
+    /// 这不算「失败轮」也不是「端点不可达」：多客户端共存时这是正常现象。
+    /// </summary>
+    public int LeaseHeldRounds { get; init; }
 
     /// <summary>结束时端点是否可用（false = 一直在等，从没连上过）。</summary>
     public bool EndpointAvailable { get; init; } = true;
@@ -188,6 +204,7 @@ public sealed class MonitorLoop
         var failedRounds = 0;
         var unavailableWaits = 0;
         var manualRounds = 0;
+        var leaseHeldRounds = 0;
         var needsRecovery = false;
         var announcedWait = false;
         string? lastError = null;
@@ -223,6 +240,13 @@ public sealed class MonitorLoop
             nextRoundAllowedAt = _clock() + startupWait;
             announcedWait = true;
             EnteredWait?.Invoke(startupWait);
+        }
+        else if (startupResult.Outcome == MonitorRoundOutcome.HeldElsewhere)
+        {
+            // 另一个客户端拿着租约：本轮本来也没读写，不算失败，等下一轮再看。
+            leaseHeldRounds++;
+            lastError = startupResult.Error;
+            nextRoundAllowedAt = _clock() + FailureDelay(1);
         }
         else if (startupResult.Outcome == MonitorRoundOutcome.RequiresManualIntervention)
         {
@@ -332,6 +356,14 @@ public sealed class MonitorLoop
 
                         break;
 
+                    case MonitorRoundOutcome.HeldElsewhere:
+                        // 另一个客户端持有租约：本轮没读写，不算失败也不算掉线；
+                        // 节流一下（短退避）避免每秒都去抢一次，下一轮再看。
+                        leaseHeldRounds++;
+                        lastError = result.Error;
+                        nextRoundAllowedAt = _clock() + FailureDelay(1);
+                        break;
+
                     case MonitorRoundOutcome.RequiresManualIntervention:
                         // 需要人拍板的事：单独计数（不混进失败轮），但**不结束监控** ——
                         // 本地侧仍在变化，仍然需要有人看着。监控结束时由 Host 报成退出码 5。
@@ -374,6 +406,7 @@ public sealed class MonitorLoop
             FailedRounds = failedRounds,
             UnavailableWaits = unavailableWaits,
             ManualRounds = manualRounds,
+            LeaseHeldRounds = leaseHeldRounds,
             EndpointAvailable = !_waitPolicy.IsWaiting,
             EverUnavailable = _waitPolicy.EverUnavailable,
             RecoveredAfterOutage = recoveredAfterOutage,

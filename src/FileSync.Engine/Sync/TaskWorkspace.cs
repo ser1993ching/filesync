@@ -111,7 +111,8 @@ public sealed class TaskWorkspace : IDisposable
         ExecutionOptions? executor = null,
         RetryBackoffOptions? retry = null,
         bool confirmEmptySide = false,
-        FileSync.Engine.Audit.AuditScheduleOptions? audit = null)
+        FileSync.Engine.Audit.AuditScheduleOptions? audit = null,
+        LeaseWiring? lease = null)
     {
         var comparison = Comparison;
 
@@ -154,6 +155,9 @@ public sealed class TaskWorkspace : IDisposable
 
             // 端点不可达的退避重试（T2.3）。测试需要注入「不真的等待」的策略时，从这里传。
             Retry = retry ?? RetryBackoffOptions.Default,
+
+            // 多客户端任务租约（T2.4 Host 侧开关）：null = 不接管（默认，单客户端）。
+            Lease = lease,
         };
     }
 

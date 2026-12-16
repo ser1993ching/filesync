@@ -21,7 +21,7 @@ public static class TaskCommands
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
         ],
-        ["no-recycle", "i-accept-unrecoverable-deletes"]);
+        ["no-recycle", "i-accept-unrecoverable-deletes", "lease"]);
 
     private static readonly CommandSpec ListSpec = new("task list", [], []);
 
@@ -245,6 +245,7 @@ public static class TaskCommands
             AuditMaxRuns = auditMaxRuns,
             CredentialTargetA = credentialA,
             CredentialTargetB = credentialB,
+            Lease = parsed.Has("lease"),
         };
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
@@ -295,6 +296,7 @@ public static class TaskCommands
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
             ["credentialA"] = definition.CredentialTargetA,
             ["credentialB"] = definition.CredentialTargetB,
+            ["lease"] = definition.Lease,
         };
 
         var lines = new List<string>
@@ -380,6 +382,7 @@ public static class TaskCommands
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
                 ["credentialA"] = task.CredentialTargetA,
                 ["credentialB"] = task.CredentialTargetB,
+                ["lease"] = task.Lease,
             });
         }
 

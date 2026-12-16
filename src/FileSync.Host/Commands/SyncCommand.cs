@@ -57,6 +57,14 @@ public static class SyncCommand
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
 
+        // 多客户端租约（T2.4 Host 侧开关）：任务定义里 --lease 才启用。
+        // 能力不成立就在这里明确拒绝 —— 不得假装互斥。
+        var lease = LeaseOptions.Resolve(context, definition, task, out var leaseError);
+        if (leaseError is not null)
+        {
+            return CommandOutput.Fail(context, "sync", ExitCodes.ConfigurationInvalid, leaseError);
+        }
+
         TaskWorkspace workspace;
         try
         {
@@ -95,7 +103,8 @@ public static class SyncCommand
             var options = workspace.BuildEngineOptions(
                 previewOnly: preview,
                 confirmEmptySide: parsed.Has("confirm-empty-side"),
-                audit: audit);
+                audit: audit,
+                lease: lease);
             var engine = new SyncEngine(options);
 
             var startedUtc = DateTimeOffset.UtcNow;
@@ -128,6 +137,17 @@ public static class SyncCommand
             catch (FileSync.Abstractions.Endpoints.EndpointException ex)
             {
                 return CommandOutput.Fail(context, "sync", ExitCodes.EndpointUnavailable, ex.Message);
+            }
+            catch (LeaseNotHeldException ex)
+            {
+                // 另一个客户端拿着租约：本轮**一个字节都没读写**。
+                // 退出码 6（环境问题，等对方结束/租约过期后重试），不是配置错。
+                return CommandOutput.Fail(context, "sync", ExitCodes.EndpointUnavailable, ex.Message);
+            }
+            catch (LeaseLostException ex)
+            {
+                // 中途丢了租约（已被接管/续租被拒）：已立即停手，没做破坏性动作；可以重试。
+                return CommandOutput.Fail(context, "sync", ExitCodes.SyncFailed, ex.Message);
             }
             catch (OperationCanceledException)
             {
@@ -185,6 +205,15 @@ public static class SyncCommand
                 },
                 // 未产生报告时为 null（脚本据此判断「这一轮有没有报告要看」）。
                 ["auditReportPath"] = auditReportPath,
+
+                // 多客户端租约（T2.4）：未启用时 leaseId / verified 恒为 null / false；
+                // 预览不拿租约（预览不写任何东西，不该把真正在同步的客户端挡在外面）。
+                ["lease"] = new JsonObject
+                {
+                    ["enabled"] = definition.Lease,
+                    ["leaseId"] = result.LeaseId,
+                    ["verifiedBeforeExecution"] = result.LeaseVerifiedBeforeExecution,
+                },
 
                 // 保留策略（Card K）：null = 本轮没清理（没写报告 / 未超阈值）；
                 // 非 null 时 deleted 是真正删掉的份数，warning 是降级原因（不影响退出码）。
@@ -411,6 +440,11 @@ public static class SyncCommand
         };
 
         // 命令行覆盖了任务定义里的审计配置：必须说出来，否则用户会以为改的是任务配置。
+        if (result.LeaseId is { } leaseId)
+        {
+            lines.Add($"多客户端租约：本进程持有 {leaseId}" + (result.LeaseVerifiedBeforeExecution ? "（破坏性动作前已复核持有者仍是自己）。" : "。"));
+        }
+
         if (auditOverridden)
         {
             lines.Add("本轮周期对账按命令行参数覆盖任务定义（任务定义本身未改变）。");
