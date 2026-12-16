@@ -23,7 +23,12 @@ namespace FileSync.Host.Ipc;
 public static class IpcProtocol
 {
     /// <summary>线上格式版本；语义变化时 +1。</summary>
-    public const int SchemaVersion = 1;
+    /// <remarks>
+    /// v2：新增首次同步三段式的命令（<c>StartPreview</c> / <c>GetRunProgress</c> /
+    /// <c>GetPreviewPage</c> / <c>StartSync</c>）。v1 的命令与字段一个没动，
+    /// 所以旧 UI 连新 Host 仍然能用（只是用不了新功能）。
+    /// </remarks>
+    public const int SchemaVersion = 2;
 
     /// <summary>序列化选项（单行、不缩进）。</summary>
     public static readonly JsonSerializerOptions Options = new()
@@ -67,6 +72,18 @@ public sealed record IpcRequestEnvelope
 
     /// <summary>任务 id（<c>GetTaskStatus</c> 用）。</summary>
     public string? TaskId { get; init; }
+
+    /// <summary>运行号（<c>GetRunProgress</c> / <c>GetPreviewPage</c> 用）。</summary>
+    public string? RunId { get; init; }
+
+    /// <summary>预览运行号（<c>StartSync</c> 用：决策必须基于某次预览）。</summary>
+    public string? PreviewRunId { get; init; }
+
+    /// <summary>观察指纹（<c>StartSync</c> 用；Host 执行前会重新扫描并比对）。</summary>
+    public string? Fingerprint { get; init; }
+
+    /// <summary>策略名（<c>StartSync</c> 用；字符串，避免枚举名变更影响线上协议）。</summary>
+    public string? Decision { get; init; }
 
     /// <summary>
     /// 转成具体请求。
@@ -123,13 +140,111 @@ public sealed record IpcRequestEnvelope
             case "Shutdown":
                 return new ShutdownRequest();
 
+            case "StartPreview":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "StartPreview 需要 taskId。";
+                    return null;
+                }
+
+                return new StartPreviewRequest { TaskId = TaskId };
+
+            case "GetRunProgress":
+                if (string.IsNullOrWhiteSpace(RunId))
+                {
+                    error = "GetRunProgress 需要 runId。";
+                    return null;
+                }
+
+                return new GetRunProgressRequest { RunId = RunId };
+
+            case "GetPreviewPage":
+                if (string.IsNullOrWhiteSpace(RunId))
+                {
+                    error = "GetPreviewPage 需要 runId。";
+                    return null;
+                }
+
+                if (Offset is { } pageOffset && pageOffset < 0)
+                {
+                    error = $"offset 不能为负（收到 {pageOffset}）。";
+                    return null;
+                }
+
+                if (Limit is { } pageLimit && pageLimit <= 0)
+                {
+                    error = $"limit 必须为正整数（收到 {pageLimit}）。";
+                    return null;
+                }
+
+                if (Limit is { } tooBig && tooBig > PagedTaskQuery.MaxLimit)
+                {
+                    error = $"limit 超过上限 {PagedTaskQuery.MaxLimit}（收到 {tooBig}）。";
+                    return null;
+                }
+
+                return new GetPreviewPageRequest
+                {
+                    RunId = RunId,
+                    Offset = Offset ?? 0,
+                    Limit = Limit ?? PagedTaskQuery.DefaultLimit,
+                };
+
+            case "StartSync":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "StartSync 需要 taskId。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(PreviewRunId))
+                {
+                    error = "StartSync 需要 previewRunId（决策必须基于某次预览）。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(Fingerprint))
+                {
+                    error = "StartSync 需要 fingerprint（预览给出的观察指纹）。";
+                    return null;
+                }
+
+                if (!TryParseDecision(Decision, out var decision))
+                {
+                    error = $"StartSync 的 decision 无法识别（收到 '{Decision}'）。"
+                        + "支持：KeepBoth / PreferA / PreferB / NewOnly / Skip。";
+                    return null;
+                }
+
+                return new StartSyncRequest
+                {
+                    TaskId = TaskId,
+                    PreviewRunId = PreviewRunId,
+                    Fingerprint = Fingerprint,
+                    Decision = decision,
+                };
+
             default:
                 // 不认识的 kind 是**可读的应答**而不是断连接 / 抛异常：
                 // 断连接会让 UI 无法区分「Host 死了」和「这个版本不认识这条命令」，
                 // 两者处置完全不同（前者重启 Host，后者升级 UI / 降级功能）。
-                error = $"不认识请求类型 '{Kind}'。支持：ListTasks / GetTaskStatus / Shutdown。";
+                error = $"不认识请求类型 '{Kind}'。"
+                    + "支持：ListTasks / GetTaskStatus / StartPreview / GetRunProgress / GetPreviewPage / StartSync / Shutdown。";
                 return null;
         }
+    }
+
+    /// <summary>解析策略名（未知值一律拒绝，不猜）。</summary>
+    private static bool TryParseDecision(string? text, out IpcDecision decision)
+    {
+        decision = IpcDecision.KeepBoth;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        return Enum.TryParse(text, ignoreCase: true, out decision) && Enum.IsDefined(decision);
     }
 
     /// <summary>把请求对象包成信封（测试与客户端用）。</summary>
@@ -149,6 +264,31 @@ public sealed record IpcRequestEnvelope
             {
                 Kind = status.Kind,
                 TaskId = status.TaskId,
+            },
+            StartPreviewRequest preview => new IpcRequestEnvelope
+            {
+                Kind = preview.Kind,
+                TaskId = preview.TaskId,
+            },
+            GetRunProgressRequest progress => new IpcRequestEnvelope
+            {
+                Kind = progress.Kind,
+                RunId = progress.RunId,
+            },
+            GetPreviewPageRequest page => new IpcRequestEnvelope
+            {
+                Kind = page.Kind,
+                RunId = page.RunId,
+                Offset = page.Offset,
+                Limit = page.Limit,
+            },
+            StartSyncRequest sync => new IpcRequestEnvelope
+            {
+                Kind = sync.Kind,
+                TaskId = sync.TaskId,
+                PreviewRunId = sync.PreviewRunId,
+                Fingerprint = sync.Fingerprint,
+                Decision = sync.Decision.ToString(),
             },
             _ => new IpcRequestEnvelope { Kind = request.Kind },
         };

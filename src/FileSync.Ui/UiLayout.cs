@@ -43,6 +43,30 @@ public enum UiAction
     /// <summary>显示帮助（F1）。</summary>
     Help,
 
+    /// <summary>确认（Enter）：预览画面里是「提交决策」，任务列表里是「打开预览」。</summary>
+    Confirm,
+
+    /// <summary>选策略 1（全保留）。</summary>
+    Select1,
+
+    /// <summary>选策略 2（以 A 为准）。</summary>
+    Select2,
+
+    /// <summary>选策略 3（以 B 为准）。</summary>
+    Select3,
+
+    /// <summary>选策略 4（只同步新增）。</summary>
+    Select4,
+
+    /// <summary>选策略 5（不同步）。</summary>
+    Select5,
+
+    /// <summary>确认层里的「是」（Y）。</summary>
+    Yes,
+
+    /// <summary>确认层里的「否」（N）。</summary>
+    No,
+
     /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
     Escape,
 
@@ -403,6 +427,30 @@ public static class UiKeyMap
     /// <summary>VK_F5</summary>
     public const int VkF5 = 0x74;
 
+    /// <summary>VK_RETURN</summary>
+    public const int VkReturn = 0x0D;
+
+    /// <summary>字符 '1'</summary>
+    public const int Vk1 = 0x31;
+
+    /// <summary>字符 '2'</summary>
+    public const int Vk2 = 0x32;
+
+    /// <summary>字符 '3'</summary>
+    public const int Vk3 = 0x33;
+
+    /// <summary>字符 '4'</summary>
+    public const int Vk4 = 0x34;
+
+    /// <summary>字符 '5'</summary>
+    public const int Vk5 = 0x35;
+
+    /// <summary>字符 'Y'</summary>
+    public const int VkY = 0x59;
+
+    /// <summary>字符 'N'</summary>
+    public const int VkN = 0x4E;
+
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
     /// <param name="shift">Shift 是否按下（Shift+Tab 反向切区）。</param>
@@ -417,6 +465,14 @@ public static class UiKeyMap
         VkTab => shift ? UiAction.FocusPrevious : UiAction.FocusNext,
         VkF1 => UiAction.Help,
         VkF5 => UiAction.Refresh,
+        VkReturn => UiAction.Confirm,
+        Vk1 => UiAction.Select1,
+        Vk2 => UiAction.Select2,
+        Vk3 => UiAction.Select3,
+        Vk4 => UiAction.Select4,
+        Vk5 => UiAction.Select5,
+        VkY => UiAction.Yes,
+        VkN => UiAction.No,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

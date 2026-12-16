@@ -85,6 +85,29 @@ public static class HostBridge
     /// <param name="timeoutMs">连接超时。</param>
     public static TaskPage LoadFirstPage(string? pipeName, int offset, int limit, int timeoutMs = DefaultConnectTimeoutMs)
     {
+        var call = Call(new ListTasksRequest { Offset = offset, Limit = limit }, pipeName, timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return TaskPage.Unavailable(call.Error ?? "Host 没有应答（连接被关闭）。");
+        }
+
+        return ParsePage(call.Line, offset, limit);
+    }
+
+    /// <summary>
+    /// 发一条请求并读回一行应答（**通用通道**，T4.3 的预览 / 进度 / 决策都走它）。
+    ///
+    /// 连接是短连接：一次调用一条连接、一条请求、一条应答，然后断开。
+    /// 好处是 Host 侧不必维护会话状态，坏处是每次调用都要重新握手（本地命名管道，毫秒级）。
+    /// </summary>
+    /// <param name="request">请求（序列化后就是协议里的那行 JSON）。</param>
+    /// <param name="pipeName">管道名（null = 默认名）。</param>
+    /// <param name="timeoutMs">连接超时。</param>
+    public static IpcCall Call(IpcRequest request, string? pipeName = null, int timeoutMs = DefaultConnectTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
         var name = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName() : pipeName;
 
         using var pipe = new NamedPipeClientStream(
@@ -100,27 +123,71 @@ public static class HostBridge
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
-            return TaskPage.Unavailable($"连不上 Host（管道 {name}）：{ex.Message}");
+            return IpcCall.Failed($"连不上 Host（管道 {name}）：{ex.Message}");
         }
 
         try
         {
-            var request = new { kind = "ListTasks", offset, limit };
-            WriteLine(pipe, JsonSerializer.Serialize(request, Json));
+            // ★ 用**运行时类型**序列化：请求是抽象基类，按声明类型序列化会丢掉派生类的字段。
+            var line = JsonSerializer.Serialize(request, request.GetType(), Json);
 
-            var line = ReadLine(pipe);
+            WriteLine(pipe, line);
 
-            if (line is null)
-            {
-                return TaskPage.Unavailable("Host 没有应答（连接被关闭）。");
-            }
+            var response = ReadLine(pipe);
 
-            return ParsePage(line, offset, limit);
+            return response is null
+                ? IpcCall.Failed("Host 没有应答（连接被关闭）。")
+                : IpcCall.Success(response);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
-            return TaskPage.Unavailable($"读取任务列表失败：{ex.Message}");
+            return IpcCall.Failed($"与 Host 通信失败：{ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// 发一条请求并把应答解析成具体类型。
+    /// </summary>
+    /// <typeparam name="TResponse">应答类型。</typeparam>
+    /// <param name="request">请求。</param>
+    /// <param name="pipeName">管道名（null = 默认名）。</param>
+    /// <param name="timeoutMs">连接超时。</param>
+    /// <returns>应答（失败时为 null，错误在 <see cref="IpcCall.Error"/>）。</returns>
+    public static (TResponse? Response, string? Error) Send<TResponse>(
+        IpcRequest request,
+        string? pipeName = null,
+        int timeoutMs = DefaultConnectTimeoutMs)
+        where TResponse : IpcResponse
+    {
+        var call = Call(request, pipeName, timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return (null, call.Error ?? "Host 没有应答。");
+        }
+
+        TResponse? response;
+
+        try
+        {
+            response = JsonSerializer.Deserialize<TResponse>(call.Line, Json);
+        }
+        catch (JsonException ex)
+        {
+            return (null, $"Host 应答不是合法的 JSON：{ex.Message}");
+        }
+
+        if (response is null)
+        {
+            return (null, "Host 应答为空。");
+        }
+
+        if (!response.Ok)
+        {
+            return (null, response.Error ?? "Host 拒绝了请求。");
+        }
+
+        return (response, null);
     }
 
     /// <summary>把一行应答翻译成一页（纯函数，便于单测：不碰管道）。</summary>
@@ -195,6 +262,30 @@ public static class HostBridge
             }
         }
     }
+}
+
+/// <summary>
+/// 一次 IPC 调用的结果。
+///
+/// 只有两种状态：**拿到一行应答** 或 **没拿到**（并带一句人话）。
+/// 没有「半成功」——这正是 UI 需要的：要么显示数据，要么显示为什么没有。
+/// </summary>
+public sealed record IpcCall
+{
+    /// <summary>是否拿到了应答行。</summary>
+    public required bool Ok { get; init; }
+
+    /// <summary>应答行（原始 JSON）。</summary>
+    public string? Line { get; init; }
+
+    /// <summary>失败原因（人话）。</summary>
+    public string? Error { get; init; }
+
+    /// <summary>成功。</summary>
+    public static IpcCall Success(string line) => new() { Ok = true, Line = line };
+
+    /// <summary>失败。</summary>
+    public static IpcCall Failed(string error) => new() { Ok = false, Error = error };
 }
 
 /// <summary>

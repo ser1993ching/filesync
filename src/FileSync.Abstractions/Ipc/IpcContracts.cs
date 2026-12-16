@@ -103,26 +103,7 @@ public sealed record ListTasksResponse : IpcResponse
     public PagedResult<TaskSummary> Page { get; init; } = new() { Items = [], TotalCount = 0, Offset = 0, Limit = 0 };
 }
 
-/// <summary>请求启动一次同步。</summary>
-public sealed record StartSyncRequest : IpcRequest
-{
-    public override string Kind => "StartSync";
-
-    public required string TaskId { get; init; }
-
-    /// <summary>首次同步只做只读清点预览时为 true。</summary>
-    public bool PreviewOnly { get; init; }
-}
-
-/// <summary>启动同步响应。</summary>
-public sealed record StartSyncResponse : IpcResponse
-{
-    public override string Kind => "StartSync";
-
-    public bool Accepted { get; init; }
-}
-
-/// <summary>请求任务状态快照。</summary>
+/// <summary>请求关闭 Host。</summary>
 public sealed record GetTaskStatusRequest : IpcRequest
 {
     public override string Kind => "GetTaskStatus";

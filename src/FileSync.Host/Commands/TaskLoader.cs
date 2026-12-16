@@ -106,7 +106,7 @@ internal static class TaskLoader
 
         try
         {
-            TaskValidation.Validate(definition, stateRoot);
+            task = BuildOrThrow(definition, stateRoot);
         }
         catch (TaskConfigurationException ex)
         {
@@ -116,26 +116,74 @@ internal static class TaskLoader
         {
             return CommandOutput.Fail(context, command, ExitCodes.ConfigurationInvalid, ex.Message);
         }
-
-        IFileSystemEndpoint endpointA;
-        IFileSystemEndpoint endpointB;
-        try
-        {
-            // 端点数据目录（回收区/隔离区落点）逐侧解析：
-            // 未配置时回落到任务数据目录（本地），配置了就用该侧自己的 —— NAS 侧回收区
-            // 必须落在同一个共享里，否则「移入回收区」是跨卷复制 + 删除（WORKLOG §34）。
-            var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot, "A");
-            var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot, "B");
-
-            endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTargetA);
-            endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTargetB);
-        }
         catch (EndpointException ex)
         {
             return CommandOutput.Fail(context, command, ExitCodes.EndpointUnavailable, ex.Message);
         }
 
-        task = new SyncTask
+        return ExitCodes.Success;
+    }
+
+    /// <summary>
+    /// 读出任务定义（抛异常版）。
+    ///
+    /// CLI 用 <see cref="TryLoad"/>（把失败翻译成退出码 + 输出），
+    /// IPC/服务侧用本方法（把失败翻译成应答里的可读错误）——
+    /// **同一套装配逻辑只写一遍**，否则两边迟早会漂移。
+    /// </summary>
+    /// <param name="store">任务清单仓库。</param>
+    /// <param name="taskId">任务 id。</param>
+    /// <exception cref="TaskConfigurationException">任务不存在。</exception>
+    /// <exception cref="TaskStoreException">任务清单读不出来。</exception>
+    public static TaskDefinition LoadOrThrow(TaskStore store, string taskId)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        TaskDefinition? found;
+
+        try
+        {
+            found = store.Find(taskId);
+        }
+        catch (TaskStoreException ex)
+        {
+            throw new TaskStoreException(ex.Message, ex);
+        }
+        catch (IOException ex)
+        {
+            throw new TaskStoreException($"数据目录不可读 / 不可写：{ex.Message}", ex);
+        }
+
+        return found ?? throw new TaskConfigurationException($"任务不存在：{taskId}");
+    }
+
+    /// <summary>
+    /// 装配运行时任务（抛异常版）。
+    ///
+    /// 与 <see cref="TryBuild"/> 共用同一份实现；差别只在失败怎么表达。
+    /// </summary>
+    /// <param name="definition">任务定义。</param>
+    /// <param name="stateRoot">任务状态目录。</param>
+    /// <exception cref="TaskConfigurationException">配置不合法（F15 重叠等）。</exception>
+    /// <exception cref="EndpointException">端点不可用。</exception>
+    public static SyncTask BuildOrThrow(TaskDefinition definition, string stateRoot)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        ArgumentException.ThrowIfNullOrEmpty(stateRoot);
+
+        TaskValidation.Validate(definition, stateRoot);
+
+        // 端点数据目录（回收区/隔离区落点）逐侧解析：
+        // 未配置时回落到任务数据目录（本地），配置了就用该侧自己的 ——
+        // NAS 侧回收区必须落在同一个共享里，否则「移入回收区」是跨卷复制 + 删除（WORKLOG §34）。
+        var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot, "A");
+        var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot, "B");
+
+        var endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTargetA);
+        var endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTargetB);
+
+        return new SyncTask
         {
             TaskId = definition.TaskId,
             Name = definition.Name,
@@ -147,7 +195,5 @@ internal static class TaskLoader
             DeleteModeB = definition.DeleteModeB,
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
         };
-
-        return ExitCodes.Success;
     }
 }

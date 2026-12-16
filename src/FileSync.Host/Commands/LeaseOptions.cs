@@ -60,6 +60,31 @@ public static class LeaseOptions
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(task);
 
+        return Resolve(context.TaskStateRoot(definition.TaskId), definition, task, out error);
+    }
+
+    /// <summary>
+    /// 解析这个任务这一轮要不要带租约（按任务状态目录拼租约文件路径的版本）。
+    ///
+    /// CLI 与 IPC 服务侧共用这一份逻辑：两边对「要不要接管」的判断必须一致，
+    /// 否则会出现「CLI 说能接管、UI 那条路不接管」的双写窗口。
+    /// </summary>
+    /// <param name="taskStateRoot">任务数据目录（租约文件落在它下面）。</param>
+    /// <param name="definition">任务定义（<c>Lease</c> 开关）。</param>
+    /// <param name="task">已装配的运行时任务（用于核对两侧端点能力）。</param>
+    /// <param name="error">
+    /// 非 null = 拒绝运行的原因（配置与端点能力冲突，退出码 3）。
+    /// </param>
+    public static LeaseWiring? Resolve(
+        string taskStateRoot,
+        TaskDefinition definition,
+        SyncTask task,
+        out string? error)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(taskStateRoot);
+        ArgumentNullException.ThrowIfNull(definition);
+        ArgumentNullException.ThrowIfNull(task);
+
         error = null;
 
         if (!definition.Lease)
@@ -80,7 +105,7 @@ public static class LeaseOptions
 
         return new LeaseWiring
         {
-            Provider = new FileLeaseProvider(LeasePathFor(context, definition.TaskId)),
+            Provider = new FileLeaseProvider(Path.Combine(taskStateRoot, LeaseFileName)),
             HeartbeatInterval = DefaultHeartbeatInterval,
         };
     }

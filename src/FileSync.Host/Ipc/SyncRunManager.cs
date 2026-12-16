@@ -1,0 +1,766 @@
+using System.Collections.Concurrent;
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Ipc;
+using FileSync.Engine.Reconcile;
+using FileSync.Engine.Sync;
+using FileSync.Host.Commands;
+
+namespace FileSync.Host.Ipc;
+
+/// <summary>
+/// 运行管理：首次同步三段式（<b>只读预览 → 用户决策 → 执行</b>）的 Host 侧实现（T4.3）。
+///
+/// ### 为什么运行是「后台」的
+///
+/// 预览要扫两侧的文件树，NAS 上可能是几分钟。IPC 的连接是**短连接 + 串行**的
+/// （见 <see cref="SessionHost"/>），如果同步在管道处理线程里跑，
+/// 那么「问进度」这个请求就得排在同步后面 —— UI 会以为 Host 死了。
+/// 所以：<b>运行在后台任务里跑，管道只负责「启动」与「查询」</b>。
+///
+/// ### 三段式的闸门
+///
+/// <list type="number">
+/// <item><b>预览</b>：<see cref="SyncEngine"/> 以 <c>PreviewOnly=true</c> 跑一轮，
+/// 只读不写（计划文件除外，它落在任务数据目录里）；产出观察指纹与差异索引。</item>
+/// <item><b>决策</b>：UI 把「预览运行号 + 指纹 + 策略」发回来。
+/// Host 先校验「这个预览确实存在、已完成、指纹一致」。</item>
+/// <item><b>执行</b>：引擎带着 <c>ExpectedObservationFingerprint</c> 再跑一轮；
+/// 扫描之后、执行之前它会比对指纹，<b>不一致直接拒绝执行</b>（一个字节都不写）。</item>
+/// </list>
+///
+/// ### 策略支持面（必须如实说）
+///
+/// 引擎当前只实现了 KeepBoth 的语义（计划器不读 <c>ConflictPolicy</c>），
+/// 因此只有「全保留」与「不同步」可执行；其余三种策略 Host **明确拒绝**并说明原因，
+/// 绝不「按下了没反应」或「悄悄按 KeepBoth 执行」。
+/// </summary>
+public sealed class SyncRunManager : IDisposable
+{
+    /// <summary>同时保留的运行记录上限（超出时清理最老的**已结束**运行）。</summary>
+    private const int MaxRetainedRuns = 64;
+
+    private readonly string _dataRoot;
+    private readonly TaskStore _store;
+    private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
+    private readonly object _gate = new();
+    private bool _disposed;
+
+    /// <summary>构造运行管理器。</summary>
+    /// <param name="dataRoot">全局数据根目录（任务状态都落在这里）。</param>
+    public SyncRunManager(string dataRoot)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(dataRoot);
+
+        _dataRoot = Path.GetFullPath(dataRoot);
+        _store = new TaskStore(_dataRoot);
+    }
+
+    /// <summary>
+    /// 启动一次只读预览。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    /// <returns>应答（失败时 <c>Ok=false</c> 且带可读原因）。</returns>
+    public StartPreviewResponse StartPreview(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        if (_disposed)
+        {
+            return new StartPreviewResponse { Ok = false, Error = "Host 正在退出。" };
+        }
+
+        // 任务必须存在：不存在就别启动运行（否则后台任务里才炸，UI 只能看到一个空跑）。
+        TaskDefinition definition;
+        try
+        {
+            definition = TaskLoader.LoadOrThrow(_store, taskId);
+        }
+        catch (Exception ex) when (ex is TaskStoreException or TaskConfigurationException)
+        {
+            return new StartPreviewResponse { Ok = false, Error = ex.Message };
+        }
+
+        var run = new RunRecord(
+            $"run-{Guid.NewGuid():N}",
+            definition.TaskId,
+            IpcRunKind.Preview);
+
+        _runs[run.RunId] = run;
+        TrimOldRuns();
+
+        run.Start(ct => Task.Run(() => RunPreviewAsync(run, ct), CancellationToken.None));
+
+        return new StartPreviewResponse { Ok = true, Accepted = true, RunId = run.RunId };
+    }
+
+    /// <summary>
+    /// 按决策启动一次执行。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    /// <param name="previewRunId">预览运行的运行号。</param>
+    /// <param name="fingerprint">预览给出的观察指纹。</param>
+    /// <param name="decision">用户选择的策略。</param>
+    /// <returns>应答（失败时 <c>Ok=false</c> 且带可读原因）。</returns>
+    public StartSyncResponse StartSync(
+        string taskId,
+        string previewRunId,
+        string fingerprint,
+        IpcDecision decision)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(previewRunId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
+
+        if (_disposed)
+        {
+            return new StartSyncResponse { Ok = false, Error = "Host 正在退出。" };
+        }
+
+        // 「不同步」：合法的决策结果，不是错误 —— 不启动任何运行，也不写任何东西。
+        if (decision == IpcDecision.Skip)
+        {
+            return new StartSyncResponse
+            {
+                Ok = true,
+                Accepted = false,
+                RunId = null,
+            };
+        }
+
+        // 引擎尚未实现的策略：明确拒绝，并说清楚为什么。
+        if (decision is not IpcDecision.KeepBoth)
+        {
+            return new StartSyncResponse
+            {
+                Ok = false,
+                Error = $"策略「{DecisionText(decision)}」尚未在引擎中实现"
+                    + "（当前只实现了「全保留」与「不同步」）；请改用「全保留」，或等引擎补齐该策略的判定语义。",
+            };
+        }
+
+        if (!_runs.TryGetValue(previewRunId, out var preview) || preview.Kind != IpcRunKind.Preview)
+        {
+            return new StartSyncResponse { Ok = false, Error = "预览运行不存在，请重新预览。" };
+        }
+
+        if (!preview.Finished)
+        {
+            return new StartSyncResponse { Ok = false, Error = "预览尚未完成，请等预览结束后再提交决策。" };
+        }
+
+        if (preview.Error is not null)
+        {
+            return new StartSyncResponse { Ok = false, Error = $"预览失败：{preview.Error}" };
+        }
+
+        if (!string.Equals(preview.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            return new StartSyncResponse
+            {
+                Ok = false,
+                Error = "预览指纹与本次提交不一致，请重新预览后再提交决策。",
+            };
+        }
+
+        TaskDefinition definition;
+        try
+        {
+            definition = TaskLoader.LoadOrThrow(_store, taskId);
+        }
+        catch (Exception ex) when (ex is TaskStoreException or TaskConfigurationException)
+        {
+            return new StartSyncResponse { Ok = false, Error = ex.Message };
+        }
+
+        var run = new RunRecord($"run-{Guid.NewGuid():N}", definition.TaskId, IpcRunKind.Execute);
+
+        _runs[run.RunId] = run;
+        TrimOldRuns();
+
+        run.Start(ct => Task.Run(() => RunExecuteAsync(run, fingerprint, ct), CancellationToken.None));
+
+        return new StartSyncResponse { Ok = true, Accepted = true, RunId = run.RunId };
+    }
+
+    /// <summary>取一次运行的进度快照。</summary>
+    public RunProgress? GetProgress(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return null;
+        }
+
+        return _runs.TryGetValue(runId, out var run) ? run.Snapshot() : null;
+    }
+
+    /// <summary>
+    /// 取预览差异的一页。
+    /// </summary>
+    /// <param name="runId">预览运行号。</param>
+    /// <param name="offset">起始下标。</param>
+    /// <param name="limit">本页最多多少条。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>本页与摘要；运行不存在或不是预览时返回 null。</returns>
+    public async Task<(PagedResult<PreviewEntry> Page, PreviewSummary Summary)?> GetPreviewPageAsync(
+        string runId,
+        int offset,
+        int limit,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || limit <= 0)
+        {
+            return null;
+        }
+
+        if (!_runs.TryGetValue(runId, out var run) || run.Kind != IpcRunKind.Preview)
+        {
+            return null;
+        }
+
+        var summary = run.Summary;
+
+        if (summary is null || run.PreviewIndexPath is null)
+        {
+            return null;
+        }
+
+        var (items, total) = await PreviewIndex
+            .ReadPageAsync(run.PreviewIndexPath, Math.Max(0, offset), limit, ct)
+            .ConfigureAwait(false);
+
+        return (
+            new PagedResult<PreviewEntry>
+            {
+                Items = items,
+                TotalCount = total,
+                Offset = Math.Max(0, offset),
+                Limit = limit,
+            },
+            summary);
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+
+        foreach (var run in _runs.Values)
+        {
+            run.Cancel();
+        }
+    }
+
+    // ---------------------------------------------------------------- 运行体
+
+    /// <summary>预览运行：只读一轮，产出指纹 + 差异索引 + 统计。</summary>
+    private async Task RunPreviewAsync(RunRecord run, CancellationToken ct)
+    {
+        try
+        {
+            run.SetPhase(IpcRunPhase.Starting);
+
+            var definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
+            var stateRoot = Path.Combine(_dataRoot, "tasks", run.TaskId);
+            var task = TaskLoader.BuildOrThrow(definition, stateRoot);
+
+            // 多客户端租约（T2.4）：任务定义里 lease = true 才接管。
+            // 能力不成立就**拒绝运行** —— 不许默默当成单客户端。
+            var lease = LeaseOptions.Resolve(stateRoot, definition, task, out var leaseError);
+            if (leaseError is not null)
+            {
+                throw new TaskConfigurationException(leaseError);
+            }
+
+            using var workspace = TaskWorkspace.Create(stateRoot, task);
+            await workspace.InitializeAsync(ct).ConfigureAwait(false);
+
+            var options = workspace.BuildEngineOptions(previewOnly: true, lease: lease) with
+            {
+                ComputeObservationFingerprint = true,
+                Progress = new RunProgressReporter(run),
+            };
+
+            var engine = new SyncEngine(options);
+
+            run.SetPhase(IpcRunPhase.Scanning);
+
+            var result = await engine
+                .RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
+                .ConfigureAwait(false);
+
+            var summary = await BuildPreviewAsync(run, result, workspace, ct).ConfigureAwait(false);
+
+            run.CompletePreview(summary);
+        }
+        catch (OperationCanceledException)
+        {
+            run.Cancel();
+        }
+        catch (Exception ex)
+        {
+            run.Fail(Describe(ex));
+        }
+    }
+
+    /// <summary>
+    /// 执行运行：带指纹闸门跑一轮。
+    ///
+    /// 指纹不一致时引擎抛 <see cref="PreviewExpiredException"/> —— 那是**拒绝执行**，
+    /// 不是失败：用户在界面上看到的是「预览已过期，请重新预览」。
+    /// </summary>
+    private async Task RunExecuteAsync(RunRecord run, string expectedFingerprint, CancellationToken ct)
+    {
+        try
+        {
+            run.SetPhase(IpcRunPhase.Starting);
+
+            var definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
+            var stateRoot = Path.Combine(_dataRoot, "tasks", run.TaskId);
+            var task = TaskLoader.BuildOrThrow(definition, stateRoot);
+
+            // 多客户端租约：与 CLI 走同一份判定（两条路对「要不要接管」的判断必须一致）。
+            var lease = LeaseOptions.Resolve(stateRoot, definition, task, out var leaseError);
+            if (leaseError is not null)
+            {
+                throw new TaskConfigurationException(leaseError);
+            }
+
+            using var workspace = TaskWorkspace.Create(stateRoot, task);
+            await workspace.InitializeAsync(ct).ConfigureAwait(false);
+
+            var options = workspace.BuildEngineOptions(previewOnly: false, lease: lease) with
+            {
+                ExpectedObservationFingerprint = expectedFingerprint,
+                Progress = new RunProgressReporter(run),
+            };
+
+            var engine = new SyncEngine(options);
+
+            run.SetPhase(IpcRunPhase.Scanning);
+
+            var result = await engine
+                .RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
+                .ConfigureAwait(false);
+
+            run.CompleteExecution(result);
+        }
+        catch (PreviewExpiredException ex)
+        {
+            run.Fail(ex.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            run.Cancel();
+        }
+        catch (Exception ex)
+        {
+            run.Fail(Describe(ex));
+        }
+    }
+
+    /// <summary>
+    /// 生成差异索引与统计摘要。
+    ///
+    /// 走的是**判定器**而不是计划文件：计划里只有「要做什么」，
+    /// 而用户要看的是「两边分别是什么样」（大小、修改时间、摘要）——
+    /// 那些信息在判定结果里（<see cref="PathDecision.A"/> / <c>B</c>）。
+    ///
+    /// 代价是再走一遍 merge-walk（只读索引，不再算哈希），内存仍然有界。
+    /// </summary>
+    private async Task<PreviewSummary> BuildPreviewAsync(
+        RunRecord run,
+        SyncRunResult result,
+        TaskWorkspace workspace,
+        CancellationToken ct)
+    {
+        var indexPath = Path.Combine(workspace.Layout.DataRoot, "preview", run.RunId + ".jsonl");
+
+        // 一个任务只留**一份**预览索引：旧的删掉。
+        // 否则每预览一次就积一份（10 万条差异约 10 MB），任务数据目录会被慢慢吃满。
+        DeleteOtherPreviewIndexes(workspace.Layout.DataRoot, indexPath);
+
+        var reconciler = new Reconciler(new ReconcileOptions { NameComparison = workspace.Comparison });
+
+        var baseIndexPath = File.Exists(workspace.BaseStore.BasePath)
+            ? workspace.BaseStore.BasePath
+            : null;
+
+        var same = 0;
+        var onlyOnA = 0;
+        var onlyOnB = 0;
+        var different = 0;
+        var conflict = 0;
+        var delete = 0;
+        var attention = 0;
+        var directories = 0;
+        long total = 0;
+
+        using (var writer = new PreviewIndex.Writer(indexPath))
+        {
+            await foreach (var decision in reconciler
+                .ReconcileAsync(result.ScanA, result.ScanB, baseIndexPath, ct)
+                .ConfigureAwait(false))
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var entry = PreviewClassifier.ToEntry(decision);
+
+                total++;
+
+                switch (entry.Category)
+                {
+                    case PreviewCategory.Same:
+                        same++;
+                        break;
+                    case PreviewCategory.OnlyOnA:
+                        onlyOnA++;
+                        break;
+                    case PreviewCategory.OnlyOnB:
+                        onlyOnB++;
+                        break;
+                    case PreviewCategory.Different:
+                        different++;
+                        break;
+                    case PreviewCategory.Conflict:
+                        conflict++;
+                        break;
+                    case PreviewCategory.Delete:
+                        delete++;
+                        break;
+                    default:
+                        attention++;
+                        break;
+                }
+
+                if (entry.IsDirectory)
+                {
+                    directories++;
+                }
+
+                await writer.WriteAsync(entry, ct).ConfigureAwait(false);
+            }
+
+            await writer.CompleteAsync(ct).ConfigureAwait(false);
+        }
+
+        run.SetPreviewIndexPath(indexPath);
+
+        return new PreviewSummary
+        {
+            Fingerprint = result.ObservationFingerprint ?? string.Empty,
+            ScannedOnA = result.ScanA.ObservedEntryCount,
+            ScannedOnB = result.ScanB.ObservedEntryCount,
+            TotalPaths = total,
+            SameCount = same,
+            OnlyOnACount = onlyOnA,
+            OnlyOnBCount = onlyOnB,
+            DifferentCount = different,
+            ConflictCount = conflict,
+            DeleteCount = delete,
+            AttentionCount = attention,
+            DirectoryCount = directories,
+        };
+    }
+
+    /// <summary>删掉同一个任务下的其它预览索引（只保留本次的）。</summary>
+    private static void DeleteOtherPreviewIndexes(string taskStateRoot, string keepPath)
+    {
+        var directory = Path.Combine(taskStateRoot, "preview");
+
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(directory, "*.jsonl"))
+            {
+                if (string.Equals(Path.GetFullPath(file), Path.GetFullPath(keepPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                File.Delete(file);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 清不掉旧索引不影响本轮：它只是磁盘上的一个文件。
+        }
+    }
+
+    /// <summary>把异常翻译成一句人话（用户看到的就是它）。</summary>
+    private static string Describe(Exception ex) => ex switch
+    {
+        EmptySideGuardException guard => guard.Message,
+        RecoveryBlockedException blocked => blocked.Message,
+        EndpointException endpoint => endpoint.Message,
+        PreviewExpiredException expired => expired.Message,
+        InvalidOperationException invalid => invalid.Message,
+        TaskConfigurationException config => config.Message,
+        TaskStoreException store => store.Message,
+        OperationCanceledException => "运行已被取消。",
+        _ => $"{ex.GetType().Name}：{ex.Message}",
+    };
+
+    /// <summary>策略的中文名（错误提示用）。</summary>
+    private static string DecisionText(IpcDecision decision) => decision switch
+    {
+        IpcDecision.KeepBoth => "全保留",
+        IpcDecision.PreferA => "以 A 为准",
+        IpcDecision.PreferB => "以 B 为准",
+        IpcDecision.NewOnly => "只同步新增",
+        IpcDecision.Skip => "不同步",
+        _ => "未知策略",
+    };
+
+    /// <summary>清理太老的运行记录（只清已结束的，且连带删掉它的差异索引文件）。</summary>
+    private void TrimOldRuns()
+    {
+        if (_runs.Count <= MaxRetainedRuns)
+        {
+            return;
+        }
+
+        List<KeyValuePair<string, RunRecord>> finished;
+
+        lock (_gate)
+        {
+            finished = _runs
+                .Where(pair => pair.Value.Finished)
+                .OrderBy(pair => pair.Value.StartedAtUtc)
+                .Take(_runs.Count - MaxRetainedRuns)
+                .ToList();
+        }
+
+        foreach (var pair in finished)
+        {
+            if (_runs.TryRemove(pair.Key, out var removed))
+            {
+                removed.DeletePreviewIndex();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 一次运行的记录。
+    ///
+    /// 字段由后台线程写、由管道线程读 —— 所有读写都在同一把锁里，
+    /// 快照是**一次性复制**出来的值（UI 拿到的是不可变记录）。
+    /// </summary>
+    private sealed class RunRecord
+    {
+        private readonly object _sync = new();
+        private readonly CancellationTokenSource _cts = new();
+
+        public RunRecord(string runId, string taskId, IpcRunKind kind)
+        {
+            RunId = runId;
+            TaskId = taskId;
+            Kind = kind;
+            StartedAtUtc = DateTimeOffset.UtcNow;
+            Phase = IpcRunPhase.Queued;
+        }
+
+        public string RunId { get; }
+
+        public string TaskId { get; }
+
+        public IpcRunKind Kind { get; }
+
+        public DateTimeOffset StartedAtUtc { get; }
+
+        public IpcRunPhase Phase { get; private set; }
+
+        public bool Finished { get; private set; }
+
+        public long Completed { get; private set; }
+
+        public long Total { get; private set; }
+
+        public string? Error { get; private set; }
+
+        public string? Fingerprint { get; private set; }
+
+        public PreviewSummary? Summary { get; private set; }
+
+        public string? PreviewIndexPath { get; private set; }
+
+        public DateTimeOffset? FinishedAtUtc { get; private set; }
+
+        public int SucceededCount { get; private set; }
+
+        public int FailedCount { get; private set; }
+
+        public int SkippedCount { get; private set; }
+
+        /// <summary>启动后台任务。</summary>
+        public void Start(Func<CancellationToken, Task> body)
+        {
+            _ = Task.Run(() => body(_cts.Token), CancellationToken.None);
+        }
+
+        /// <summary>取消。</summary>
+        public void Cancel()
+        {
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void SetPhase(IpcRunPhase phase)
+        {
+            lock (_sync)
+            {
+                Phase = phase;
+            }
+        }
+
+        /// <summary>设置差异索引文件路径（跑完之后才知道）。</summary>
+        public void SetPreviewIndexPath(string path)
+        {
+            lock (_sync)
+            {
+                PreviewIndexPath = path;
+            }
+        }
+
+        /// <summary>应用引擎上报的进度。</summary>
+        public void ApplyProgress(SyncProgress progress)
+        {
+            lock (_sync)
+            {
+                Phase = Map(progress.Phase);
+                Completed = progress.Completed;
+                Total = progress.Total;
+            }
+        }
+
+        /// <summary>预览完成。</summary>
+        public void CompletePreview(PreviewSummary summary)
+        {
+            lock (_sync)
+            {
+                Summary = summary;
+                Fingerprint = summary.Fingerprint;
+                Phase = IpcRunPhase.Completed;
+                Finished = true;
+                FinishedAtUtc = DateTimeOffset.UtcNow;
+            }
+        }
+
+        /// <summary>执行完成。</summary>
+        public void CompleteExecution(SyncRunResult result)
+        {
+            lock (_sync)
+            {
+                Fingerprint = result.ObservationFingerprint;
+                SucceededCount = result.Execution?.SucceededCount ?? 0;
+                FailedCount = result.Execution?.FailedCount ?? 0;
+                SkippedCount = result.Execution?.SkippedCount ?? 0;
+                Completed = result.Execution?.TotalCount ?? result.Plan.ItemCount;
+                Total = result.Plan.ItemCount;
+                Phase = IpcRunPhase.Completed;
+                Finished = true;
+                FinishedAtUtc = DateTimeOffset.UtcNow;
+            }
+        }
+
+        /// <summary>失败。</summary>
+        public void Fail(string error)
+        {
+            lock (_sync)
+            {
+                Error = error;
+                Phase = IpcRunPhase.Failed;
+                Finished = true;
+                FinishedAtUtc = DateTimeOffset.UtcNow;
+            }
+        }
+
+        /// <summary>取进度快照。</summary>
+        public RunProgress Snapshot()
+        {
+            lock (_sync)
+            {
+                return new RunProgress
+                {
+                    RunId = RunId,
+                    TaskId = TaskId,
+                    Kind = Kind,
+                    Phase = Phase,
+                    Finished = Finished,
+                    Completed = Completed,
+                    Total = Total,
+                    StartedAtUtc = StartedAtUtc,
+                    FinishedAtUtc = FinishedAtUtc,
+                    Error = Error,
+                    Preview = Summary,
+                    SucceededCount = SucceededCount,
+                    FailedCount = FailedCount,
+                    SkippedCount = SkippedCount,
+                };
+            }
+        }
+
+        /// <summary>删掉差异索引文件（运行记录被清理时调用）。</summary>
+        public void DeletePreviewIndex()
+        {
+            string? path;
+
+            lock (_sync)
+            {
+                path = PreviewIndexPath;
+                PreviewIndexPath = null;
+            }
+
+            if (path is null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 清不掉就留着：它只是任务数据目录里的一个文件，不是用户数据。
+            }
+        }
+
+        /// <summary>引擎阶段 → IPC 阶段。</summary>
+        private static IpcRunPhase Map(SyncProgressPhase phase) => phase switch
+        {
+            SyncProgressPhase.Starting => IpcRunPhase.Starting,
+            SyncProgressPhase.Scanning => IpcRunPhase.Scanning,
+            SyncProgressPhase.Planning => IpcRunPhase.Planning,
+            SyncProgressPhase.Executing => IpcRunPhase.Executing,
+            SyncProgressPhase.Completed => IpcRunPhase.Completed,
+            SyncProgressPhase.Failed => IpcRunPhase.Failed,
+            _ => IpcRunPhase.Queued,
+        };
+    }
+
+    /// <summary>把引擎的进度回调接到运行记录上（回调异常不许影响同步）。</summary>
+    private sealed class RunProgressReporter(RunRecord run) : IProgress<SyncProgress>
+    {
+        public void Report(SyncProgress value)
+        {
+            try
+            {
+                run.ApplyProgress(value);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+            }
+        }
+    }
+}

@@ -56,6 +56,8 @@ public sealed class SessionHost
 
     private readonly PagedTaskQuery _query;
 
+    private readonly SyncRunManager? _runs;
+
     private readonly Action? _onShutdownRequested;
 
     /// <summary>
@@ -66,12 +68,20 @@ public sealed class SessionHost
     /// 收到 <c>Shutdown</c> 后的回调（<c>ipc serve</c> 用它停掉接受循环）。
     /// 为 null 时只应答、不停止 —— 单元测试可以直接驱动单条连接而不停服务。
     /// </param>
-    public SessionHost(PagedTaskQuery query, Action? onShutdownRequested = null)
+    /// <param name="runs">
+    /// 运行管理（首次同步三段式用）。为 null 时相关命令一律回「不支持」，
+    /// 而不是假装成功 —— 单测只需要列表功能时不必装配整套运行能力。
+    /// </param>
+    public SessionHost(
+        PagedTaskQuery query,
+        Action? onShutdownRequested = null,
+        SyncRunManager? runs = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
         _query = query;
         _onShutdownRequested = onShutdownRequested;
+        _runs = runs;
     }
 
     /// <summary>
@@ -213,6 +223,14 @@ public sealed class SessionHost
     /// 处理一条已连接的管道：逐行读请求、逐行写应答。
     ///
     /// 断开时静默结束（客户端关了连接是正常事件），只有「行太长 / JSON 坏了」才主动断开。
+    ///
+    /// ★ **客户端突然断开不得把服务端带崩**（T4.3 实测出来的坑）：
+    /// UI 的连接是「短连接」—— 读完应答就关。服务端这边
+    /// <see cref="StreamWriter"/> 在 <c>Dispose</c> 时会再刷一次缓冲，
+    /// 而此时管道已经被对端关闭 → 抛 <see cref="IOException"/>（"Pipe is broken"）。
+    /// 这个异常原本从 <c>HandleConnectionAsync</c> 一路抛到 <see cref="RunAsync"/>，
+    /// **整个 IPC 服务就此死掉**（UI 第一次关连接就能触发）。
+    /// 所以：读循环与释放都包在「连接级」的异常边界里。
     /// </summary>
     public async Task HandleConnectionAsync(
         Stream stream,
@@ -221,14 +239,14 @@ public sealed class SessionHost
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        using var reader = new StreamReader(
+        var reader = new StreamReader(
             stream,
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             detectEncodingFromByteOrderMarks: false,
             bufferSize: 4096,
             leaveOpen: true);
 
-        using var writer = new StreamWriter(
+        var writer = new StreamWriter(
             stream,
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             bufferSize: 4096,
@@ -238,6 +256,47 @@ public sealed class SessionHost
             NewLine = "\n",
         };
 
+        try
+        {
+            await ServeConnectionAsync(reader, writer, stopping, ct).ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // 对端断开（正常事件）与管道写失败：这条连接到此为止，服务继续。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 取消时管道已被 Dispose：同样是正常结束。
+        }
+        finally
+        {
+            DisposeQuietly(writer);
+            DisposeQuietly(reader);
+        }
+    }
+
+    /// <summary>释放时吞掉「管道已断」类异常（对端可能已经走了）。</summary>
+    private static void DisposeQuietly(IDisposable disposable)
+    {
+        try
+        {
+            disposable.Dispose();
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>一条连接内的读-写循环。</summary>
+    private async Task ServeConnectionAsync(
+        StreamReader reader,
+        StreamWriter writer,
+        CancellationTokenSource? stopping,
+        CancellationToken ct)
+    {
         while (!ct.IsCancellationRequested)
         {
             var line = await ReadLineLimitedAsync(reader, MaxRequestBytes, ct).ConfigureAwait(false);
@@ -332,6 +391,18 @@ public sealed class SessionHost
             case GetTaskStatusRequest status:
                 return (await GetTaskStatusAsync(status, ct).ConfigureAwait(false), false);
 
+            case StartPreviewRequest preview:
+                return (StartPreview(preview), false);
+
+            case GetRunProgressRequest progress:
+                return (GetRunProgress(progress), false);
+
+            case GetPreviewPageRequest page:
+                return (await GetPreviewPageAsync(page, ct).ConfigureAwait(false), false);
+
+            case StartSyncRequest sync:
+                return (StartSync(sync), false);
+
             case ShutdownRequest:
                 return (new ShutdownResponse(), true);
 
@@ -418,6 +489,75 @@ public sealed class SessionHost
         }
 
         return null;
+    }
+
+    /// <summary>启动一次只读预览（首次同步三段式的第一段）。</summary>
+    private IpcResponse StartPreview(StartPreviewRequest request)
+    {
+        if (_runs is null)
+        {
+            return new StartPreviewResponse { Ok = false, Error = "Host 未装配运行管理，无法启动预览。" };
+        }
+
+        return _runs.StartPreview(request.TaskId);
+    }
+
+    /// <summary>取运行进度。</summary>
+    private IpcResponse GetRunProgress(GetRunProgressRequest request)
+    {
+        if (_runs is null)
+        {
+            return new GetRunProgressResponse { Ok = false, Error = "Host 未装配运行管理，无法查询进度。" };
+        }
+
+        var progress = _runs.GetProgress(request.RunId);
+
+        return progress is null
+            ? new GetRunProgressResponse { Ok = false, Error = $"运行不存在：{request.RunId}" }
+            : new GetRunProgressResponse { Progress = progress };
+    }
+
+    /// <summary>取预览差异的一页。</summary>
+    private async ValueTask<IpcResponse> GetPreviewPageAsync(GetPreviewPageRequest request, CancellationToken ct)
+    {
+        if (_runs is null)
+        {
+            return new GetPreviewPageResponse { Ok = false, Error = "Host 未装配运行管理，无法取预览差异。" };
+        }
+
+        try
+        {
+            var result = await _runs
+                .GetPreviewPageAsync(request.RunId, request.Offset, request.Limit, ct)
+                .ConfigureAwait(false);
+
+            return result is null
+                ? new GetPreviewPageResponse { Ok = false, Error = $"预览运行不存在或尚未完成：{request.RunId}" }
+                : new GetPreviewPageResponse { Page = result.Value.Page, Summary = result.Value.Summary };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return new GetPreviewPageResponse { Ok = false, Error = $"读取预览差异失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>按决策启动执行（第三段）。</summary>
+    private IpcResponse StartSync(StartSyncRequest request)
+    {
+        if (_runs is null)
+        {
+            return new StartSyncResponse { Ok = false, Error = "Host 未装配运行管理，无法启动同步。" };
+        }
+
+        return _runs.StartSync(
+            request.TaskId,
+            request.PreviewRunId,
+            request.Fingerprint,
+            request.Decision);
     }
 
     private static async ValueTask WriteAsync(StreamWriter writer, IpcResponse response, CancellationToken ct)

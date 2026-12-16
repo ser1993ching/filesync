@@ -5,6 +5,7 @@ using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.State;
+using FileSync.Engine.Sync;
 
 namespace FileSync.Engine.Plan;
 
@@ -41,6 +42,13 @@ public sealed record PlannerOptions
     /// 这一侧的删除必须停下来等人工确认，而不是照着「对端空了」批量删。
     /// </summary>
     public string? SuppressDeletionsOnSide { get; init; }
+
+    /// <summary>
+    /// 进度回报（可空）：每写入一批计划项就报一次「已计划 N 项」。
+    ///
+    /// 用于 UI 的进度显示；不设就不报（默认）。上报绝不影响计划内容。
+    /// </summary>
+    public IProgress<SyncProgress>? Progress { get; init; }
 }
 
 /// <summary>计划生成结果。</summary>
@@ -238,6 +246,25 @@ public sealed class Planner
 
                 await writer.WriteAsync(item, ct).ConfigureAwait(false);
                 itemCount++;
+
+                // 进度：每写完一项报一次（UI 侧自己会限流）。
+                // 回调坏了不许影响计划生成 —— 进度只是给人看的。
+                if (_options.Progress is { } progress)
+                {
+                    try
+                    {
+                        progress.Report(new SyncProgress
+                        {
+                            Phase = SyncProgressPhase.Planning,
+                            Completed = itemCount,
+                            Total = 0,
+                            Detail = "生成计划",
+                        });
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+                    {
+                    }
+                }
             }
 
             // 目录删除段收尾：栈里剩余的目录按后序写入磁盘段，再追加到计划尾部。

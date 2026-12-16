@@ -10,6 +10,7 @@ using FileSync.Core.Model;
 using FileSync.Engine.Model;
 using FileSync.Engine.Scan;
 using FileSync.Engine.State;
+using FileSync.Engine.Sync;
 using FileSync.Platform.Windows.Endpoints;
 using FileSync.Storage.Index;
 using FileSync.Storage.Recycle;
@@ -65,6 +66,13 @@ public sealed record ExecutionOptions
     /// 不配就完全不启用这个策略（单测里默认关闭）。
     /// </summary>
     public string? PermanentFailureLedgerPath { get; init; }
+
+    /// <summary>
+    /// 进度回报（可空）：每执行完一项报一次「已执行 N 项」。
+    ///
+    /// 用于 UI 的进度显示；不设就不报（默认）。上报绝不影响执行结论。
+    /// </summary>
+    public IProgress<SyncProgress>? Progress { get; init; }
 }
 
 /// <summary>单个计划项的执行结果。</summary>
@@ -277,6 +285,25 @@ public sealed class Executor
                 total++;
 
                 var result = await ExecuteItemAsync(item, task, journal, ct).ConfigureAwait(false);
+
+                // 进度：每执行完一项报一次（UI 侧自己限流）。
+                // 回调坏了不许影响执行 —— 进度只是给人看的。
+                if (_options.Progress is { } progress)
+                {
+                    try
+                    {
+                        progress.Report(new SyncProgress
+                        {
+                            Phase = SyncProgressPhase.Executing,
+                            Completed = total,
+                            Total = scale.TotalCount,
+                            Detail = "执行计划",
+                        });
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+                    {
+                    }
+                }
 
                 if (ledger is not null)
                 {

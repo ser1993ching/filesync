@@ -54,7 +54,12 @@ public static class IpcCommand
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var query = PagedTaskQuery.ForDataRoot(context.DataRoot);
-        var host = new SessionHost(query, stopping.Cancel);
+
+        // 运行管理（首次同步三段式）：预览 / 决策 / 执行都在 Host 侧跑，
+        // UI 只发命令与读分页结果。
+        using var runs = new SyncRunManager(context.DataRoot);
+
+        var host = new SessionHost(query, stopping.Cancel, runs);
 
         // 先写就绪信息再开始接受连接：反过来的话脚本读不到「已就绪」就已经有连接进来了。
         if (context.Json)

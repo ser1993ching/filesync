@@ -138,6 +138,54 @@ public sealed record SyncEngineOptions
     /// 就能断言「扫描阻塞期间心跳确实续过租」，而不靠真的睡 20 秒。
     /// </summary>
     public Func<TimeSpan, CancellationToken, Task>? HeartbeatDelay { get; init; }
+
+    /// <summary>
+    /// 进度回报（可空）。引擎在阶段切换与逐项推进时上报，UI 据此显示进度。
+    ///
+    /// 默认 null = 不报（单测与 CLI 不需要）。**上报绝不影响同步结论**：
+    /// 引擎不吞掉回调抛出的异常 —— 调用方必须自己处理（见 Host 侧实现）。
+    /// </summary>
+    public IProgress<SyncProgress>? Progress { get; init; }
+
+    /// <summary>
+    /// 是否计算**观察指纹**（两侧扫描内容的内容级摘要），并写进 <see cref="SyncRunResult.ObservationFingerprint"/>。
+    ///
+    /// 只在「需要拿指纹做决策契约」时打开：它要额外读一遍两侧索引（有界内存，多一次顺序读）。
+    /// </summary>
+    public bool ComputeObservationFingerprint { get; init; }
+
+    /// <summary>
+    /// 期望的观察指纹（可空）。
+    ///
+    /// 非空时：引擎在**扫描之后、执行之前**计算本轮指纹并与它比对，
+    /// 不一致就抛 <see cref="PreviewExpiredException"/> —— **一个字节都不写**。
+    ///
+    /// 这是首次同步「只读预览 → 用户决策 → 执行」三段式里最关键的一道闸：
+    /// 用户批准的是预览那一刻的清单，数据变了就必须重新预览。
+    /// </summary>
+    public string? ExpectedObservationFingerprint { get; init; }
+}
+
+/// <summary>
+/// 预览已过期：本轮观察与用户决策时依据的指纹不一致。
+///
+/// 处置：**拒绝执行**（不写任何文件），让用户重新预览。
+/// 绝不允许「按旧清单继续」—— 那等于替用户批准了他没看过的操作。
+/// </summary>
+public sealed class PreviewExpiredException : Exception
+{
+    public PreviewExpiredException(string message, string expected, string actual)
+        : base(message)
+    {
+        Expected = expected;
+        Actual = actual;
+    }
+
+    /// <summary>决策时依据的指纹。</summary>
+    public string Expected { get; }
+
+    /// <summary>本轮实际观察到的指纹。</summary>
+    public string Actual { get; }
 }
 
 /// <summary>
@@ -244,6 +292,13 @@ public sealed record SyncRunResult
 
     /// <summary>本轮持有的任务租约标识（未接入租约时为 null）。</summary>
     public string? LeaseId { get; init; }
+
+    /// <summary>
+    /// 本轮的观察指纹（未计算时为 null）。
+    ///
+    /// 口径见 <see cref="ObservationFingerprint"/>：只由观察内容决定，与运行时刻无关。
+    /// </summary>
+    public string? ObservationFingerprint { get; init; }
 
     /// <summary>
     /// 执行破坏性动作前是否复核过「租约仍属于本进程」（T2.4）。
@@ -628,6 +683,77 @@ public sealed class SyncEngine
             ? strategy(delay, ct)
             : Task.Delay(delay, ct);
 
+    /// <summary>
+    /// 上报一次进度。
+    ///
+    /// **回调抛出的异常不许影响同步结论** —— 进度只是给人看的，
+    /// 一个坏掉的 UI 回调不该把一次已经能成功的同步变成失败。
+    /// </summary>
+    private void Report(SyncProgressPhase phase, long completed, long total, string? detail)
+    {
+        if (_options.Progress is not { } progress)
+        {
+            return;
+        }
+
+        try
+        {
+            progress.Report(new SyncProgress
+            {
+                Phase = phase,
+                Completed = completed,
+                Total = total,
+                Detail = detail,
+            });
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            // 回调坏了：忽略。进度丢一次不影响数据安全。
+        }
+    }
+
+    /// <summary>
+    /// 给计划器 / 执行器用的进度回调（自动带上阶段标记）。
+    /// </summary>
+    private IProgress<SyncProgress>? ProgressOf(SyncProgressPhase phase)
+    {
+        if (_options.Progress is not { } outer)
+        {
+            return null;
+        }
+
+        return new CallbackProgress(progress =>
+        {
+            try
+            {
+                outer.Report(progress with { Phase = phase });
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                // 同上：回调坏了不许影响同步。
+            }
+        });
+    }
+
+    /// <summary>
+    /// 计算本轮观察指纹（仅在需要时算）。
+    /// </summary>
+    private async Task<string?> ComputeFingerprintAsync(ScanResult a, ScanResult b, CancellationToken ct)
+    {
+        if (!_options.ComputeObservationFingerprint && _options.ExpectedObservationFingerprint is null)
+        {
+            return null;
+        }
+
+        return await ObservationFingerprint.ComputeAsync(a, b, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>把回调包成 <see cref="IProgress{T}"/>（避免用 <see cref="Progress{T}"/>：它会 post 到同步上下文）。</summary>
+    private sealed class CallbackProgress(Action<SyncProgress> report) : IProgress<SyncProgress>
+    {
+        public void Report(SyncProgress value) => report(value);
+    }
+
     private async Task<SyncRunResult> RunOnceAsync(
         SyncTask task,
         IStateStore journal,
@@ -655,7 +781,22 @@ public sealed class SyncEngine
         // 2. 两侧扫描。扫描器是同一个实例？不行：索引目录必须分离，
         //    否则两侧索引会互相覆盖（同名的 scan-<epoch>.idx 不冲突，但 checkpoint 是同一个 scan.ckpt）。
         //    因此每侧一个 Scanner，共享同一套有界参数。
+        Report(SyncProgressPhase.Scanning, 0, 0, "扫描两侧");
         var (scanA, scanB) = await ScanBothAsync(task, context.ForceFullScan, ct).ConfigureAwait(false);
+
+        // 2.5 观察指纹（T4.3 决策契约）：扫描之后、执行之前比对。
+        //     这一步的位置是刻意的：**必须在任何写操作之前**，
+        //     否则「预览已过期」就变成了「已经改了一半才说过期」。
+        var fingerprint = await ComputeFingerprintAsync(scanA, scanB, ct).ConfigureAwait(false);
+
+        if (_options.ExpectedObservationFingerprint is { Length: > 0 } expected
+            && !string.Equals(expected, fingerprint ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new PreviewExpiredException(
+                "预览已过期：数据在预览之后发生了变化，请重新预览后再提交决策（本轮未做任何写操作）。",
+                expected,
+                fingerprint ?? string.Empty);
+        }
 
         // 「一侧完整但空」保护（WORKLOG §34）：真实 NAS 上把 B 侧目标目录改名后，
         // 枚举「成功但为空」被当成「用户在 B 删了所有文件」，于是把 A 侧文件全删了。
@@ -692,8 +833,10 @@ public sealed class SyncEngine
             SuppressedKeys = suppressed,
             SuppressDeletions = context.CompensationPending,
             SuppressDeletionsOnSide = protectedSide,
+            Progress = ProgressOf(SyncProgressPhase.Planning),
         });
 
+        Report(SyncProgressPhase.Planning, 0, 0, "生成计划");
         var plan = await planner.PlanAsync(
             reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct),
             task,
@@ -721,6 +864,7 @@ public sealed class SyncEngine
                 ReconcileRequired = context.ReconcilePending,
                 ReconcileForced = context.ForceFullScan && context.ReconcilePending,
                 ReconcileReason = context.ReconcileReason,
+                ObservationFingerprint = fingerprint,
             };
         }
 
@@ -730,6 +874,7 @@ public sealed class SyncEngine
         {
             PermanentFailureLedgerPath =
                 _options.PermanentFailureLedgerPath ?? _options.Executor.PermanentFailureLedgerPath,
+            Progress = ProgressOf(SyncProgressPhase.Executing),
         });
         // 「一侧完整但空 / 对侧仍有内容」时必须停下来：本轮被拦下的删除就是证据。
         if (protectedSide is not null && plan.SuspendedDeleteCount > 0)
@@ -755,6 +900,7 @@ public sealed class SyncEngine
         ExecutionSummary execution;
         try
         {
+            Report(SyncProgressPhase.Executing, 0, plan.ItemCount, "执行计划");
             execution = await executor
                 .ExecuteAsync(task, planPath, journal, baseStoreForRun, ct)
                 .ConfigureAwait(false);
@@ -786,6 +932,7 @@ public sealed class SyncEngine
             ReconcileReason = context.ReconcileReason,
             LeaseId = lease?.LeaseId,
             LeaseVerifiedBeforeExecution = lease is not null,
+            ObservationFingerprint = fingerprint,
         };
     }
 
