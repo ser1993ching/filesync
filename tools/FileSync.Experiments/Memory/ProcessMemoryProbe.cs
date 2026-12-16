@@ -65,6 +65,18 @@ public sealed record ProcessMemorySample(
 ///
 /// 采样用后台定时器按固定间隔取点；峰值另外用系统的 PeakWorkingSetSize 交叉验证
 /// （系统峰值不会因为采样间隔而漏掉尖峰）。
+///
+/// ### 量具零扰动（Card N，2026-12-16）
+///
+/// 采样器读的是**自己所在的进程**，所以每一步都不能抬高被测量：
+/// <list type="bullet">
+/// <item>内存计数走 <c>GetCurrentProcess()</c> 伪句柄（见 <see cref="ProcessMemoryProbe.GetProcessMemoryInfo"/>），
+/// 不开句柄、不建 <c>Process</c> 对象；</item>
+/// <item>句柄数走 <c>GetProcessHandleCount</c>（单次核调用），不走 <c>Process.HandleCount</c>
+/// （后者要新开一个进程句柄，读一次抬高一次，且漏 Dispose 时只增不减）；</item>
+/// <item>线程数走 <c>GetProcessThreadCount</c>（Toolhelp32 快照），不走 <c>Process.Threads</c>
+/// （后者每次枚举全系统进程，实测把私有提交抬高 ~5 MB，而峰值工作集一旦被抬高就永远记住）。</item>
+/// </list>
 /// </summary>
 public sealed class ProcessMemorySampler : IDisposable
 {
@@ -86,6 +98,11 @@ public sealed class ProcessMemorySampler : IDisposable
     /// 每次都会申请一块不小的原生缓冲区；采样太频繁时这块缓冲区会把进程自身的
     /// 私有提交顶上去（实测约 5 MB），那就是**量具自己把被测量抬高了**。
     /// 线程数变化很慢，按秒刷新足够。
+    ///
+    /// 节流之外还有一层限制：即便节流，<c>Process.Threads</c> 本身就会抬高工作集，
+    /// 而抬高后的峰值会被 <c>PeakWorkingSetSize</c> **永久记住**，等于量具给被测进程记了一笔假账。
+    /// 因此**线程数也改走纯核调用**（<see cref="ProcessMemoryProbe.GetThreadCount"/>，Toolhelp32 快照）；
+    /// 保留 <see cref="ThreadSampleEvery"/> 只是不想在每个采样点都建一次快照。
     /// </summary>
     public int ThreadSampleEvery { get; }
 
@@ -143,10 +160,12 @@ public sealed class ProcessMemorySampler : IDisposable
         var privateBytes = (long)info.PagefileUsage;
 
         // 线程数按固定节流刷新（见 <see cref="ThreadSampleEvery"/>）；第一次一定采。
+        // 用纯核调用（Toolhelp32 快照），不用 Process.Threads：后者每次枚举全系统进程、
+        // 分配原生缓冲区，把量具自己的工作集顶上去，而峰值一旦抬高就被系统永久记住。
         var counter = Interlocked.Increment(ref _sampleCounter);
         if (counter == 1 || counter % ThreadSampleEvery == 0)
         {
-            _lastThreadCount = _process.Threads.Count;
+            _lastThreadCount = ProcessMemoryProbe.GetThreadCount();
         }
 
         return new ProcessMemorySample(
@@ -160,7 +179,7 @@ public sealed class ProcessMemorySampler : IDisposable
             gc.TotalCommittedBytes,
             gc.HeapSizeBytes,
             NativeHeapProbe.GetNativeHeapCount(),
-            _process.HandleCount,
+            ProcessMemoryProbe.GetHandleCount(),
             _lastThreadCount,
             GC.GetTotalAllocatedBytes(precise: false),
             GC.GetTotalPauseDuration(),
@@ -241,7 +260,23 @@ public static class ProcessMemoryProbe
         ref ProcessMemoryCountersEx counters,
         uint size);
 
-    /// <summary>取本进程的内存计数。</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    /// <summary>
+    /// 取本进程的内存计数。
+    ///
+    /// ### 用伪句柄，不要用 <c>Process.Handle</c>
+    ///
+    /// 旧实现传的是 <c>Process.GetCurrentProcess().Handle</c>：那会**新开一个指向自己的句柄**，
+    /// 用完还得靠 <c>Process</c> 的终结器/Dispose 关。量具为了读数而使自己的句柄数上下浮动，
+    /// 这本身就是「测量扰动」；更糟的是在 <c>ProcessMemorySampler.Sample()</c> 里每次采样都漏一个
+    /// 未 Dispose 的 <c>Process</c> 对象（<c>_process.HandleCount</c> 走的是同一个句柄），
+    /// 句柄与终结器队列会随采样次数增长 —— 测量作业跑得越久，量具抬得越高。
+    ///
+    /// Windows 的 <c>GetCurrentProcess()</c> 返回的是伪句柄 <c>(HANDLE)-1</c>，
+    /// **不需要关闭、不占句柄表**，语义上就是「本进程」，用它读数不会扰动被测量。
+    /// </summary>
     public static ProcessMemoryCountersEx GetProcessMemoryInfo()
     {
         var counters = new ProcessMemoryCountersEx
@@ -249,13 +284,118 @@ public static class ProcessMemoryProbe
             Cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>(),
         };
 
-        if (!GetProcessMemoryInfo(Process.GetCurrentProcess().Handle, ref counters, counters.Cb))
+        if (!GetProcessMemoryInfo(GetCurrentProcess(), ref counters, counters.Cb))
         {
             throw new InvalidOperationException(
                 $"GetProcessMemoryInfo 失败，Win32 错误码 {Marshal.GetLastWin32Error()}。");
         }
 
         return counters;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessHandleCount(IntPtr process, out uint handleCount);
+
+    /// <summary>
+    /// 本进程当前句柄数（<c>GetProcessHandleCount</c>）。
+    ///
+    /// **不要换成 <c>Process.HandleCount</c>**：那个属性为了读数会先开一个指向自己的进程句柄，
+    /// 读完再关；如果有任何一处漏调 Dispose，量出来的句柄数就是「真实值 + 泄漏量」。
+    /// 采样器每采一次就抬一次，几百个采样点下来量具自己就能把指标顶起来。
+    /// 伪句柄单次核调用不会动句柄表，读多少次都一样。
+    /// </summary>
+    public static int GetHandleCount()
+    {
+        if (!GetProcessHandleCount(GetCurrentProcess(), out var count))
+        {
+            throw new InvalidOperationException(
+                $"GetProcessHandleCount 失败，Win32 错误码 {Marshal.GetLastWin32Error()}。");
+        }
+
+        return (int)count;
+    }
+
+    private const uint Th32csSnapThread = 0x00000004;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ThreadEntry32
+    {
+        public uint DwSize;
+        public uint CntUsage;
+        public uint Th32ThreadId;
+        public uint Th32OwnerProcessId;
+        public int TpBasePri;
+        public int TpDeltaPri;
+        public uint DwFlags;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Thread32First(IntPtr snapshot, ref ThreadEntry32 entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Thread32Next(IntPtr snapshot, ref ThreadEntry32 entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+
+    /// <summary>
+    /// 本进程的线程数（Toolhelp32 线程快照，数 <c>th32OwnerProcessId == 本进程</c> 的项）。
+    ///
+    /// **不要换成 <c>Process.Threads.Count</c>**：那个属性每次都要枚举**全系统**进程，
+    /// 分配原生缓冲区（实测把私有提交抬高约 5 MB）。因为采样器测的就是自己这个进程，
+    /// 那一块缓冲区直接变成被测量的一部分；更严重的是工作集尖峰一旦发生，
+    /// 系统的 <c>PeakWorkingSetSize</c> 就永久记住（不会回落），量具从此一直在记假账。
+    /// 快照只占区几 KB，而且立即关闭。
+    /// </summary>
+    public static int GetThreadCount()
+    {
+        var snapshot = CreateToolhelp32Snapshot(Th32csSnapThread, 0);
+        if (snapshot == IntPtr.Zero || snapshot == InvalidHandleValue)
+        {
+            throw new InvalidOperationException(
+                $"CreateToolhelp32Snapshot 失败，Win32 错误码 {Marshal.GetLastWin32Error()}。");
+        }
+
+        try
+        {
+            var pid = GetCurrentProcessId();
+            var entry = new ThreadEntry32 { DwSize = (uint)Marshal.SizeOf<ThreadEntry32>() };
+            var count = 0;
+
+            if (!Thread32First(snapshot, ref entry))
+            {
+                throw new InvalidOperationException(
+                    $"Thread32First 失败，Win32 错误码 {Marshal.GetLastWin32Error()}。");
+            }
+
+            do
+            {
+                if (entry.Th32OwnerProcessId == pid)
+                {
+                    count++;
+                }
+
+                entry.DwSize = (uint)Marshal.SizeOf<ThreadEntry32>();
+            }
+            while (Thread32Next(snapshot, ref entry));
+
+            return count;
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
     }
 }
 

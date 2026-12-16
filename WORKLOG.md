@@ -37,7 +37,7 @@
   1 跳过 = 权限撤销待管理员配合；不设 SMB 时部分 SMB 用例跳过）；Architecture Gate 全通过。
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
   T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28；T2.2 凭据端到端与过期诊断 +17；
-  T2.4 Host 开关与心跳 +10。）
+  T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红。）
 - **真实 NAS 当前不在本机网段**（2026-12-16）：本机已换到 `10.63.201.0/24`，到 `192.168.1.0/24` 无路由
   （ping 100% 丢包、445 不可达）⇒ 依赖 fnOS NAS 的用例暂时只能等网络恢复。
   凭据那一刀改用**两个真 SMB 服务端**做了等价验证（本机 `\\localhost\C$` 真 1326 + WSL Samba 端到端成功，见 §62）。
@@ -2222,3 +2222,71 @@ NAS 侧端点不可用 → 退出码 6 + 零删除 + 可区分诊断（§59.1 �
 - 租约**跨机**验收（X4：两台机器竞争 / 时钟漂移）仍缺第二台机器；本机多进程 + 同机 SMB 见 §51。
 - 没有「关闭已有任务 lease」的子命令（重加任务即可）。
 - 心跳间隔不可配置（Host 固定 20 s）。
+
+## 64. 2026-12-16：量具零扰动 —— 修「峰值 < 当前」那条既有 flake（窗格 dongfang-tasks）
+
+### 64.1 背景与复现
+
+`MemoryAcceptanceToolTests.采样器_连续采样中峰值守卫恒成立_来自单次快照`（以及同类的
+`进程内存计数_口径自洽…`、`采样器_单点样本的六口径齐全…`）偶发红：`PeakWorkingSetBytes < WorkingSetBytes`。
+`work-night-exec/REPORT-flake-1700.md` §3 记录过 **1/15 全量轮**、**单跑 0/30**。
+
+前一刀（Card M §5）已经删掉了 `_process.Refresh()`，让 `WorkingSetSize` 与 `PeakWorkingSetSize`
+出自**同一次** `GetProcessMemoryInfo`。那条修的是**同一个结构里的两次读取**；
+本次要修的是**另一次读取把被测量抬高**。
+
+### 64.2 根因（探针实证，非推测）
+
+在「饱和线程池」场景下同时跑三条读数路径，300 次采样 × 3 轮（探针临时文件，跑完即删）：
+
+| 读数路径 | 峰值 < 当前 出现次数 |
+|---|---|
+| 本刀之前的 <c>Sample()</c>：先 `Process.GetCurrentProcess().Handle` 拿工作集，再单独 `GetProcessMemoryInfo` | — |
+| 对照 A：`Process.WorkingSet64` 与 `GetProcessMemoryInfo` 分两次读 | **13 / 21 / 21** |
+| 对照 B：单快照（两次都取自同一个 `PROCESS_MEMORY_COUNTERS_EX`） | **0 / 0 / 0** |
+
+结论：**反序只在「分两次读」时出现**，而且每次都能稳定复现（不是 1/15 的低频）。
+`PROCESS_MEMORY_COUNTERS_EX` 里 `PeakWorkingSetSize` 与 `WorkingSetSize` 同源同刻，
+**在同一个结构内 `Peak ≥ Current` 恒成立**；任何跨读取的比较都可能撞上工作集回升。
+
+那为什么全量里只有约 1/15？因为全量里绝大多数时间工作集是平/降的，
+只有在「别的测试线程把工作集顶上去」的窄窗口里才反序；
+饱和线程池把这个窗口拉成常态，于是从 7% 变成 100% —— 这就是「撞运气」与「确定性复现」的区别。
+
+### 64.3 修法：量具零扰动（`tools/FileSync.Experiments/Memory/ProcessMemoryProbe.cs`）
+
+采样器读的是**自己所在的进程**，所以每一步读数都不能改变被测量：
+
+1. **内存计数走 `GetCurrentProcess()` 伪句柄**（`(HANDLE)-1`）。旧实现传
+   `Process.GetCurrentProcess().Handle`：那会**新开一个进程句柄**，用完靠 `Process` 的处置关掉；
+   读一次抬一次，是纯测量扰动。伪句柄不要关闭、不占句柄表。
+2. **句柄数走 `GetProcessHandleCount`**（单次核调用），不再 `_process.HandleCount`
+   （同样要先开句柄，且 `Sample()` 里每采一次就多一个未 Dispose 的 `Process` 对象）。
+3. **线程数走 `GetThreadCount()`（Toolhelp32 线程快照）**，不再 `Process.Threads`。
+   后者每次枚举**全系统**进程、分配原生缓冲区（原注释实测 ~5 MB）；
+   关键是**工作集尖峰一旦发生，`PeakWorkingSetSize` 会永久记住它**，量具从此给被测进程记假账。
+   保留 `ThreadSampleEvery` 节流只是不想每个采样点都建一次快照。
+
+**没有放宽任何断言，也没有改测量口径**：`Peak ≥ Current` 仍然是硬断言，
+`interval` / 六口径定义 / 峰值来源（系统 PeakWorkingSetSize 交叉验证）全部原样。
+
+### 64.4 门禁
+
+- Build 0 警告 / 0 错误；`dotnet format --verify-no-changes` 干净。
+- Test 全量 **连跑 2 轮全绿：999 项 = 998 通过 / 1 跳过 / 0 失败**（SMB = WSL Samba，四个反斜杠）。
+- 探针已删除（临时文件 `tests/.../ZzFlakeProbeTests.cs` 不入库，跑完即删，工作区干净）。
+
+### 64.5 顺带发现（未修，已确认不是本刀引入）
+
+同一轮全量里**出现过一次** `HostCliMonitorTests.变化提示会触发一轮同步_把新文件同步过去` 红
+（断言 `监控应在收到变化提示后跑一轮并把新文件同步过去`）。取证：
+
+- **与本刀无关**（本刀只碰 `tools/FileSync.Experiments/Memory/**`）。
+- 把本刀 stash 掉（回到 HEAD 原样）连跑 3 次该类，全绿；本刀带着跑 6 次也全绿 —— 单跑都不复现。
+- 该用例的机制自带时序假设：先建基线 → 起 `monitor --interval 0 --poll-interval 200ms --max-rounds 2`
+  → 循环每 300 ms 重写同一个 `new.txt` 直到 B 侧出现。监视器若在启动窗口里把**两次** change 提示
+  都吃进前 2 轮（`changeRounds` 断言要求恰好 1，或 2 轮跑完时文件还没落盘）就红。
+  与 §47 的「事件只是提示、最终靠完整扫描收敛」语义一致，属**测试自身的时间窗假设脆弱**。
+
+**判定**：另立卡（建议改法：把 `--max-rounds 2` 的触发条件改成「轮询到 B 侧出现为止」，
+不钉死 `changeRounds == 1`；但这属于改测试语义，需要监督者/产品确认后再动）。本卡**未改**。
