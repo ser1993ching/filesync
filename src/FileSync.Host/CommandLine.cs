@@ -442,6 +442,10 @@ public static class CommandLine
         writer.WriteLine("  audit daemon --task-id <id> [--interval 1m] [--max-cycles <n>] [--dry-run]");
         writer.WriteLine("              后台定时触发周期对账：按任务定义的 audit-interval 判定到期并跑一轮 sync；");
         writer.WriteLine("              判定与 status 同一份实现（AuditSchedule.Decide）；--dry-run 只判定不执行");
+        writer.WriteLine("  monitor serve --task-id <id> [--max-restarts <n>] [--log-path <文件>]");
+        writer.WriteLine("              [--log-max-bytes 8388608] [--log-max-files 5] [--interval/--poll-interval/--max-rounds 透传]");
+        writer.WriteLine("              监控的常驻形态：把 monitor 当子进程拉起，崩了按退出码决定是否重启");
+        writer.WriteLine("              （0/2/3/5 不重启， 4/6 与崩溃重启）；日志按大小轮转，磁盘上限可算");
         writer.WriteLine("  recover     --task-id <id>");
         writer.WriteLine("  ipc serve   [--pipe <名>]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
         writer.WriteLine("              支持 ListTasks / GetTaskStatus / Shutdown，单页上限 100 条；Ctrl+C 退出");

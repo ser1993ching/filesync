@@ -61,6 +61,13 @@ public static class MonitorCommand
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(tokens);
 
+        // T3.4 剩余项：`monitor serve` 是同一个监控的**常驻形态**（崩溃重启 + 日志轮转）。
+        // 它不重新实现监控，而是把 `monitor ...` 当成子进程拉起来看住。
+        if (tokens.Length > 0 && string.Equals(tokens[0], "serve", StringComparison.Ordinal))
+        {
+            return await RunServeAsync(context, tokens[1..], ct).ConfigureAwait(false);
+        }
+
         var parsed = CliOptions.Parse(tokens, Spec);
         if (!parsed.Ok)
         {
@@ -667,6 +674,262 @@ public static class MonitorCommand
         }
 
         maxRounds = parsed;
+        return true;
+    }
+
+    // ---------------------------------------------------------------- monitor serve
+
+    /// <summary>`monitor serve` 的选项（其余监控参数原样透传给子进程）。</summary>
+    /// <remarks>
+    /// ℓ 注意第二个参数是 ValueOptions、第三个才是 FlagOptions（`CommandSpec(Name, ValueOptions, FlagOptions)`）。
+    /// 把 `interval/poll-interval/max-rounds` 写到第三个位置会把它们当成开关，
+    /// 紧跟的值变成位置参数 → “无法识别参数 '0'”。
+    /// </remarks>
+    private static readonly CommandSpec ServeSpec = new(
+        "monitor",
+        ["task-id", "log-path", "log-max-bytes", "log-max-files", "max-restarts",
+         "interval", "poll-interval", "max-rounds"],
+        []);
+
+    /// <summary>日志单个文件的默认上限（8 MB）。</summary>
+    public static readonly long DefaultLogMaxBytes = 8L * 1024 * 1024;
+
+    /// <summary>日志默认保留几个历史文件。</summary>
+    public const int DefaultLogMaxFiles = 5;
+
+    /// <summary>
+    /// 执行 <c>monitor serve</c>：把 <c>monitor</c> 当子进程拉起来看住，
+    /// 崩了就按退出码判定要不要重启（见 <see cref="MonitorSupervisor.ShouldRestart"/>），
+    /// 并把监管事件与子进程的轮次输出都写进按大小轮转的日志。
+    ///
+    /// ### 它**不做**什么
+    ///
+    /// 不重新实现监控。恢复 → 清理、事件源、置脏、周期轮次、跨轮退避全在子进程里跑，
+    /// 这里只负责「活着、留痕、别把磁盘写满」。
+    ///
+    /// ### 日志落在哪
+    ///
+    /// 默认 `<任务状态目录>/logs/monitor.log`（跟着任务走，多任务互不串）。
+    /// </summary>
+    private static async Task<int> RunServeAsync(CliContext context, string[] tokens, CancellationToken ct)
+    {
+        var parsed = CliOptions.Parse(tokens, ServeSpec);
+        if (!parsed.Ok)
+        {
+            return CommandOutput.Fail(context, "monitor", ExitCodes.UsageError, parsed.Error!);
+        }
+
+        if (!TryParseMaxRestarts(parsed.Value("max-restarts"), out var maxRestarts, out var restartError))
+        {
+            return CommandOutput.Fail(context, "monitor", ExitCodes.UsageError, restartError!);
+        }
+
+        if (!TryParseLogMaxBytes(parsed.Value("log-max-bytes"), out var maxBytes, out var bytesError))
+        {
+            return CommandOutput.Fail(context, "monitor", ExitCodes.UsageError, bytesError!);
+        }
+
+        if (!TryParseLogMaxFiles(parsed.Value("log-max-files"), out var maxFiles, out var filesError))
+        {
+            return CommandOutput.Fail(context, "monitor", ExitCodes.UsageError, filesError!);
+        }
+
+        var load = TaskLoader.TryLoad(context, "monitor", parsed.Value("task-id"), out var definition);
+        if (load != ExitCodes.Success || definition is null)
+        {
+            return load;
+        }
+
+        var logPath = parsed.Value("log-path");
+
+        if (string.IsNullOrWhiteSpace(logPath))
+        {
+            logPath = Path.Combine(context.TaskStateRoot(definition.TaskId), "logs", "monitor.log");
+        }
+
+        // 子进程要原样收到的监控参数：只挑自己认识的那些，**不把 serve 专属选项传下去**
+        // （子进程不认识 --log-path / --max-restarts，传下去会直接退出码 2）。
+        //
+        // 全局选项 `--data-root` **必须**传：不传的话子进程会用自己的默认数据根，
+        // 于是找不到任务、直接退出码 3（或者更糟 —— 认错了一个同 id 的任务）。
+        // 实测踩过：子进程一直退出码 2/3，监管者却报「不重启」看起来「正常」。
+        var childArguments = new List<string> { "--data-root", context.DataRoot, "monitor" };
+
+        AppendIfPresent(childArguments, "--task-id", definition.TaskId);
+        AppendIfPresent(childArguments, "--interval", parsed.Value("interval"));
+        AppendIfPresent(childArguments, "--poll-interval", parsed.Value("poll-interval"));
+        AppendIfPresent(childArguments, "--max-rounds", parsed.Value("max-rounds"));
+
+        RotatingLog log;
+
+        try
+        {
+            log = new RotatingLog(logPath, maxBytes, maxFiles);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return CommandOutput.Fail(
+                context,
+                "monitor",
+                ExitCodes.EndpointUnavailable,
+                $"无法打开日志文件「{logPath}」：{ex.Message}",
+                new JsonObject { ["logPath"] = logPath });
+        }
+
+        using (log)
+        {
+            log.WriteLine(DateTimeOffset.UtcNow, $"监管启动：任务 {definition.TaskId}。");
+            log.WriteLine(DateTimeOffset.UtcNow, $"日志落点：{logPath}（上限 {maxBytes} 字节 × {maxFiles + 1} 个文件）。");
+
+            var supervisor = new MonitorSupervisor();
+            var launcher = ResolveHostLauncher();
+            var fullArguments = new List<string>(launcher.Prefix);
+            fullArguments.AddRange(childArguments);
+
+            var report = await supervisor.RunAsync(
+                    MonitorSupervisor.CreateProcessLauncher(launcher.FileName, fullArguments),
+                    new MonitorSupervisorOptions
+                    {
+                        MaxRestarts = maxRestarts,
+                        Log = log.WriteLine,
+                    },
+                    ct)
+                .ConfigureAwait(false);
+
+            log.WriteLine(DateTimeOffset.UtcNow, report.Summary);
+
+            CommandOutput.Succeed(
+                context,
+                "monitor",
+                new JsonObject { ["supervisor"] = JsonNode.Parse(MonitorSupervisorReport.ToJson(report).GetRawText()) },
+                lines: [report.Summary]);
+
+            // 监管的退出码：跑满次数或被取消 → 0；最后一次是「需人工处理」就如实上报 5。
+            var last = report.History.Count > 0 ? report.History[^1].ExitCode : ExitCodes.Success;
+
+            return last == ExitCodes.ManualInterventionRequired
+                ? ExitCodes.ManualInterventionRequired
+                : ExitCodes.Success;
+        }
+    }
+
+    private static void AppendIfPresent(List<string> arguments, string option, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        arguments.Add(option);
+        arguments.Add(value);
+    }
+
+    /// <summary>
+    /// 找要拉起的 Host 入口。返回 <c>(可执行文件, 前置参数)</c>。
+    ///
+    /// ### 为什么不能直接用 <c>Environment.ProcessPath</c>
+    ///
+    /// 部署成 `FileSync.Host.exe` 时它是对的 —— 用同一个入口跑子进程，保证了
+    /// 「前台跑 monitor」与「serve 跑 monitor」是同一份代码路径。
+    ///
+    /// 但它 **不是总是 Host**：被别的宿主进程调用时（例如测试宿主、将来的 UI 内嵌），
+    /// `ProcessPath` 指向那个宿主，拿它去跑 `monitor` 就是一个不存在的命令。
+    /// 实测踩过：子进程一启动就退出码 2，监管者按策略判定「不重启」，
+    /// 日志里看起来一切正常，实际从未同步过一次 —— 这是最难查的一类「看起来能跑」。
+    ///
+    /// 所以依次找：①当前进程目录下的 `FileSync.Host.exe`；
+    /// ②当前进程目录下的 `FileSync.Host.dll`（用 `dotnet` 跑）；
+    /// ③实在找不到才退回 `ProcessPath`（让子进程自己报用法错误，比静默失败强）。
+    /// </summary>
+    private static (string FileName, IReadOnlyList<string> Prefix) ResolveHostLauncher()
+    {
+        var directory = AppContext.BaseDirectory;
+
+        var exePath = Path.Combine(directory, "FileSync.Host.exe");
+        if (File.Exists(exePath))
+        {
+            return (exePath, []);
+        }
+
+        var dllPath = Path.Combine(directory, "FileSync.Host.dll");
+        if (File.Exists(dllPath))
+        {
+            return ("dotnet", [dllPath]);
+        }
+
+        var current = Environment.ProcessPath;
+
+        return string.IsNullOrEmpty(current) ? ("dotnet", []) : (current, []);
+    }
+
+    /// <summary>
+    /// 解析 <c>--max-restarts</c>。
+    ///
+    /// **不复用** <see cref="TryParseMaxRounds"/>：那份的报错文案写的是 <c>--max-rounds</c>，
+    /// 用户敲错 <c>--max-restarts</c> 却被告知 <c>--max-rounds</c> 非法，是纯误导。
+    /// </summary>
+    private static bool TryParseMaxRestarts(string? text, out int? maxRestarts, out string? error)
+    {
+        maxRestarts = null;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            || parsed < 1)
+        {
+            error = $"--max-restarts 必须是 ≥ 1 的整数（不给 = 一直重启）：「{text}」。";
+            return false;
+        }
+
+        maxRestarts = parsed;
+        return true;
+    }
+
+    /// <summary>解析 <c>--log-max-bytes</c>。</summary>
+    private static bool TryParseLogMaxBytes(string? text, out long maxBytes, out string? error)
+    {
+        maxBytes = DefaultLogMaxBytes;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            || parsed < 1024)
+        {
+            error = $"--log-max-bytes 必须是 ≥ 1024 的整数（字节）：「{text}」。";
+            return false;
+        }
+
+        maxBytes = parsed;
+        return true;
+    }
+
+    /// <summary>解析 <c>--log-max-files</c>。</summary>
+    private static bool TryParseLogMaxFiles(string? text, out int maxFiles, out string? error)
+    {
+        maxFiles = DefaultLogMaxFiles;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            || parsed < 0)
+        {
+            error = $"--log-max-files 必须是 ≥ 0 的整数：「{text}」。";
+            return false;
+        }
+
+        maxFiles = parsed;
         return true;
     }
 }
