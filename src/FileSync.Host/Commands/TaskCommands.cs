@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using FileSync.Abstractions.Tasks;
 using FileSync.Platform.Windows.Credentials;
+using FileSync.Platform.Windows.Endpoints;
 
 namespace FileSync.Host.Commands;
 
@@ -18,7 +19,7 @@ public static class TaskCommands
         [
             "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
-            "audit-interval", "audit-max-runs", "credential",
+            "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
         ],
         ["no-recycle", "i-accept-unrecoverable-deletes"]);
 
@@ -153,6 +154,76 @@ public static class TaskCommands
 
         var taskId = parsed.Value("task-id") ?? GenerateTaskId(name);
 
+        // 凭据（T2.2）：**按侧**指定。
+        //
+        // 为什么必须分侧：凭据是「某个远端共享的身份」，本地卷根本没有 SMB 会话可建立。
+        // 一个任务里 A/B 两侧可能一远一近、甚至都远，所以：
+        //   --credential-a / --credential-b  显式指定哪一侧用哪个凭据；
+        //   --credential（简写）            自动落到**唯一那个远端侧**；两端都远或都不远 → 报错让人说清楚。
+        var credentialA = NormalizeCredentialTarget(parsed.Value("credential-a"));
+        var credentialB = NormalizeCredentialTarget(parsed.Value("credential-b"));
+        var shared = NormalizeCredentialTarget(parsed.Value("credential"));
+
+        if (shared is not null && (credentialA is not null || credentialB is not null))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "--credential 不能与 --credential-a / --credential-b 同时用：请说清楚凭据给哪一侧。");
+        }
+
+        if (shared is not null)
+        {
+            var rootAIsRemote = WindowsPathIdentity.IsRemote(rootA);
+            var rootBIsRemote = WindowsPathIdentity.IsRemote(rootB);
+
+            if (rootAIsRemote && rootBIsRemote)
+            {
+                return CommandOutput.Fail(
+                    context,
+                    "task.add",
+                    ExitCodes.UsageError,
+                    "两端都是远端共享，说不清 --credential 给哪一侧：请改用 --credential-a / --credential-b。");
+            }
+
+            if (!rootAIsRemote && !rootBIsRemote)
+            {
+                return CommandOutput.Fail(
+                    context,
+                    "task.add",
+                    ExitCodes.UsageError,
+                    "两端都是本地路径，没有远端共享可用凭据（凭据只对 SMB 共享有意义）。");
+            }
+
+            if (rootAIsRemote)
+            {
+                credentialA = shared;
+            }
+            else
+            {
+                credentialB = shared;
+            }
+        }
+
+        if (credentialA is not null && !WindowsPathIdentity.IsRemote(rootA))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                $"--credential-a 只能用于远端共享，A 侧「{rootA}」是本地路径（本地卷没有 SMB 会话）。");
+        }
+
+        if (credentialB is not null && !WindowsPathIdentity.IsRemote(rootB))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                $"--credential-b 只能用于远端共享，B 侧「{rootB}」是本地路径（本地卷没有 SMB 会话）。");
+        }
+
         var definition = new TaskDefinition
         {
             TaskId = taskId,
@@ -172,7 +243,8 @@ public static class TaskCommands
                 ? AuditOptions.FormatDuration(parsedInterval)
                 : null,
             AuditMaxRuns = auditMaxRuns,
-            CredentialTarget = NormalizeCredentialTarget(parsed.Value("credential")),
+            CredentialTargetA = credentialA,
+            CredentialTargetB = credentialB,
         };
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
@@ -221,7 +293,8 @@ public static class TaskCommands
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
-            ["credential"] = definition.CredentialTarget,
+            ["credentialA"] = definition.CredentialTargetA,
+            ["credentialB"] = definition.CredentialTargetB,
         };
 
         var lines = new List<string>
@@ -231,9 +304,14 @@ public static class TaskCommands
             $"  B: {definition.RootB}",
         };
 
-        if (definition.CredentialTarget is { } credentialTarget)
+        if (definition.CredentialTargetA is { } targetA)
         {
-            lines.Add($"  凭据：{credentialTarget}（密钥存于 Windows 凭据管理器，不进任务定义与日志）");
+            lines.Add($"  A 侧凭据：{targetA}（密钥存于 Windows 凭据管理器，不进任务定义与日志）");
+        }
+
+        if (definition.CredentialTargetB is { } targetB)
+        {
+            lines.Add($"  B 侧凭据：{targetB}（密钥存于 Windows 凭据管理器，不进任务定义与日志）");
         }
 
         lines.Add(definition.AuditIntervalText is { } configuredInterval
@@ -300,7 +378,8 @@ public static class TaskCommands
                 ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
                 ["auditInterval"] = task.AuditIntervalText,
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
-                ["credential"] = task.CredentialTarget,
+                ["credentialA"] = task.CredentialTargetA,
+                ["credentialB"] = task.CredentialTargetB,
             });
         }
 

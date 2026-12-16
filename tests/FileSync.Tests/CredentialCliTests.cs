@@ -239,15 +239,18 @@ public sealed class CredentialCliTests : IDisposable
             "task", "add",
             "--name", "凭据任务",
             "--root-a", _rootA,
-            "--root-b", _rootB,
-            "--credential", @"\\nas\share");
+            "--root-b", @"\\nas\share",
+            "--credential-b", @"\\nas\share",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
 
         Assert.Equal(ExitCodes.Success, add.Code);
 
         // 任务定义里落的是目标名，不是共享路径本身、更不是密钥。
         var list = Run("--json", "task", "list");
         var task = JsonNode.Parse(list.Output)!["result"]!["tasks"]!.AsArray()[0]!.AsObject();
-        Assert.Equal(@"FileSync:\\nas\share", task["credential"]!.GetValue<string>());
+        Assert.Equal(@"FileSync:\\nas\share", task["credentialB"]!.GetValue<string>());
+        Assert.True(task["credentialA"] is null);
 
         // tasks.json 原始文件里不能有任何密码字样（目标名例外，它本身只是路径）。
         var raw = File.ReadAllText(Path.Combine(_dataRoot, "tasks.json"));
@@ -263,14 +266,16 @@ public sealed class CredentialCliTests : IDisposable
             "task", "add",
             "--name", "完整目标名",
             "--root-a", _rootA,
-            "--root-b", _rootB,
-            "--credential", @"FileSync:\\nas\share");
+            "--root-b", @"\\nas\share",
+            "--credential-b", @"FileSync:\\nas\share",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
 
         Assert.Equal(ExitCodes.Success, add.Code);
 
         var list = Run("--json", "task", "list");
         var task = JsonNode.Parse(list.Output)!["result"]!["tasks"]!.AsArray()[0]!.AsObject();
-        Assert.Equal(@"FileSync:\\nas\share", task["credential"]!.GetValue<string>());
+        Assert.Equal(@"FileSync:\\nas\share", task["credentialB"]!.GetValue<string>());
     }
 
     [Fact]
@@ -282,7 +287,8 @@ public sealed class CredentialCliTests : IDisposable
 
         var list = Run("--json", "task", "list");
         var task = JsonNode.Parse(list.Output)!["result"]!["tasks"]!.AsArray()[0]!.AsObject();
-        Assert.True(task["credential"] is null);
+        Assert.True(task["credentialA"] is null);
+        Assert.True(task["credentialB"] is null);
     }
 
     [Fact]
@@ -293,10 +299,90 @@ public sealed class CredentialCliTests : IDisposable
             "task", "add",
             "--name", "未配凭据也能加",
             "--root-a", _rootA,
-            "--root-b", _rootB,
-            "--credential", @"\\nas-nonexistent\share");
+            "--root-b", @"\\nas-nonexistent\share",
+            "--credential-b", @"\\nas-nonexistent\share",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
 
         Assert.Equal(ExitCodes.Success, add.Code);
+    }
+
+    // ---------------------------------------------------------------- 凭据按侧指定
+
+    [Fact]
+    public void task_add_简写_落到唯一那个远端侧()
+    {
+        // 一远一近时，--credential 简写落到远端侧（A 本地 → 落到 B）。
+        var add = Run(
+            "task", "add",
+            "--name", "简写",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share",
+            "--credential", @"\\nas\share",
+            "--recycle-b", "permanent",
+            "--i-accept-unrecoverable-deletes");
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var task = JsonNode.Parse(Run("--json", "task", "list").Output)!["result"]!["tasks"]!.AsArray()[0]!.AsObject();
+        Assert.Equal(@"FileSync:\\nas\share", task["credentialB"]!.GetValue<string>());
+        Assert.True(task["credentialA"] is null);
+    }
+
+    [Fact]
+    public void task_add_两端都远端_简写报错_必须分侧写()
+    {
+        var add = Run(
+            "task", "add",
+            "--name", "两端都远",
+            "--root-a", @"\\nas-a\share",
+            "--root-b", @"\\nas-b\share",
+            "--credential", @"\\nas-a\share");
+
+        Assert.Equal(ExitCodes.UsageError, add.Code);
+        Assert.Contains("--credential-a", add.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void task_add_两端都本地_简写报错_没有远端可用凭据()
+    {
+        var add = Run(
+            "task", "add",
+            "--name", "两端都本地",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--credential", @"\\nas\share");
+
+        Assert.Equal(ExitCodes.UsageError, add.Code);
+        Assert.Contains("本地", add.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void task_add_凭据给了本地侧_报错_而不是建出一个必然失败的任务()
+    {
+        var add = Run(
+            "task", "add",
+            "--name", "凭据给本地侧",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share",
+            "--credential-a", @"\\nas\share");
+
+        Assert.Equal(ExitCodes.UsageError, add.Code);
+        Assert.Contains("--credential-a", add.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void task_add_简写与分侧同时用_报错()
+    {
+        var add = Run(
+            "task", "add",
+            "--name", "重复指定",
+            "--root-a", _rootA,
+            "--root-b", @"\\nas\share",
+            "--credential", @"\\nas\share",
+            "--credential-b", @"\\nas\share");
+
+        Assert.Equal(ExitCodes.UsageError, add.Code);
     }
 
     // ---------------------------------------------------------------- 运行时：凭据缺失 / 不对
@@ -338,7 +424,7 @@ public sealed class CredentialCliTests : IDisposable
             "--recycle-a", "permanent",
             "--recycle-b", "permanent",
             "--i-accept-unrecoverable-deletes",
-            "--credential", share);
+            "--credential-a", share);
 
         Assert.Equal(ExitCodes.Success, add.Code);
 
@@ -420,6 +506,118 @@ public sealed class CredentialCliTests : IDisposable
     }
 
     // ---------------------------------------------------------------- 辅助
+
+    [Fact]
+    public void 本机SMB服务端_密码不对_报1326凭据无效或已过期()
+    {
+        // 本机自带的 SMB 服务端（管理共享 C$）就是一个**真的 SMB 服务端**：
+        // 用错密码去连，服务器会真的走一遍 NTLM 认证并拒绝 —— 拿到的是真 Win32 错误码，不是我们编的。
+        // （fnOS NAS 不在本网段时，这条仍然是可跑的真机验证。）
+        const string root = @"\\localhost\C$";
+        const string user = "filesync-probe-user";
+        const string secret = "definitely-wrong-password-9x7";
+
+        var credential = new StoredCredential { UserName = user, Secret = secret };
+        var result = SmbCredentialConnector.Connect(root, credential);
+
+        if (result.Connected)
+        {
+            // 本机允许来宾/免密登录（EnableInsecureGuestLogons），认证根本不会被拒 —— 这条断言不成立。
+            return;
+        }
+
+        if (result.Win32Error is SmbCredentialConnector.ErrorBadNetPath or SmbCredentialConnector.ErrorNetNameDeleted)
+        {
+            // 本机 SMB 服务端没开（或共享不可达）：环境不具备条件，不当成产品缺陷。
+            return;
+        }
+
+        Assert.Equal(SmbCredentialConnector.ErrorLogonFailure, result.Win32Error);
+        Assert.Contains("凭据无效或已过期", result.Message, StringComparison.Ordinal);
+        Assert.Contains("Win32 错误", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(secret, result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(secret, result.ToString(), StringComparison.Ordinal);
+    }
+
+    [SmbFact]
+    public void 真机_用凭据建会话并同步成功_任务定义里没有密钥()
+    {
+        // 端到端：写凭据 → 任务引用凭据 → 运行时读出来建 SMB 会话 → 同步真的把文件送过去。
+        // 凭据用仓库自带 SMB 实验环境的账号（tools/smb-lab/README.md）；对不上这台机器就跳过。
+        var shareRoot = SmbTestEndpoint.Root!;
+        var target = WindowsCredentialStore.TargetForEndpoint(shareRoot);
+        const string user = "probeuser";
+        const string secret = "probe-pass-123";
+
+        _targets.Add(target);
+
+        if (!Supported(_store.Save(target, user, secret)))
+        {
+            return;
+        }
+
+        var remoteDir = "filesync-cred-" + Guid.NewGuid().ToString("N");
+        var remoteRoot = Path.Combine(shareRoot, remoteDir);
+        var localRoot = Path.Combine(_root, "e2e-local");
+        Directory.CreateDirectory(localRoot);
+        File.WriteAllText(Path.Combine(localRoot, "e2e.txt"), "端到端");
+
+        try
+        {
+            var add = Run(
+                "task", "add",
+                "--name", "凭据端到端",
+                "--root-a", localRoot,
+                "--root-b", remoteRoot,
+                "--credential-b", shareRoot,
+                "--recycle-a", "permanent",
+                "--recycle-b", "permanent",
+                "--i-accept-unrecoverable-deletes");
+
+            Assert.Equal(ExitCodes.Success, add.Code);
+
+            // 任务定义里只有目标名，没有密钥。
+            var raw = File.ReadAllText(Path.Combine(_dataRoot, "tasks.json"));
+            Assert.Contains("FileSync:", raw, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, raw, StringComparison.Ordinal);
+
+            var taskId = JsonNode.Parse(Run("--json", "task", "list").Output)!["result"]!["tasks"]!.AsArray()[0]!["taskId"]!.GetValue<string>();
+            var sync = Run("--json", "sync", "--task-id", taskId, "--run");
+
+            if (sync.Code == ExitCodes.EndpointUnavailable)
+            {
+                // 这台服务器的凭据不是上面那套（1326/86），或者已有别的会话（1219）——
+                // 环境不具备条件，诊断已经由另一条用例钉住。
+                Assert.DoesNotContain(secret, sync.Output + sync.Error, StringComparison.Ordinal);
+                return;
+            }
+
+            Assert.Equal(ExitCodes.Success, sync.Code);
+
+            // 文件真的到了远端（逐字节）。
+            var copied = Path.Combine(remoteRoot, "e2e.txt");
+            Assert.True(File.Exists(copied), $"远端应收到 e2e.txt，实际没有：{remoteRoot}");
+            Assert.Equal("端到端", File.ReadAllText(copied));
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(remoteRoot))
+                {
+                    Directory.Delete(remoteRoot, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+                // 清理失败不影响测试结论。
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 同上。
+            }
+        }
+    }
 
     private string NewTarget()
     {

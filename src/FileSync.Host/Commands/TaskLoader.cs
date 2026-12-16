@@ -127,8 +127,8 @@ internal static class TaskLoader
             var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot, "A");
             var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot, "B");
 
-            endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTarget);
-            endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTarget);
+            endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTargetA);
+            endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTargetB);
         }
         catch (EndpointException ex)
         {
