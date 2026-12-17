@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.State;
 using FileSync.Engine.Recovery;
@@ -31,6 +32,9 @@ public sealed class TaskCenterService
 
     /// <summary>恢复结果逐项返回的最大条数（有界：一次应答不能变成全量清单）。</summary>
     public const int MaxReportedOutcomes = 50;
+
+    /// <summary>完成项一次最多返回多少条（有界）。</summary>
+    public const int MaxCompletedItems = 500;
 
     private readonly string _dataRoot;
     private readonly TaskStore _store;
@@ -196,6 +200,121 @@ public sealed class TaskCenterService
             Message = message,
         };
     }
+
+    // ---------------------------------------------------------------- 完成项（只读）
+
+    /// <summary>
+    /// 列出最近完成的操作（**只读**：只重放 journal，不写任何东西）。
+    ///
+    /// 数据来自 journal 的 <c>OperationCompleted</c> 记录；内存只保留最近
+    /// <paramref name="limit"/> 条（有界），总条数只记数字，不攒全量清单。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    /// <param name="limit">最多返回多少条（最近的优先）。</param>
+    /// <param name="ct">取消令牌。</param>
+    public async Task<(IReadOnlyList<CompletedItem> Items, int TotalCount, bool Truncated, string Note)> ListCompletedItemsAsync(
+        string taskId,
+        int limit,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        // 任务必须存在：不存在就别给「0 条完成项」—— 那会被读成「一切正常」。
+        TaskLoader.LoadOrThrow(_store, taskId);
+
+        var bounded = Math.Clamp(limit <= 0 ? 100 : limit, 1, MaxCompletedItems);
+        var journalPath = JournalPathOf(TaskStateRoot(taskId));
+        var ring = new Queue<CompletedItem>();
+        var total = 0;
+
+        if (File.Exists(journalPath))
+        {
+            using var journal = new JournalStateStore(journalPath);
+
+            await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (record.Type != StateRecordType.OperationCompleted)
+                {
+                    continue;
+                }
+
+                total++;
+
+                var item = ToCompletedItem(record);
+
+                if (item is null)
+                {
+                    continue;
+                }
+
+                ring.Enqueue(item);
+
+                if (ring.Count > bounded)
+                {
+                    ring.Dequeue();
+                }
+            }
+        }
+
+        var items = ring.Reverse().ToArray();
+        var truncated = total > items.Length;
+        var note = total == 0
+            ? "还没有完成项（journal 里没有 OperationCompleted 记录）。"
+            : $"最近完成 {items.Length} 项 / 共 {total} 项。";
+
+        return (items, total, truncated, note);
+    }
+
+    /// <summary>把一条 <c>OperationCompleted</c> 记录翻译成完成项；载荷读不出来时返回 null。</summary>
+    private static CompletedItem? ToCompletedItem(StateRecord record)
+    {
+        if (record.Payload.Length == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(record.Payload);
+            var root = document.RootElement;
+
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var operationId = ReadString(root, "OperationId") ?? ReadString(root, "operationId");
+            var path = ReadString(root, "Path") ?? ReadString(root, "path");
+            var action = ReadString(root, "Action") ?? ReadString(root, "action");
+            var side = ReadString(root, "Side") ?? ReadString(root, "side");
+
+            if (string.IsNullOrEmpty(operationId) && string.IsNullOrEmpty(path))
+            {
+                return null;
+            }
+
+            return new CompletedItem
+            {
+                OperationId = operationId ?? "seq-" + record.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Path = path ?? string.Empty,
+                Side = side ?? "b",
+                Action = action ?? string.Empty,
+                CompletedAtUtc = record.WrittenAtUtc,
+            };
+        }
+        catch (JsonException)
+        {
+            // 载荷损坏：这条记录不提供证据，跳过而不是让整个列表失败。
+            return null;
+        }
+    }
+
+    private static string? ReadString(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
 
     // ---------------------------------------------------------------- 日志
 

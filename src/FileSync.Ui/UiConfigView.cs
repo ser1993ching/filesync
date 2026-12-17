@@ -1,0 +1,685 @@
+using System.Globalization;
+using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Tasks;
+
+namespace FileSync.Ui;
+
+/// <summary>配置字段的种类（决定按 Enter 时是编辑文本还是循环取值）。</summary>
+public enum UiConfigFieldKind
+{
+    /// <summary>只读展示（任务 id）。</summary>
+    ReadOnly = 0,
+
+    /// <summary>文本字段：按 Enter 打开单行输入框。</summary>
+    Text,
+
+    /// <summary>枚举字段：按 Enter 循环到下一个取值。</summary>
+    Enum,
+
+    /// <summary>开关字段：按 Enter 切换是 / 否。</summary>
+    Bool,
+
+    /// <summary>一条排除规则：按 Enter 编辑文本，Delete 删除。</summary>
+    ExcludeRule,
+}
+
+/// <summary>配置页里的一行（由 <see cref="UiConfigView"/> 按当前草稿生成）。</summary>
+/// <param name="Key">字段键（窗口据此取说明；排除规则是 <c>exclude:i</c>）。</param>
+/// <param name="Label">左侧标签。</param>
+/// <param name="Value">右侧当前值（已格式化）。</param>
+/// <param name="Kind">字段种类。</param>
+/// <param name="ExcludeIndex">排除规则下标；非排除规则为 -1。</param>
+public sealed record UiConfigField(
+    string Key,
+    string Label,
+    string Value,
+    UiConfigFieldKind Kind,
+    int ExcludeIndex = -1);
+
+/// <summary>
+/// 配置详情画面的**纯状态**（无 Win32）。
+///
+/// 精简后的 UI 的核心画面：把一条同步任务的全部配置摆出来，
+/// 支持逐字段编辑、增删排除规则、保存（保存必须经 Host 校验）。
+///
+/// ### 硬约束
+///
+/// <list type="number">
+/// <item><b>UI 不判规则合不合法</b>：路径是否存在、目录是否重叠、排除规则写法、审计间隔、
+/// 永久删除是否已承认 —— 全部由 Host 校验并回一句人话；UI 只做数字输入的格式转换；</item>
+/// <item><b>显示的是 Host 认可的配置</b>：保存成功后用 Host 应答里的 <see cref="TaskConfig"/>
+/// 覆盖草稿，不保留本地猜测；</item>
+/// <item><b>改动必须显式保存</b>：<see cref="Dirty"/> 为真时返回列表要过二次确认；</item>
+/// <item><b>不持有全量任务清单</b>：只持有当前这一条配置的草稿。</item>
+/// </list>
+/// </summary>
+public sealed class UiConfigView
+{
+    private TaskConfig _draft = new();
+    private readonly List<string> _excludes = [];
+    private string _maxConcurrencyText = "1";
+    private string _auditMaxRunsText = string.Empty;
+
+    private string? _editKey;
+    private bool _addingRule;
+
+    /// <summary>当前画面（打开配置后是 <see cref="UiScreen.ConfigDetail"/>）。</summary>
+    public UiScreen Screen { get; private set; } = UiScreen.TaskList;
+
+    /// <summary>任务 id（新建时为空）。</summary>
+    public string TaskId => _draft.TaskId;
+
+    /// <summary>任务名。</summary>
+    public string TaskName => _draft.Name;
+
+    /// <summary>是否是新建的任务配置。</summary>
+    public bool IsNew { get; private set; }
+
+    /// <summary>是否有未保存的改动。</summary>
+    public bool Dirty { get; private set; }
+
+    /// <summary>当前草稿。</summary>
+    public TaskConfig Draft => _draft;
+
+    /// <summary>选中行下标（-1 = 没有行）。</summary>
+    public int SelectedIndex { get; private set; } = -1;
+
+    /// <summary>状态行。</summary>
+    public string? Status { get; private set; }
+
+    /// <summary>错误行（与状态行互斥）。</summary>
+    public string? Problem { get; private set; }
+
+    /// <summary>当前字段列表（主字段 + 排除规则逐条）。</summary>
+    public IReadOnlyList<UiConfigField> Fields => BuildFields();
+
+    /// <summary>当前选中的字段（没有则 null）。</summary>
+    public UiConfigField? SelectedField
+    {
+        get
+        {
+            var fields = BuildFields();
+
+            return SelectedIndex >= 0 && SelectedIndex < fields.Count ? fields[SelectedIndex] : null;
+        }
+    }
+
+    /// <summary>正在编辑的字段键（窗口用来决定输入框标题；未编辑为 null）。</summary>
+    public string? EditingKey => _editKey;
+
+    /// <summary>打开一条已有任务的配置。</summary>
+    /// <param name="config">Host 给出的配置。</param>
+    public void OpenExisting(TaskConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        Load(config);
+        IsNew = false;
+        Dirty = false;
+        Screen = UiScreen.ConfigDetail;
+        SelectedIndex = 1;
+        Status = "配置已加载。Enter 编辑当前字段，S 保存，L 看日志与完成项，Esc 返回。";
+        Problem = null;
+        CancelEdit();
+    }
+
+    /// <summary>打开新建任务配置（空草稿 + 产品默认值）。</summary>
+    public void OpenNew()
+    {
+        Load(new TaskConfig());
+        IsNew = true;
+        Dirty = false;
+        Screen = UiScreen.ConfigDetail;
+        SelectedIndex = 1;
+        Status = "新建任务配置：Enter 编辑字段，A 添加排除规则，S 保存。";
+        Problem = null;
+        CancelEdit();
+    }
+
+    /// <summary>关闭配置页，回到任务列表。</summary>
+    public void Close()
+    {
+        Screen = UiScreen.TaskList;
+        Dirty = false;
+        CancelEdit();
+    }
+
+    /// <summary>用 Host 认可的配置覆盖草稿（保存成功后调用）。</summary>
+    /// <param name="saved">Host 回读确认后的配置。</param>
+    /// <param name="created">是否新建。</param>
+    public void MarkSaved(TaskConfig saved, bool created)
+    {
+        ArgumentNullException.ThrowIfNull(saved);
+
+        Load(saved);
+        IsNew = false;
+        Dirty = false;
+        Screen = UiScreen.ConfigDetail;
+        ClampSelection();
+        Status = created
+            ? $"已新建任务配置「{saved.Name}」。"
+            : $"已保存任务配置「{saved.Name}」。";
+        Problem = null;
+        CancelEdit();
+    }
+
+    /// <summary>设置错误信息（清掉状态行）。</summary>
+    public void SetProblem(string message)
+    {
+        Problem = message;
+        Status = null;
+    }
+
+    /// <summary>设置状态信息（清掉错误行）。</summary>
+    public void SetStatus(string message)
+    {
+        Status = message;
+        Problem = null;
+    }
+
+    /// <summary>选中指定行（越界会被夹到合法范围）；返回选中项是否发生变化。</summary>
+    public bool Select(int index)
+    {
+        var count = BuildFields().Count;
+
+        if (count == 0)
+        {
+            var changed = SelectedIndex != -1;
+            SelectedIndex = -1;
+            return changed;
+        }
+
+        var next = Math.Clamp(index, 0, count - 1);
+
+        if (next == SelectedIndex)
+        {
+            return false;
+        }
+
+        SelectedIndex = next;
+        return true;
+    }
+
+    /// <summary>上下移动选中行；已在边界时返回 false。</summary>
+    public bool Move(int delta)
+    {
+        if (delta == 0)
+        {
+            return false;
+        }
+
+        if (SelectedIndex < 0)
+        {
+            return Select(0);
+        }
+
+        return Select(SelectedIndex + delta);
+    }
+
+    /// <summary>翻页（按可见行数移动）。</summary>
+    public bool Page(int delta, int pageSize) => Move(delta * Math.Max(1, pageSize));
+
+    /// <summary>跳到第一行。</summary>
+    public bool Home() => Select(0);
+
+    /// <summary>跳到最后一行。</summary>
+    public bool End() => Select(BuildFields().Count - 1);
+
+    /// <summary>
+    /// 循环当前枚举 / 开关字段的取值。
+    /// </summary>
+    /// <returns>字段支持循环时返回 true；文本 / 只读 / 排除规则返回 false。</returns>
+    public bool CycleSelected()
+    {
+        var field = SelectedField;
+
+        if (field is null)
+        {
+            return false;
+        }
+
+        switch (field.Key)
+        {
+            case "direction":
+                _draft = _draft with
+                {
+                    Direction = _draft.Direction switch
+                    {
+                        SyncDirection.TwoWay => SyncDirection.OneWayToB,
+                        SyncDirection.OneWayToB => SyncDirection.OneWayToA,
+                        _ => SyncDirection.TwoWay,
+                    },
+                };
+                break;
+
+            case "conflictPolicy":
+                _draft = _draft with
+                {
+                    ConflictPolicy = _draft.ConflictPolicy switch
+                    {
+                        ConflictPolicy.KeepBoth => ConflictPolicy.PreferNewer,
+                        ConflictPolicy.PreferNewer => ConflictPolicy.PreferOlder,
+                        ConflictPolicy.PreferOlder => ConflictPolicy.Manual,
+                        _ => ConflictPolicy.KeepBoth,
+                    },
+                };
+                break;
+
+            case "deleteModeA":
+                _draft = _draft with { DeleteModeA = NextDeleteMode(_draft.DeleteModeA) };
+                break;
+
+            case "deleteModeB":
+                _draft = _draft with { DeleteModeB = NextDeleteMode(_draft.DeleteModeB) };
+                break;
+
+            case "ack":
+                _draft = _draft with { AcknowledgeUnrecoverableDeletes = !_draft.AcknowledgeUnrecoverableDeletes };
+                break;
+
+            case "lease":
+                _draft = _draft with { Lease = !_draft.Lease };
+                break;
+
+            default:
+                return false;
+        }
+
+        Dirty = true;
+        Problem = null;
+
+        if (_draft.DeleteModeA == DeleteMode.Permanent || _draft.DeleteModeB == DeleteMode.Permanent)
+        {
+            Status = _draft.AcknowledgeUnrecoverableDeletes
+                ? "已选择永久删除，并已承认不可恢复删除。"
+                : "已选择永久删除：需要同时把「承认不可恢复删除」设为「是」，否则保存会被 Host 拒绝。";
+        }
+        else
+        {
+            Status = "已修改，按 S 保存。";
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 开始编辑当前文本 / 排除规则字段。
+    /// </summary>
+    /// <returns>输入框初值；当前字段不可编辑时返回 null。</returns>
+    public string? BeginEditSelected()
+    {
+        var field = SelectedField;
+
+        if (field is null)
+        {
+            return null;
+        }
+
+        switch (field.Key)
+        {
+            case "name":
+                _editKey = field.Key;
+                return _draft.Name;
+
+            case "rootA":
+                _editKey = field.Key;
+                return _draft.RootA;
+
+            case "rootB":
+                _editKey = field.Key;
+                return _draft.RootB;
+
+            case "stateRootA":
+                _editKey = field.Key;
+                return _draft.StateRootA ?? string.Empty;
+
+            case "stateRootB":
+                _editKey = field.Key;
+                return _draft.StateRootB ?? string.Empty;
+
+            case "maxConcurrency":
+                _editKey = field.Key;
+                return _maxConcurrencyText;
+
+            case "auditInterval":
+                _editKey = field.Key;
+                return _draft.AuditIntervalText ?? string.Empty;
+
+            case "auditMaxRuns":
+                _editKey = field.Key;
+                return _auditMaxRunsText;
+
+            case "credentialA":
+                _editKey = field.Key;
+                return _draft.CredentialTargetA ?? string.Empty;
+
+            case "credentialB":
+                _editKey = field.Key;
+                return _draft.CredentialTargetB ?? string.Empty;
+
+            default:
+                if (field.Kind == UiConfigFieldKind.ExcludeRule)
+                {
+                    _editKey = field.Key;
+                    return _excludes[field.ExcludeIndex];
+                }
+
+                return null;
+        }
+    }
+
+    /// <summary>开始新增一条排除规则（返回输入框初值空串）。</summary>
+    public string BeginAddRule()
+    {
+        _addingRule = true;
+        _editKey = "exclude:new";
+        Status = "输入排除规则后按 Enter 确认（还要按 S 才会写入 Host）。";
+        Problem = null;
+
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// 提交输入框文本到当前正在编辑的字段 / 新排除规则。
+    /// </summary>
+    /// <returns>当时确实有正在编辑的目标才返回 true。</returns>
+    public bool ApplyEditText(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
+        if (_addingRule)
+        {
+            var rule = text.Trim();
+            _excludes.Add(rule);
+            _addingRule = false;
+            _editKey = null;
+            Dirty = true;
+            Select(MainFieldCount + _excludes.Count - 1);
+            Status = "已添加排除规则，按 S 保存。";
+            Problem = null;
+            return true;
+        }
+
+        if (_editKey is not { } key)
+        {
+            return false;
+        }
+
+        switch (key)
+        {
+            case "name":
+                _draft = _draft with { Name = text };
+                break;
+
+            case "rootA":
+                _draft = _draft with { RootA = text };
+                break;
+
+            case "rootB":
+                _draft = _draft with { RootB = text };
+                break;
+
+            case "stateRootA":
+                _draft = _draft with { StateRootA = NullIfBlank(text) };
+                break;
+
+            case "stateRootB":
+                _draft = _draft with { StateRootB = NullIfBlank(text) };
+                break;
+
+            case "maxConcurrency":
+                _maxConcurrencyText = text;
+                break;
+
+            case "auditInterval":
+                _draft = _draft with { AuditIntervalText = NullIfBlank(text) };
+                break;
+
+            case "auditMaxRuns":
+                _auditMaxRunsText = text;
+                break;
+
+            case "credentialA":
+                _draft = _draft with { CredentialTargetA = NullIfBlank(text) };
+                break;
+
+            case "credentialB":
+                _draft = _draft with { CredentialTargetB = NullIfBlank(text) };
+                break;
+
+            default:
+                if (key.StartsWith("exclude:", StringComparison.Ordinal)
+                    && int.TryParse(key["exclude:".Length..], NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                    && index >= 0
+                    && index < _excludes.Count)
+                {
+                    _excludes[index] = text.Trim();
+                }
+                else
+                {
+                    return false;
+                }
+
+                break;
+        }
+
+        _editKey = null;
+        Dirty = true;
+        Status = "已修改，按 S 保存。";
+        Problem = null;
+
+        return true;
+    }
+
+    /// <summary>取消当前编辑（不改草稿）。</summary>
+    public void CancelEdit()
+    {
+        _editKey = null;
+        _addingRule = false;
+    }
+
+    /// <summary>
+    /// 删除当前选中的排除规则（只改草稿，按 S 才写 Host）。
+    /// </summary>
+    /// <returns>被删掉的规则；当前行不是排除规则时返回 null。</returns>
+    public string? RemoveSelectedRule()
+    {
+        var field = SelectedField;
+
+        if (field is null || field.Kind != UiConfigFieldKind.ExcludeRule)
+        {
+            return null;
+        }
+
+        var removed = _excludes[field.ExcludeIndex];
+        _excludes.RemoveAt(field.ExcludeIndex);
+        Dirty = true;
+        ClampSelection();
+        Status = $"已删除排除规则「{removed}」，按 S 保存。";
+        Problem = null;
+
+        return removed;
+    }
+
+    /// <summary>
+    /// 把当前草稿转换成可发给 Host 的配置（只做数字格式转换；业务校验在 Host）。
+    /// </summary>
+    public bool TryBuildConfig(out TaskConfig config, out string? error)
+    {
+        config = _draft;
+        error = null;
+
+        if (!int.TryParse(
+                _maxConcurrencyText.Trim(),
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var concurrency)
+            || concurrency < 1)
+        {
+            error = $"传输并发上限必须是 ≥ 1 的整数（当前输入「{_maxConcurrencyText}」）。";
+            return false;
+        }
+
+        int? auditMaxRuns = null;
+
+        if (!string.IsNullOrWhiteSpace(_auditMaxRunsText))
+        {
+            if (!int.TryParse(
+                    _auditMaxRunsText.Trim(),
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var parsed)
+                || parsed < 1)
+            {
+                error = $"距上次审计最多轮数必须是 ≥ 1 的整数，或留空用默认值（当前输入「{_auditMaxRunsText}」）。";
+                return false;
+            }
+
+            auditMaxRuns = parsed;
+        }
+
+        config = _draft with
+        {
+            TaskId = (_draft.TaskId ?? string.Empty).Trim(),
+            Name = (_draft.Name ?? string.Empty).Trim(),
+            RootA = (_draft.RootA ?? string.Empty).Trim(),
+            RootB = (_draft.RootB ?? string.Empty).Trim(),
+            StateRootA = NullIfBlank(_draft.StateRootA),
+            StateRootB = NullIfBlank(_draft.StateRootB),
+            MaxTransferConcurrency = concurrency,
+            AuditIntervalText = NullIfBlank(_draft.AuditIntervalText),
+            AuditMaxRuns = auditMaxRuns,
+            CredentialTargetA = NullIfBlank(_draft.CredentialTargetA),
+            CredentialTargetB = NullIfBlank(_draft.CredentialTargetB),
+            Exclude = [.. _excludes],
+        };
+
+        return true;
+    }
+
+    /// <summary>取字段的说明文字（给右下详情区显示）。</summary>
+    /// <param name="field">字段。</param>
+    public static string FieldHint(UiConfigField field)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+
+        if (field.Kind == UiConfigFieldKind.ExcludeRule)
+        {
+            return "排除规则：相对路径通配（如 *.tmp、build/、**/node_modules/）。Enter 编辑，Delete 删除，A 新增。";
+        }
+
+        return field.Key switch
+        {
+            "taskId" => "任务 id 由 Host 在首次保存时生成；之后不可修改。",
+            "name" => "任务显示名。",
+            "rootA" => "A 端同步 root（本地目录或 \\\\服务器\\共享 形式）。",
+            "rootB" => "B 端同步 root。",
+            "direction" => "同步方向：Enter 循环切换。",
+            "conflictPolicy" => "冲突策略：Enter 循环切换。引擎当前只实现 KeepBoth。",
+            "deleteModeA" => "A 侧删除策略：回收区（可恢复）或永久删除（不可恢复）。",
+            "deleteModeB" => "B 侧删除策略：回收区（可恢复）或永久删除（不可恢复）。",
+            "ack" => "选择永久删除时必须设为「是」，否则 Host 会拒绝保存。",
+            "stateRootA" => "A 侧端点数据目录；留空 = 使用任务状态目录。",
+            "stateRootB" => "B 侧端点数据目录；留空 = 使用任务状态目录。",
+            "maxConcurrency" => "传输并发上限（≥ 1）。",
+            "auditInterval" => "周期对账间隔（如 24h / 90m / 7d）；留空 = 不启用。",
+            "auditMaxRuns" => "距上次审计最多允许跑多少轮；留空 = 默认 24。",
+            "credentialA" => "A 侧凭据目标名（仅远端共享可设；只存目标名，不存密钥）。",
+            "credentialB" => "B 侧凭据目标名（仅远端共享可设）。",
+            "lease" => "多客户端任务租约开关。",
+            _ => string.Empty,
+        };
+    }
+
+    private static DeleteMode NextDeleteMode(DeleteMode current) =>
+        current == DeleteMode.Recycle ? DeleteMode.Permanent : DeleteMode.Recycle;
+
+    private static string? NullIfBlank(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private void Load(TaskConfig config)
+    {
+        _draft = config with
+        {
+            TaskId = config.TaskId ?? string.Empty,
+            Name = config.Name ?? string.Empty,
+            RootA = config.RootA ?? string.Empty,
+            RootB = config.RootB ?? string.Empty,
+            Exclude = [],
+        };
+
+        _excludes.Clear();
+
+        if (config.Exclude is { Count: > 0 } excludes)
+        {
+            _excludes.AddRange(excludes);
+        }
+
+        _maxConcurrencyText = Math.Max(1, config.MaxTransferConcurrency).ToString(CultureInfo.InvariantCulture);
+        _auditMaxRunsText = config.AuditMaxRuns?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+    }
+
+    private int MainFieldCount => 17;
+
+    private List<UiConfigField> BuildFields()
+    {
+        var fields = new List<UiConfigField>(MainFieldCount + _excludes.Count)
+        {
+            new("taskId", "任务 ID", string.IsNullOrEmpty(_draft.TaskId) ? "（保存时生成）" : _draft.TaskId, UiConfigFieldKind.ReadOnly),
+            new("name", "任务名称", _draft.Name, UiConfigFieldKind.Text),
+            new("rootA", "A 端目录", _draft.RootA, UiConfigFieldKind.Text),
+            new("rootB", "B 端目录", _draft.RootB, UiConfigFieldKind.Text),
+            new("direction", "同步方向", FormatDirection(_draft.Direction), UiConfigFieldKind.Enum),
+            new("conflictPolicy", "冲突策略", FormatConflictPolicy(_draft.ConflictPolicy), UiConfigFieldKind.Enum),
+            new("deleteModeA", "A 侧删除", FormatDeleteMode(_draft.DeleteModeA), UiConfigFieldKind.Enum),
+            new("deleteModeB", "B 侧删除", FormatDeleteMode(_draft.DeleteModeB), UiConfigFieldKind.Enum),
+            new("ack", "承认不可恢复删除", _draft.AcknowledgeUnrecoverableDeletes ? "是" : "否", UiConfigFieldKind.Bool),
+            new("stateRootA", "A 端状态目录", _draft.StateRootA ?? "（默认：任务状态目录）", UiConfigFieldKind.Text),
+            new("stateRootB", "B 端状态目录", _draft.StateRootB ?? "（默认：任务状态目录）", UiConfigFieldKind.Text),
+            new("maxConcurrency", "传输并发上限", _maxConcurrencyText, UiConfigFieldKind.Text),
+            new("auditInterval", "审计间隔", _draft.AuditIntervalText ?? "（不启用）", UiConfigFieldKind.Text),
+            new("auditMaxRuns", "审计最多轮数", string.IsNullOrEmpty(_auditMaxRunsText) ? "（默认 24）" : _auditMaxRunsText, UiConfigFieldKind.Text),
+            new("credentialA", "A 端凭据目标", _draft.CredentialTargetA ?? "（未设置）", UiConfigFieldKind.Text),
+            new("credentialB", "B 端凭据目标", _draft.CredentialTargetB ?? "（未设置）", UiConfigFieldKind.Text),
+            new("lease", "任务租约", _draft.Lease ? "是" : "否", UiConfigFieldKind.Bool),
+        };
+
+        for (var i = 0; i < _excludes.Count; i++)
+        {
+            var value = string.IsNullOrEmpty(_excludes[i]) ? "（空）" : _excludes[i];
+            fields.Add(new UiConfigField($"exclude:{i}", $"排除规则 {i + 1}", value, UiConfigFieldKind.ExcludeRule, i));
+        }
+
+        return fields;
+    }
+
+    private void ClampSelection()
+    {
+        var count = BuildFields().Count;
+        SelectedIndex = count == 0 ? -1 : Math.Clamp(SelectedIndex < 0 ? 0 : SelectedIndex, 0, count - 1);
+    }
+
+    private static string FormatDirection(SyncDirection direction) => direction switch
+    {
+        SyncDirection.TwoWay => "双向（A ↔ B）",
+        SyncDirection.OneWayToB => "仅 A → B",
+        SyncDirection.OneWayToA => "仅 B → A",
+        _ => direction.ToString(),
+    };
+
+    private static string FormatConflictPolicy(ConflictPolicy policy) => policy switch
+    {
+        ConflictPolicy.KeepBoth => "全保留（KeepBoth）",
+        ConflictPolicy.PreferNewer => "以较新为准（PreferNewer，引擎未实现）",
+        ConflictPolicy.PreferOlder => "以较旧为准（PreferOlder，引擎未实现）",
+        ConflictPolicy.Manual => "人工处理（Manual，引擎未实现）",
+        _ => policy.ToString(),
+    };
+
+    private static string FormatDeleteMode(DeleteMode mode) => mode switch
+    {
+        DeleteMode.Recycle => "回收区（可恢复）",
+        DeleteMode.Permanent => "永久删除（不可恢复）",
+        _ => mode.ToString(),
+    };
+}

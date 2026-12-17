@@ -27,7 +27,8 @@ internal static class Program
                 case "-h":
                     Console.WriteLine(
                         "FileSync.Ui [--pipe <命名管道>]\n"
-                        + "  自绘窗口（Win32 + GDI，无 UI 框架）。数据只经 Host/IPC 分页读取。\n"
+                        + "  自绘窗口（Win32 + GDI，无 UI 框架）：配置同步任务 + 查看日志/完成项。\n"
+                        + "  数据只经 Host/IPC 读取，所有写入由 Host 校验。\n"
                         + "  默认管道名与 `filesync ipc serve` 一致（FileSync.Host.<用户 SID>）。");
                     return 0;
 
@@ -37,7 +38,7 @@ internal static class Program
             }
         }
 
-        using var window = new Win32Window("FileSync — 任务列表", pipeName);
+        using var window = new Win32Window("FileSync — 任务配置", pipeName);
 
         var exitCode = window.Run();
         if (exitCode != 0)

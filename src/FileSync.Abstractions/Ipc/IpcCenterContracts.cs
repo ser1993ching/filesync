@@ -302,3 +302,54 @@ public sealed record GetLogTailResponse : IpcResponse
     /// <summary>文件比返回的行数更长（说明这是尾部，不是全文）。</summary>
     public bool Truncated { get; init; }
 }
+
+/// <summary>一条已完成的操作（来自 journal 的 <c>OperationCompleted</c> 记录）。</summary>
+public sealed record CompletedItem
+{
+    /// <summary>操作编号。</summary>
+    public required string OperationId { get; init; }
+
+    /// <summary>相对路径。</summary>
+    public required string Path { get; init; }
+
+    /// <summary>执行侧（a / b）。</summary>
+    public required string Side { get; init; }
+
+    /// <summary>动作类型（Copy / DeleteToRecycle / CreateDirectory …）。</summary>
+    public required string Action { get; init; }
+
+    /// <summary>完成时间（journal 记录的写入时间，UTC）。</summary>
+    public required DateTimeOffset CompletedAtUtc { get; init; }
+}
+
+/// <summary>请求列出最近完成的操作（**只读**，有界）。</summary>
+public sealed record ListCompletedItemsRequest : IpcRequest
+{
+    /// <inheritdoc />
+    public override string Kind => "ListCompletedItems";
+
+    /// <summary>任务 id。</summary>
+    public required string TaskId { get; init; }
+
+    /// <summary>最多返回多少条（最近的优先；上限 500）。</summary>
+    public int Limit { get; init; } = 100;
+}
+
+/// <summary>最近完成项列表应答。</summary>
+public sealed record ListCompletedItemsResponse : IpcResponse
+{
+    /// <inheritdoc />
+    public override string Kind => "ListCompletedItems";
+
+    /// <summary>最近完成的操作（**新 → 旧**，最多 limit 条）。</summary>
+    public IReadOnlyList<CompletedItem> Items { get; init; } = [];
+
+    /// <summary>journal 里 <c>OperationCompleted</c> 记录的总数（数字，不是清单）。</summary>
+    public int TotalCount { get; init; }
+
+    /// <summary>因为 limit 截断（只返回最近的一部分）。</summary>
+    public bool Truncated { get; init; }
+
+    /// <summary>一行说明。</summary>
+    public string? Note { get; init; }
+}

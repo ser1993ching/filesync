@@ -592,7 +592,7 @@ public static class TaskCommands
         return false;
     }
 
-    private static string GenerateTaskId(string name)
+    internal static string GenerateTaskId(string name)
     {
         var slug = new string(name
             .Trim()

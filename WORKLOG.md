@@ -34,8 +34,9 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **1318 项**（不设 SMB 时 **1284 通过 / 32 跳过 / 2 失败**，
-  那 2 项是既有 flake，单跑全绿、**未放松断言**；设上真机 SMB 则 1 跳过 = 权限撤销待管理员配合）；Architecture Gate 全通过。
+- 最新本地门禁：Build 0 warning / 0 error；Test **1312 项**（不设 SMB 时 **1280 通过 / 32 跳过 / 0 失败**；
+  设上真机 SMB 则 1 跳过 = 权限撤销待管理员配合）；Architecture Gate 全通过。
+  （§74 精简 UI 后旧画面用例移除、新配置/日志/完成项用例补齐；此前 1318 项 = 1284/32/2 的 flake 记录见 §73.8。）
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
   T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28；T2.2 凭据端到端与过期诊断 +17；
   T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红；T2.6 后台定时 +18（§65）；
@@ -52,6 +53,11 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**UI 已按用户要求精简重构（§74，2026-12-17）**：只保留「任务配置 + 配置的日志/完成项」两个能力，
+画面只剩 `TaskList` / `ConfigDetail` / `LogView`；预览/决策/进度、冲突中心、恢复中心、回收区界面已从 UI 移除
+（能力仍在 CLI / Host IPC）。配置读写新增 `GetTaskConfig` / `SaveTaskConfig` / `DeleteTask`，
+完成项新增 `ListCompletedItems`（IPC SchemaVersion 4，只加不改）。方案见 `docs/experiments/19-UI精简重构方案.md`。
 
 一句话：**阶段 1 已出闸；阶段 2/3 剩下的真机项现在都能做了**（**fnOS NAS 当前不在本机网段**，
 本轮改用本机 `\\localhost\C$` 与仓库自带 WSL Samba 做等价真机验证，§62.5）。
@@ -774,3 +780,57 @@ UI 内存量具写了（`tools/FileSync.Experiments/Memory/UiMemoryAcceptanceCom
   G4「UI 绕过引擎路径不存在」的 System.IO 断言**都没做**。
 - **`6ecddd0` 尚未推送**（按项目约定由监督者统一推）。
 - 隔离区界面仍没做（沿用 §72.8）。
+
+## 74. UI 精简重构：只做任务配置 + 日志/完成项（2026-12-17）
+
+### 74.1 背景
+
+用户要求把 UI 功能尽可能简化：只完成「本系统文件同步的相关功能配置」，
+界面只用于显示配置内容与配置的日志/完成项；**不需要**文件对比（差异预览）、冲突处理等复杂功能。
+旧 UI（T4.2–T4.5 + 回收区界面）有 8 个画面、6300+ 行，与这个目标相反。
+
+### 74.2 做法
+
+**画面只留三个**：`TaskList`（任务列表 + 概览）→ `ConfigDetail`（17 个主字段 + 逐条排除规则）
+→ `LogView`（日志文件尾部 / 最近完成项，C 键切换）。
+
+- **配置**：新增 IPC `GetTaskConfig` / `SaveTaskConfig` / `DeleteTask`（SchemaVersion 4，只加不改），
+  契约在 `FileSync.Abstractions/Ipc/IpcConfigContracts.cs`；Host 侧新增 `TaskConfigService`，
+  与 CLI 共用 `TaskValidation`、审计解析、排除规则校验、凭据归一化，写盘走 `TaskStore` 原子写，
+  写完回读逐字段比对；删除只删任务清单定义，**不删同步目录与状态数据**。
+- **完成项**：新增 IPC `ListCompletedItems`，Host `TaskCenterService.ListCompletedItemsAsync`
+  流式重放 journal 的 `OperationCompleted` 记录，环形队列只留最近 `limit` 条（上限 500），
+  新 → 旧返回；载荷兼容 PascalCase / camelCase，损坏单条跳过。
+- **UI 纯状态**：`UiConfigView`（草稿、枚举/开关循环、文本编辑、排除规则增删、数字格式转换、构建请求）、
+  `UiLogView`（日志/完成项两模式、选择与滚动边界）、`UiTextInput`、`UiConfirm`；
+  `Win32Window` 重写为三画面绘制 + 输入/确认浮层，保留全部 P/Invoke 字节布局门禁与低内存纪律。
+- **移除**：`UiRunView` / `UiCenterView` / `UiRecycleView` / `UiSettingsView` 及其旧测试；
+  新测试为 `UiConfigViewTests` / `UiLogViewTests` / `UiTextInputTests` / `HostTaskConfigTests`。
+- **文档**：新增 `docs/experiments/19-UI精简重构方案.md`；`src/FileSync.Ui/README.md` 与根 README 链接同步；
+  `docs/任务计划.md` 只改 T4.2–T4.6 状态格。
+
+### 74.3 坑 / 决策
+
+1. **旧契约不动**：`StartPreview` / `ListConflicts` / `ListRecovery` / `ListRecycle` 等仍在 Host 与 CLI 里，
+   只是 UI 不再调用 —— 不删旧命令，避免 CLI 与既有验收测试失去能力；SchemaVersion 3 → 4 只加不改。
+2. **配置保存后必须回读**：`SaveTaskConfig` 返回的是 Host 回读确认后的配置，UI 用它覆盖草稿，
+   不保留本地猜测（路径归一化、审计间隔格式化、排除规则顺序都以 Host 为准）。
+3. **删除语义写清楚**：`DeleteTask` 只删配置，返回文案明确「同步目录与任务状态数据没有被删除」。
+4. **完成项空 vs 不存在**：任务不存在时报错而不是返回「0 条」，避免被读成「一切正常」。
+5. **N 键歧义**：主画面 N = 新建任务，确认层 N = 取消；`UiKeyMap.TranslateConfirm` 单独一张小表，
+   确认层独占键盘。
+6. **配置页默认选中 Name 而非只读 TaskId**（否则一打开按 Enter 只能得到「只读」）。
+
+### 74.4 门禁
+
+- Build：`dotnet build FileSync.sln --nologo` 0 错误 0 警告
+- Test：**1312 项 = 1280 通过 / 32 跳过 / 0 失败**（不设 SMB；旧画面用例移除 + 新用例补齐）
+- Format：`dotnet format FileSync.sln --verify-no-changes --no-restore` 干净
+- 分层门禁：`ArchitectureTests` 继续通过（UI 引用集精确等于 `FileSync.Abstractions`）
+
+### 74.5 明确没做的事
+
+- 规范文档 `docs/PRD.md` FR-11 / `docs/UI方案-自绘低内存.md` 的旧画面集按项目约定只读，未改；
+  新方案以 `docs/experiments/19-UI精简重构方案.md` 为准。
+- 预览 / 冲突 / 恢复 / 回收区界面已移除（CLI 与 Host IPC 能力保留）。
+- T4.6 内存与隔离验收仍未重测。

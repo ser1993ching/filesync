@@ -5,7 +5,7 @@ namespace FileSync.Ui;
 /// <summary>
 /// 键盘动作（窗口只做「按键 → 动作」的翻译，动作的语义在这里）。
 ///
-/// 这是 T4.2「全键盘可达」的可验证部分：有窗口的话人可以按一遍，
+/// 这是「全键盘可达」的可验证部分：有窗口的话人可以按一遍，
 /// 没窗口的机器上（CI / 无桌面会话）这条翻译表仍然可以被穷举断言。
 /// </summary>
 public enum UiAction
@@ -31,35 +31,20 @@ public enum UiAction
     /// <summary>跳到列表末行（End）。</summary>
     End,
 
-    /// <summary>切换焦点区（Tab）：两侧抽屉轮流（统计区 / 明细区 / 底栏）。</summary>
+    /// <summary>切换焦点区（Tab）：统计区 / 明细区 / 底栏轮流。</summary>
     FocusNext,
 
     /// <summary>反向切换焦点区（Shift+Tab）。</summary>
     FocusPrevious,
 
-    /// <summary>请求重新取当前页（F5）。</summary>
+    /// <summary>请求重新取当前页 / 当前配置 / 日志（F5）。</summary>
     Refresh,
 
     /// <summary>显示帮助（F1）。</summary>
     Help,
 
-    /// <summary>确认（Enter）：预览画面里是「提交决策」，任务列表里是「打开预览」。</summary>
+    /// <summary>确认（Enter）：打开配置 / 编辑当前字段 / 循环枚举值。</summary>
     Confirm,
-
-    /// <summary>选策略 1（全保留）。</summary>
-    Select1,
-
-    /// <summary>选策略 2（以 A 为准）。</summary>
-    Select2,
-
-    /// <summary>选策略 3（以 B 为准）。</summary>
-    Select3,
-
-    /// <summary>选策略 4（只同步新增）。</summary>
-    Select4,
-
-    /// <summary>选策略 5（不同步）。</summary>
-    Select5,
 
     /// <summary>确认层里的「是」（Y）。</summary>
     Yes,
@@ -67,43 +52,47 @@ public enum UiAction
     /// <summary>确认层里的「否」（N）。</summary>
     No,
 
-    /// <summary>打开冲突中心（C）。</summary>
-    OpenConflicts,
-
-    /// <summary>打开恢复中心（R）。</summary>
-    OpenRecovery,
-
-    /// <summary>打开日志（L）。</summary>
+    /// <summary>打开日志 / 完成项（L）。</summary>
     OpenLogs,
 
-    /// <summary>打开设置（S）。</summary>
-    OpenSettings,
+    /// <summary>在日志与完成项之间切换（C）。</summary>
+    ToggleCompleted,
+
+    /// <summary>打开配置详情（E）。</summary>
+    OpenConfig,
+
+    /// <summary>新建任务配置（N）。</summary>
+    NewTask,
+
+    /// <summary>保存配置（S）。</summary>
+    SaveConfig,
+
+    /// <summary>删除当前任务配置（D）。</summary>
+    DeleteTask,
 
     /// <summary>新增一条排除规则（A）。</summary>
     AddRule,
 
     /// <summary>删除选中的排除规则（Delete）。</summary>
     RemoveRule,
-    /// <summary>打开回收区（T）。</summary>
-    OpenRecycle,
 
-    /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
+    /// <summary>关闭帮助 / 取消当前层 / 返回上一层（Esc）。</summary>
     Escape,
 
-    /// <summary>退出（Alt+F4 / Esc 无层时）。</summary>
+    /// <summary>退出（Alt+F4 / 任务列表无层时按 Esc）。</summary>
     Quit,
 }
 
 /// <summary>窗口的三区 + 底栏（<c>docs/UI方案-自绘低内存.md</c> §5）。</summary>
 public enum UiRegion
 {
-    /// <summary>左侧「统计 + 明细报告」抽屉。</summary>
+    /// <summary>左侧「统计 / 概要」抽屉。</summary>
     Summary = 0,
 
-    /// <summary>右侧差异 / 任务明细列表（虚拟滚动，只渲染可见行）。</summary>
+    /// <summary>右侧列表（任务 / 配置字段 / 日志与完成项；虚拟滚动，只渲染可见行）。</summary>
     Detail = 1,
 
-    /// <summary>底部动作栏（1–5 选择、Enter 确认）。</summary>
+    /// <summary>底部动作栏（快捷键提示 + 状态 / 错误）。</summary>
     ActionBar = 2,
 }
 
@@ -114,7 +103,7 @@ public enum UiRegion
 /// <list type="number">
 /// <item>布局是「给定窗口尺寸算出每块矩形」的函数，本身可穷举测试（包括极小窗口、
 /// 高 DPI 放大后的窄窗口这些现实里会出事的边界）；</item>
-/// <item>画的时候只负责「按矩形画」，两件事分开以后 OpenGL/GDI 细节不会污染几何逻辑。</item>
+/// <item>画的时候只负责「按矩形画」，两件事分开以后 GDI 细节不会污染几何逻辑。</item>
 /// </list>
 ///
 /// 布局形状（与规范 §5 的 ASCII 图一致）：
@@ -122,12 +111,12 @@ public enum UiRegion
 /// ┌──────────────────────────────────────────────┐
 /// │ 标题栏（非客户区，不参与布局）                │
 /// ├────────────┬─────────────────────────────────┤
-/// │ 统计        │ 明细列表                         │
+/// │ 概要        │ 列表 / 配置字段 / 日志            │
 /// │ (抽屉)      │ （虚拟滚动）                     │
 /// │            ├─────────────────────────────────┤
-/// │            │ 选中项详情                       │
+/// │            │ 选中项详情 / 当前字段说明          │
 /// ├────────────┴─────────────────────────────────┤
-/// │ 底栏：动作 + 快捷键提示                        │
+/// │ 底栏：状态 + 快捷键提示                        │
 /// └──────────────────────────────────────────────┘
 /// </code>
 /// </summary>
@@ -214,8 +203,7 @@ public readonly record struct UiLayout(
 
         var bodyHeight = Math.Max(1, height - actionBar);
 
-        // 详情区（右下）高度：紧凑模式下压到 1/4，正常模式 1/3 ——
-        // 它显示选中项的两侧 mtime/size，三行文字就够。
+        // 详情区（右下）高度：紧凑模式下压到 1/4，正常模式 1/3。
         var infoHeight = Math.Clamp(
             (int)Math.Round(bodyHeight * (compact ? 0.25 : 0.32)),
             Math.Max(rowHeight * 3, 48),
@@ -274,26 +262,13 @@ public sealed class UiSelection
     /// <summary>选中项在全量里的绝对下标（-1 = 没选中）。</summary>
     public int AbsoluteIndex => SelectedIndex < 0 ? -1 : PageOffset + SelectedIndex;
 
-    /// <summary>下一次换页后该选**页尾**而不是页首。
-    ///
-    /// 用户按 ↑ 越过页边界想要的是「接着往上走一行」——
-    /// 上一页的页首在绝对值上可能离原来那行很远（例如一页 30 行），
-    /// 选上一页的页尾才是「正好接上」。窗口换完页后用 <see cref="LoadFollowing"/> 兑现它。
-    /// </summary>
+    /// <summary>下一次换页后该选**页尾**而不是页首。</summary>
     private bool _tail;
 
     /// <summary>最近一次越界的方向（-1 上翻 / +1 下翻 / 0 无）。</summary>
     private int _direction;
 
     /// <summary>用新取回的一页重置状态。</summary>
-    /// <param name="offset">这一页的起始下标。</param>
-    /// <param name="count">这一页的条目数。</param>
-    /// <param name="total">Host 侧总数。</param>
-    /// <param name="keepAbsolute">尽量保持的绝对下标（-1 = 选第一行）。</param>
-    /// <remarks>
-    /// 只清「要不要再换页」，**不清**「换到哪一头」：<c>_tail</c> 是
-    /// <see cref="LoadFollowing"/> 的输入，旧版连它一起清掉，导致换页接续永远选页首。
-    /// </remarks>
     public void Load(int offset, int count, int total, int keepAbsolute = -1)
     {
         PageOffset = Math.Max(0, offset);
@@ -317,10 +292,7 @@ public sealed class UiSelection
         }
     }
 
-    /// <summary>
-    /// 移动选中项。越过页边界时**不**自动换页，只把 <see cref="NeedsPageReload"/> 置真
-    /// （换页要发 IPC，那是窗口的事）。
-    /// </summary>
+    /// <summary>移动选中项；越过页边界时只置 <see cref="NeedsPageReload"/>。</summary>
     public void Move(int delta)
     {
         if (PageCount == 0)
@@ -375,12 +347,7 @@ public sealed class UiSelection
     /// <summary>清掉「需要换页」的标记（窗口换完页后调用）。</summary>
     public void ClearReloadRequest() => NeedsPageReload = false;
 
-    /// <summary>
-    /// 换完页后的收尾：按上一次越界方向选页首或页尾。
-    ///
-    /// 窗口拿到新一页后调 <see cref="Load"/> 再用这个方法对一下 ——
-    /// 「↓ 到底了」应该是下一页的第一行，「↑ 到头了」应该是上一页的最后一行。
-    /// </summary>
+    /// <summary>换完页后的收尾：按上一次越界方向选页首或页尾。</summary>
     public void LoadFollowing()
     {
         if (PageCount == 0)
@@ -412,8 +379,7 @@ public sealed class UiSelection
 /// <summary>
 /// 按键翻译：虚拟键码 → <see cref="UiAction"/>。
 ///
-/// 规范 §4/§5 要求「纯键盘可达」：↑↓ 移动、PgUp/PgDn、Tab 切区、1–5 选择、Enter 确认、Esc 退出。
-/// 选择与确认在 T4.3 才接（现在没有决策面），所以这里先把**导航面**完整钉住。
+/// 纯键盘可达：↑↓ 移动、PgUp/PgDn、Tab 切区、Enter 确认/编辑、Esc 返回、F1 帮助、F5 刷新。
 /// </summary>
 public static class UiKeyMap
 {
@@ -450,21 +416,6 @@ public static class UiKeyMap
     /// <summary>VK_RETURN</summary>
     public const int VkReturn = 0x0D;
 
-    /// <summary>字符 '1'</summary>
-    public const int Vk1 = 0x31;
-
-    /// <summary>字符 '2'</summary>
-    public const int Vk2 = 0x32;
-
-    /// <summary>字符 '3'</summary>
-    public const int Vk3 = 0x33;
-
-    /// <summary>字符 '4'</summary>
-    public const int Vk4 = 0x34;
-
-    /// <summary>字符 '5'</summary>
-    public const int Vk5 = 0x35;
-
     /// <summary>字符 'Y'</summary>
     public const int VkY = 0x59;
 
@@ -473,9 +424,6 @@ public static class UiKeyMap
 
     /// <summary>字符 'C'</summary>
     public const int VkC = 0x43;
-
-    /// <summary>字符 'R'</summary>
-    public const int VkR = 0x52;
 
     /// <summary>字符 'L'</summary>
     public const int VkL = 0x4C;
@@ -486,13 +434,17 @@ public static class UiKeyMap
     /// <summary>字符 'A'</summary>
     public const int VkA = 0x41;
 
+    /// <summary>字符 'E'</summary>
+    public const int VkE = 0x45;
+
+    /// <summary>字符 'D'</summary>
+    public const int VkD = 0x44;
+
     /// <summary>VK_DELETE</summary>
     public const int VkDelete = 0x2E;
 
     /// <summary>VK_BACK</summary>
     public const int VkBack = 0x08;
-    /// <summary>字符 'T'（回收区 Trash）</summary>
-    public const int VkT = 0x54;
 
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
@@ -509,27 +461,32 @@ public static class UiKeyMap
         VkF1 => UiAction.Help,
         VkF5 => UiAction.Refresh,
         VkReturn => UiAction.Confirm,
-        Vk1 => UiAction.Select1,
-        Vk2 => UiAction.Select2,
-        Vk3 => UiAction.Select3,
-        Vk4 => UiAction.Select4,
-        Vk5 => UiAction.Select5,
         VkY => UiAction.Yes,
-        VkN => UiAction.No,
-        VkC => UiAction.OpenConflicts,
-        VkR => UiAction.OpenRecovery,
+        VkN => UiAction.NewTask,
+        VkC => UiAction.ToggleCompleted,
         VkL => UiAction.OpenLogs,
-        VkS => UiAction.OpenSettings,
+        VkE => UiAction.OpenConfig,
+        VkS => UiAction.SaveConfig,
+        VkD => UiAction.DeleteTask,
         VkA => UiAction.AddRule,
         VkDelete => UiAction.RemoveRule,
-        VkT => UiAction.OpenRecycle,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };
 
     /// <summary>
-    /// 切区顺序：统计 → 明细 → 底栏 → 统计。反向则倒着走。
+    /// 二次确认层独占键盘时的翻译（Y 确认 / N 取消 / Esc 取消）。
+    /// 确认层与主画面共用同一批物理键，所以单独给一张小表，避免「N 在主画面是新建、在确认层是取消」的歧义。
     /// </summary>
+    /// <param name="virtualKey">虚拟键码。</param>
+    public static UiAction TranslateConfirm(int virtualKey) => virtualKey switch
+    {
+        VkY => UiAction.Yes,
+        VkN or VkEscape => UiAction.No,
+        _ => UiAction.None,
+    };
+
+    /// <summary>切区顺序：统计 → 明细 → 底栏 → 统计。反向则倒着走。</summary>
     public static UiRegion NextRegion(UiRegion current, bool backwards = false)
     {
         var order = new[] { UiRegion.Summary, UiRegion.Detail, UiRegion.ActionBar };

@@ -28,7 +28,8 @@ Windows 上的**低内存双目录双向同步工具**，支持本地盘、本�
 |---|---|
 | [产品定义与开发基线](docs/产品定义与开发基线-v2.md) | 产品定位、范围与用户体验约束（架构细节以 v3 为准） |
 | [PRD](docs/PRD.md) | 面向用户的功能需求和验收标准 |
-| [UI 方案](docs/UI方案-自绘低内存.md) | Win32（Windows 32-bit API，Windows 平台原生应用编程接口） + GDI（Graphics Device Interface，图形设备接口） 轻量 UI |
+| [UI 方案](docs/UI方案-自绘低内存.md) | Win32（Windows 32-bit API，Windows 平台原生应用编程接口） + GDI（Graphics Device Interface，图形设备接口） 轻量 UI（历史完整画面集） |
+| [UI 精简重构方案](docs/experiments/19-UI精简重构方案.md) | 精简后的 UI：只做任务配置 + 日志/完成项（取代旧画面范围） |
 | [旧技术方案索引](docs/技术方案.md) | 历史方案迁移说明，不再作为实现依据 |
 | [旧监控设计索引](docs/监控设计.md) | 监控方案迁移说明 |
 | [旧 USN 与内存方案索引](docs/优化方案-USN与内存.md) | USN（Update Sequence Number，更新序列号） 与内存方案迁移说明 |

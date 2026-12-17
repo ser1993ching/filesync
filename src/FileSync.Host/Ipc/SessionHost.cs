@@ -62,6 +62,7 @@ public sealed class SessionHost
 
     private readonly TaskSettingsService? _settings;
     private readonly RecycleCenterService? _recycle;
+    private readonly TaskConfigService? _configs;
 
     private readonly Action? _onShutdownRequested;
 
@@ -86,13 +87,17 @@ public sealed class SessionHost
     /// 回收区服务（查看 / 定位 / 还原用）。为 null 时相关命令一律回「不支持」，
     /// 而不是假装成功 —— 单测只需要列表功能时不必装配整套回收区能力。
     /// </param>
+    /// <param name="configs">
+    /// 任务配置服务（精简 UI 的配置读写用）。为 null 时相关命令一律回「不支持」。
+    /// </param>
     public SessionHost(
         PagedTaskQuery query,
         Action? onShutdownRequested = null,
         SyncRunManager? runs = null,
         TaskCenterService? centers = null,
         TaskSettingsService? settings = null,
-        RecycleCenterService? recycle = null)
+        RecycleCenterService? recycle = null,
+        TaskConfigService? configs = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -102,6 +107,7 @@ public sealed class SessionHost
         _centers = centers;
         _settings = settings;
         _recycle = recycle;
+        _configs = configs;
     }
 
     /// <summary>
@@ -454,6 +460,18 @@ public sealed class SessionHost
 
             case RestoreRecycleEntryRequest restore:
                 return (await RestoreRecycleAsync(restore, ct).ConfigureAwait(false), false);
+
+            case GetTaskConfigRequest getConfig:
+                return (GetTaskConfig(getConfig), false);
+
+            case SaveTaskConfigRequest saveConfig:
+                return (SaveTaskConfig(saveConfig), false);
+
+            case DeleteTaskRequest deleteTask:
+                return (DeleteTask(deleteTask), false);
+
+            case ListCompletedItemsRequest completed:
+                return (await ListCompletedItemsAsync(completed, ct).ConfigureAwait(false), false);
 
             case ShutdownRequest:
                 return (new ShutdownResponse(), true);
@@ -908,6 +926,100 @@ public sealed class SessionHost
         catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException)
         {
             return new RemoveExcludeRuleResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>读取一条任务的完整配置。</summary>
+    private IpcResponse GetTaskConfig(GetTaskConfigRequest request)
+    {
+        if (_configs is null)
+        {
+            return new GetTaskConfigResponse { Ok = false, Error = "Host 未装配任务配置服务，无法读取配置。" };
+        }
+
+        try
+        {
+            return new GetTaskConfigResponse { Config = _configs.Get(request.TaskId) };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException or UnauthorizedAccessException)
+        {
+            return new GetTaskConfigResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>新增或更新一条任务配置（写入前校验、写后回读）。</summary>
+    private IpcResponse SaveTaskConfig(SaveTaskConfigRequest request)
+    {
+        if (_configs is null)
+        {
+            return new SaveTaskConfigResponse { Ok = false, Error = "Host 未装配任务配置服务，无法保存配置。" };
+        }
+
+        try
+        {
+            var saved = _configs.Save(request.Config, out var created);
+
+            return new SaveTaskConfigResponse { Config = saved, Created = created };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            return new SaveTaskConfigResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>删除一条任务配置（只删配置，不删同步目录与状态数据）。</summary>
+    private IpcResponse DeleteTask(DeleteTaskRequest request)
+    {
+        if (_configs is null)
+        {
+            return new DeleteTaskResponse { Ok = false, Error = "Host 未装配任务配置服务，无法删除配置。" };
+        }
+
+        try
+        {
+            var message = _configs.Delete(request.TaskId);
+
+            return new DeleteTaskResponse { TaskId = request.TaskId, Message = message };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException or UnauthorizedAccessException)
+        {
+            return new DeleteTaskResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>列出最近完成的操作（只读 journal）。</summary>
+    private async ValueTask<IpcResponse> ListCompletedItemsAsync(ListCompletedItemsRequest request, CancellationToken ct)
+    {
+        if (_centers is null)
+        {
+            return new ListCompletedItemsResponse { Ok = false, Error = "Host 未装配中心服务，无法读取完成项。" };
+        }
+
+        try
+        {
+            var (items, total, truncated, note) = await _centers
+                .ListCompletedItemsAsync(request.TaskId, request.Limit, ct)
+                .ConfigureAwait(false);
+
+            return new ListCompletedItemsResponse
+            {
+                Items = items,
+                TotalCount = total,
+                Truncated = truncated,
+                Note = note,
+            };
+        }
+        catch (TaskConfigurationException ex)
+        {
+            return new ListCompletedItemsResponse { Ok = false, Error = ex.Message };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is TaskStoreException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return new ListCompletedItemsResponse { Ok = false, Error = $"读取完成项失败：{ex.Message}" };
         }
     }
 

@@ -1,29 +1,25 @@
 namespace FileSync.Ui;
 
-/// <summary>二次确认的种类。</summary>
+/// <summary>二次确认的种类（精简 UI 只保留两个会丢东西的动作）。</summary>
 public enum UiConfirmKind
 {
     /// <summary>没有待确认的事。</summary>
     None = 0,
 
-    /// <summary>提交首次同步的决策（预览 → 执行）。</summary>
-    Decision,
+    /// <summary>删除一条任务配置。</summary>
+    DeleteTask,
 
-    /// <summary>立即执行一次恢复（**写操作**）。</summary>
-    RunRecovery,
-
-    /// <summary>把一条回收区条目还原到正式路径（**写操作**）。</summary>
-    RestoreRecycle,
+    /// <summary>放弃配置页里未保存的修改并返回任务列表。</summary>
+    DiscardChanges,
 }
 
 /// <summary>
-/// 二次确认浮层的状态（**共用一份**：预览决策与立即恢复都要它）。
+/// 二次确认浮层的状态。
 ///
 /// ### 为什么单独拎出来
 ///
-/// 规范 §5 要求「破坏性操作要二次确认，确认层独占键盘」。
-/// T4.3 有决策确认，T4.4 又多一个「立即恢复」—— 两处各写一份，
-/// 迟早会出现「一处按 Y 生效、另一处按 Y 没反应」的不一致。
+/// 「破坏性操作要二次确认，确认层独占键盘」。
+/// 精简后仍有两处需要：删除任务配置、放弃未保存的配置修改。
 ///
 /// ### 语义
 ///

@@ -29,8 +29,10 @@ public static class IpcProtocol
     /// 所以旧 UI 连新 Host 仍然能用（只是用不了新功能）。
     /// v3：新增回收区命令（<c>ListRecycle</c> / <c>GetRecycleEntry</c> / <c>RestoreRecycleEntry</c>）。
     /// 同样是**只加不改**：v1/v2 的命令与字段一个没动。
+    /// v4：新增精简 UI 的配置读写与完成项命令（<c>GetTaskConfig</c> / <c>SaveTaskConfig</c> /
+    /// <c>DeleteTask</c> / <c>ListCompletedItems</c>）。同样是只加不改。
     /// </remarks>
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 4;
 
     /// <summary>序列化选项（单行、不缩进）。</summary>
     public static readonly JsonSerializerOptions Options = new()
@@ -103,6 +105,9 @@ public sealed record IpcRequestEnvelope
 
     /// <summary>还原目标（回收区还原用；相对该侧同步 root）。</summary>
     public string? TargetPath { get; init; }
+
+    /// <summary>完整任务配置（<c>SaveTaskConfig</c> 用）。</summary>
+    public TaskConfig? Config { get; init; }
 
     /// <summary>
     /// 转成具体请求。
@@ -488,6 +493,52 @@ public sealed record IpcRequestEnvelope
                     TargetPath = TargetPath,
                 };
 
+            case "GetTaskConfig":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "GetTaskConfig 需要 taskId。";
+                    return null;
+                }
+
+                return new GetTaskConfigRequest { TaskId = TaskId };
+
+            case "SaveTaskConfig":
+                if (Config is null)
+                {
+                    error = "SaveTaskConfig 需要 config。";
+                    return null;
+                }
+
+                return new SaveTaskConfigRequest { Config = Config };
+
+            case "DeleteTask":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "DeleteTask 需要 taskId。";
+                    return null;
+                }
+
+                return new DeleteTaskRequest { TaskId = TaskId };
+
+            case "ListCompletedItems":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "ListCompletedItems 需要 taskId。";
+                    return null;
+                }
+
+                if (Limit is { } completedLimit && completedLimit <= 0)
+                {
+                    error = $"limit 必须为正整数（收到 {completedLimit}）。";
+                    return null;
+                }
+
+                return new ListCompletedItemsRequest
+                {
+                    TaskId = TaskId,
+                    Limit = Limit ?? 100,
+                };
+
             default:
                 // 不认识的 kind 是**可读的应答**而不是断连接 / 抛异常：
                 // 断连接会让 UI 无法区分「Host 死了」和「这个版本不认识这条命令」，
@@ -495,6 +546,8 @@ public sealed record IpcRequestEnvelope
                 error = $"不认识请求类型 '{Kind}'。"
                     + "支持：ListTasks / GetTaskStatus / StartPreview / GetRunProgress / GetPreviewPage / StartSync / "
                     + "ListConflicts / GetRecovery / RunRecovery / ListLogs / GetLogTail / "
+                    + "GetTaskConfig / SaveTaskConfig / DeleteTask / ListCompletedItems / "
+                    + "GetTaskSettings / AddExcludeRule / RemoveExcludeRule / "
                     + "ListRecycle / GetRecycleEntry / RestoreRecycleEntry / Shutdown。";
                 return null;
         }
@@ -632,6 +685,27 @@ public sealed record IpcRequestEnvelope
                 Side = restore.Side,
                 RecyclePath = restore.RecyclePath,
                 TargetPath = restore.TargetPath,
+            },
+            GetTaskConfigRequest getConfig => new IpcRequestEnvelope
+            {
+                Kind = getConfig.Kind,
+                TaskId = getConfig.TaskId,
+            },
+            SaveTaskConfigRequest saveConfig => new IpcRequestEnvelope
+            {
+                Kind = saveConfig.Kind,
+                Config = saveConfig.Config,
+            },
+            DeleteTaskRequest deleteTask => new IpcRequestEnvelope
+            {
+                Kind = deleteTask.Kind,
+                TaskId = deleteTask.TaskId,
+            },
+            ListCompletedItemsRequest completed => new IpcRequestEnvelope
+            {
+                Kind = completed.Kind,
+                TaskId = completed.TaskId,
+                Limit = completed.Limit,
             },
             _ => new IpcRequestEnvelope { Kind = request.Kind },
         };
