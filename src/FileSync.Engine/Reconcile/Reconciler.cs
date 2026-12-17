@@ -18,6 +18,15 @@ public sealed record ReconcileOptions
     /// 任一端区分大小写 → 区分大小写；否则不区分）。
     /// </summary>
     public StringComparison NameComparison { get; init; } = StringComparison.OrdinalIgnoreCase;
+
+    /// <summary>
+    /// 排除规则（T4.5）。
+    ///
+    /// 命中的路径**在判定表里不存在**：不产生任何动作、不动 Base、不产生删除结论。
+    /// 命中的路径会以 <see cref="PathDecision.Excluded"/> = true 的形式**如实报出来**，
+    /// 让预览能把它们列成「排除项」（不能静默消失）。
+    /// </summary>
+    public ExcludeRuleSet Excludes { get; init; } = ExcludeRuleSet.Empty;
 }
 
 /// <summary>
@@ -49,17 +58,28 @@ public sealed record PathDecision
 
     /// <summary>是否可以产生删除动作（必须两侧观察都完整）。</summary>
     public bool CanDelete =>
-        !Result.IsUnknown
+        !Excluded
+        && !Result.IsUnknown
         && Result.IsDestructive
         && AConfidence == ObservationConfidence.Complete
         && BConfidence == ObservationConfidence.Complete;
 
     /// <summary>是否需要执行动作。</summary>
     public bool RequiresAction =>
-        Result.Decision is not SyncDecision.NoAction and not SyncDecision.Unknown;
+        !Excluded
+        && Result.Decision is not SyncDecision.NoAction and not SyncDecision.Unknown;
 
     /// <summary>是否必须停下来人工处理。</summary>
-    public bool NeedsAttention => Result.IsUnknown || Result.RequiresConflictCopy;
+    public bool NeedsAttention => !Excluded && (Result.IsUnknown || Result.RequiresConflictCopy);
+
+    /// <summary>
+    /// 该路径是否被**排除规则**排除（T4.5）。
+    ///
+    /// 为 true 时：它相当于在三方判定里**不存在** ——
+    /// 不产生任何动作、不动 Base、**绝不产生删除结论**。
+    /// 它的存在只是为了能被如实报出来（预览里的「排除项」分类）。
+    /// </summary>
+    public bool Excluded { get; init; }
 }
 
 /// <summary>
@@ -199,6 +219,33 @@ public sealed class Reconciler
             var baseModel = BuildBaseEntry(baseEntry);
             var aObservation = BuildObservation(aEntry, aConfidence);
             var bObservation = BuildObservation(bEntry, bConfidence);
+
+            // ★ 排除规则（T4.5）：命中的路径**在判定表里不存在**。
+            //
+            // 放在这里（三路都已消费、判定之前）有三个后果，全部是想要的：
+            // ① 不产生任何动作（复制/删除/冲突都没有）；
+            // ② Base 里的那条记录**原样保留**（排除不改基线）；
+            // ③ **绝不可能**因为「加了排除规则」而多出一条删除结论
+            //    （被排除的路径压根不进判定，判定器看不到它）。
+            //
+            // 注意它仍然要被**如实报出来**（Excluded = true），
+            // 否则用户会以为「这些文件不存在」而不是「这些我跳过了」。
+            if (_options.Excludes.Matches(path))
+            {
+                yield return new PathDecision
+                {
+                    Path = path,
+                    Result = Unknown("路径被排除规则排除（两侧都不看它，不产生任何动作）"),
+                    AConfidence = aConfidence,
+                    BConfidence = bConfidence,
+                    A = aObservation,
+                    B = bObservation,
+                    Base = baseModel,
+                    Excluded = true,
+                };
+
+                continue;
+            }
 
             // 类型冲突必须隔离整个子树；后代即使单侧可见，也不能独立触发写入。
             if (blockedSubtreeRoot is { } blockedRoot && IsSameOrUnder(path, blockedRoot, _options.NameComparison))

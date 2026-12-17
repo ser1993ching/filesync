@@ -91,22 +91,41 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
-    public void 排除规则未实现_返回2_并说明尚未实现()
+    public void 排除规则_写法合法_存得进去_T4_5起规则真的生效()
     {
         var result = Run(
             "task", "add",
             "--name", "带排除",
             "--root-a", _rootA,
             "--root-b", _rootB,
-            "--exclude", "node_modules");
+            "--exclude", "node_modules/",
+            "--exclude", "*.tmp");
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+
+        // 规则要真的落进任务清单（不再是「存了但不生效」）。
+        var list = Run("--json", "task", "list");
+
+        Assert.Contains("node_modules/", list.Output, StringComparison.Ordinal);
+        Assert.Contains("*.tmp", list.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 排除规则_写法非法_返回2_且不建任务()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "带排除",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--exclude", "../escape");
 
         Assert.Equal(ExitCodes.UsageError, result.Code);
-        Assert.Contains("T4.5", result.Error, StringComparison.Ordinal);
         Assert.Contains("排除规则", result.Error, StringComparison.Ordinal);
 
-        // 更要紧的：不能真把这条规则存下来（存了不生效 = 数据事故级坑）。
+        // 写错的规则不能落盘（用户会以为排掉了）。
         var list = Run("--json", "task", "list");
-        Assert.DoesNotContain("node_modules", list.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("escape", list.Output, StringComparison.Ordinal);
     }
 
     [Fact]

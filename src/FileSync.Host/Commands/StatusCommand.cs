@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using FileSync.Abstractions.Paths;
 using FileSync.Engine.State;
 
 namespace FileSync.Host.Commands;
@@ -32,14 +33,15 @@ public static class StatusCommand
             return load;
         }
 
-        // 配置里有尚未实现的字段（exclude）时拒绝运行，避免「以为排掉了、实际没排」。
-        if (definition.Exclude.Count > 0)
+        // 排除规则（T4.5）已实现：不再拒绝带规则的任务，而是在输出里**如实列出来** ——
+        // 用户要能看见「哪些路径被排除了」。
+        if (definition.Exclude.Count > 0 && !ExcludeRuleSet.TryValidateAll(definition.Exclude, out var excludeError))
         {
             return CommandOutput.Fail(
                 context,
                 "status",
                 ExitCodes.ConfigurationInvalid,
-                "该任务配置了排除规则，但排除规则过滤尚未实现（见任务计划 T4.5）。");
+                $"该任务的排除规则写法不合法：{excludeError}");
         }
 
         // 周期对账配置（T2.6）：与 sync 同一套判定。status 不能跑整体配置校验
@@ -100,6 +102,9 @@ public static class StatusCommand
                 ["b"] = definition.DeleteModeB.ToString(),
             },
             ["acknowledgeUnrecoverableDeletes"] = definition.AcknowledgeUnrecoverableDeletes,
+
+            // 排除规则（T4.5）：如实列出（用户要能看见「哪些路径被排除了」）。
+            ["exclude"] = JsonEnvelope.ToArray(definition.Exclude),
             ["stateRoots"] = new JsonObject
             {
                 ["a"] = definition.StateRootA,
@@ -159,6 +164,7 @@ public static class StatusCommand
                 $"  方向 {definition.Direction}，冲突策略 {definition.ConflictPolicy}",
                 $"  A: {definition.RootA}",
                 $"  B: {definition.RootB}",
+                .. DescribeExcludeLines(definition),
                 $"  基线：{(baseExists ? $"{baseEntryCount} 条" : "尚未建立")}",
                 $"  计划文件：{planFileCount} 个",
                 $"  连续失败台账：{failureCount} 条",
@@ -175,6 +181,29 @@ public static class StatusCommand
     /// 三种情形分开说：①这一侧没配数据目录（不可用）；②配了但还没跑过（没有 journal）；
     /// ③有 journal（给大小 + 怎么压这一份）。只说「0.0 KB」会把①②糊成③。
     /// </remarks>
+    /// <summary>
+    /// 排除规则的文本展示（T4.5）：一行一条。
+    ///
+    /// 为什么要展示：排除是「用户主动不看的东西」，
+    /// 看不见就等于「以为排掉了、实际没排」。
+    /// </summary>
+    private static List<string> DescribeExcludeLines(TaskDefinition definition)
+    {
+        if (definition.Exclude.Count == 0)
+        {
+            return [];
+        }
+
+        var lines = new List<string> { $"  排除规则（{definition.Exclude.Count} 条，被排除的路径在判定表里不存在）：" };
+
+        foreach (var rule in definition.Exclude)
+        {
+            lines.Add($"    {rule}");
+        }
+
+        return lines;
+    }
+
     private static List<string> DescribeJournalLines(TaskDefinition definition, long? journalBytesA, long? journalBytesB)
     {
         string Line(string side, string? stateRoot, long? bytes)

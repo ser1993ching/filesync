@@ -1,0 +1,356 @@
+namespace FileSync.Abstractions.Paths;
+
+/// <summary>
+/// 一条排除规则（T4.5）。
+///
+/// ### 语法（刻意最小）
+///
+/// <list type="bullet">
+/// <item><c>*</c>：一段里的任意多个字符（不跨 <c>/</c>）；</item>
+/// <item><c>?</c>：一段里的恰好一个字符；</item>
+/// <item><c>**</c>：**整段**的 <c>*</c>，跨任意层目录（含 0 层）；</item>
+/// <item>末尾 <c>/</c>：目录前缀 —— 匹配该目录本身及其下所有内容。</item>
+/// </list>
+///
+/// **不做**正则、不做取反（<c>!</c>）、不做嵌套规则文件、不做大小写敏感开关。
+/// 理由：规则是「用户以为排掉了什么」与「实际排掉了什么」之间的契约 ——
+/// 语义越复杂，误读的概率越高，而误读的后果是**静默漏同步或静默多删**。
+///
+/// ### 匹配的是**相对路径**
+///
+/// 路径侧一律走 <see cref="RelativePath"/>（分段、大小写规则都由它统一），
+/// 不自己拼字符串比较。
+/// </summary>
+public sealed record ExcludeRule
+{
+    /// <summary>原始写法（用于回显与去重）。</summary>
+    public required string Pattern { get; init; }
+
+    /// <summary>是否是目录前缀规则（写法以 <c>/</c> 结尾）。</summary>
+    public required bool IsDirectoryPrefix { get; init; }
+
+    /// <summary>按 <c>/</c> 分段后的模式段。</summary>
+    public required IReadOnlyList<string> Segments { get; init; }
+}
+
+/// <summary>
+/// 一组排除规则（按任务配置，随任务走）。
+///
+/// ### ★ 最重要的一条语义：排除 ≡ 在判定表里不存在
+///
+/// 排除一个路径，意味着**两侧都不看它**：
+/// <list type="number">
+/// <item>它不会产生复制、删除、冲突等任何动作；</item>
+/// <item>它在 <b>Base 里已存在的记录原样保留</b>（排除不改基线）；</item>
+/// <item>因此**绝不可能**因为「加了排除规则」而多产生一条删除结论。</item>
+/// </list>
+///
+/// 换句话说：把某个路径排除掉，等价于这个路径在 A、B、Base 三方判定里**都不存在**。
+/// 如果实现成「看到了但决定不管」，就会出现「A 侧被排除了 → B 侧那个文件被判为该删」的
+/// 灾难 —— 排除规则绝不能变成删除规则。
+/// </summary>
+public sealed class ExcludeRuleSet
+{
+    /// <summary>空规则集（没有规则时用它，匹配恒为 false）。</summary>
+    public static readonly ExcludeRuleSet Empty = new([], StringComparison.OrdinalIgnoreCase);
+
+    private readonly ExcludeRule[] _rules;
+
+    /// <summary>
+    /// 构造规则集。
+    /// </summary>
+    /// <param name="patterns">规则写法（原始文本）。非法写法会被跳过（构造期不抛）。</param>
+    /// <param name="comparison">
+    /// 路径比较规则。默认与「不区分大小写」一致；
+    /// 生产代码应传入**任务自己的**比较规则（任一端区分大小写 → 区分），
+    /// 与扫描、判定、基线保持同一条规则。
+    /// </param>
+    public ExcludeRuleSet(IEnumerable<string> patterns, StringComparison comparison = StringComparison.OrdinalIgnoreCase)
+    {
+        ArgumentNullException.ThrowIfNull(patterns);
+
+        var rules = new List<ExcludeRule>();
+
+        foreach (var pattern in patterns)
+        {
+            if (TryParse(pattern, out var rule, out _))
+            {
+                rules.Add(rule);
+            }
+        }
+
+        _rules = [.. rules];
+        Comparison = comparison;
+    }
+
+    /// <summary>路径比较规则。</summary>
+    public StringComparison Comparison { get; }
+
+    /// <summary>规则条数。</summary>
+    public int Count => _rules.Length;
+
+    /// <summary>是否没有规则。</summary>
+    public bool IsEmpty => _rules.Length == 0;
+
+    /// <summary>规则列表（只读）。</summary>
+    public IReadOnlyList<ExcludeRule> Rules => _rules;
+
+    /// <summary>
+    /// 判断一个相对路径是否被排除。
+    /// </summary>
+    /// <param name="path">相对路径（路径侧一律走 <see cref="RelativePath"/>）。</param>
+    public bool Matches(RelativePath path)
+    {
+        if (_rules.Length == 0 || path.IsRoot)
+        {
+            return false;
+        }
+
+        var segments = path.Segments;
+
+        foreach (var rule in _rules)
+        {
+            var matched = rule.IsDirectoryPrefix
+                ? MatchPrefix(rule.Segments, segments, Comparison)
+                : MatchSegments(rule.Segments, 0, segments, 0, Comparison);
+
+            if (matched)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 校验一组规则写法（全部合法才返回 true）。
+    /// </summary>
+    /// <param name="patterns">规则写法。</param>
+    /// <param name="error">第一条错误（可读，直接给用户看）。</param>
+    public static bool TryValidateAll(IEnumerable<string> patterns, out string? error)
+    {
+        ArgumentNullException.ThrowIfNull(patterns);
+
+        foreach (var pattern in patterns)
+        {
+            if (!TryParse(pattern, out _, out var reason))
+            {
+                error = reason;
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
+
+    /// <summary>
+    /// 解析一条规则。
+    /// </summary>
+    /// <param name="pattern">原始写法。</param>
+    /// <param name="rule">解析结果。</param>
+    /// <param name="error">不可读的原因（合法时为 null）。</param>
+    public static bool TryParse(string? pattern, out ExcludeRule rule, out string? error)
+    {
+        rule = null!;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            error = "排除规则不能为空。";
+            return false;
+        }
+
+        var text = pattern.Trim();
+
+        if (text.Contains('\\', StringComparison.Ordinal))
+        {
+            error = $"排除规则只能用 '/' 作分隔符：{pattern}";
+            return false;
+        }
+
+        if (text.StartsWith('/'))
+        {
+            error = $"排除规则必须是相对路径（不能以 '/' 开头）：{pattern}";
+            return false;
+        }
+
+        if (text.Length >= 2 && text[1] == ':')
+        {
+            error = $"排除规则必须是相对路径（不能带盘符）：{pattern}";
+            return false;
+        }
+
+        var isDirectory = text.EndsWith('/');
+        var body = isDirectory ? text[..^1] : text;
+
+        if (body.Length == 0)
+        {
+            error = $"排除规则不能只有目录前缀：{pattern}";
+            return false;
+        }
+
+        var segments = body.Split('/');
+
+        foreach (var segment in segments)
+        {
+            if (segment.Length == 0)
+            {
+                error = $"排除规则里有空段（'//'）：{pattern}";
+                return false;
+            }
+
+            if (segment is "." or "..")
+            {
+                error = $"排除规则不能含 '.' 或 '..' 段：{pattern}";
+                return false;
+            }
+        }
+
+        rule = new ExcludeRule
+        {
+            Pattern = text,
+            IsDirectoryPrefix = isDirectory,
+            Segments = segments,
+        };
+
+        return true;
+    }
+
+    /// <summary>
+    /// 逐段匹配（模式段数必须与路径段数一致，<c>**</c> 可跨任意层）。
+    /// </summary>
+    private static bool MatchSegments(
+        IReadOnlyList<string> pattern,
+        int patternIndex,
+        IReadOnlyList<string> path,
+        int pathIndex,
+        StringComparison comparison)
+    {
+        while (patternIndex < pattern.Count)
+        {
+            var segment = pattern[patternIndex];
+
+            if (segment == "**")
+            {
+                // '**' 匹配 0..n 段：逐个尝试跳过多少段。
+                for (var skip = pathIndex; skip <= path.Count; skip++)
+                {
+                    if (MatchSegments(pattern, patternIndex + 1, path, skip, comparison))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (pathIndex >= path.Count)
+            {
+                return false;
+            }
+
+            if (!MatchSegment(segment, path[pathIndex], comparison))
+            {
+                return false;
+            }
+
+            patternIndex++;
+            pathIndex++;
+        }
+
+        return pathIndex == path.Count;
+    }
+
+    /// <summary>
+    /// 前缀式匹配（目录规则）：模式是路径的前缀，路径可以更长。
+    /// </summary>
+    private static bool MatchPrefix(
+        IReadOnlyList<string> pattern,
+        IReadOnlyList<string> path,
+        StringComparison comparison)
+    {
+        var patternIndex = 0;
+        var pathIndex = 0;
+
+        while (patternIndex < pattern.Count)
+        {
+            var segment = pattern[patternIndex];
+
+            if (segment == "**")
+            {
+                // 前缀模式下 '**' 吃掉剩下的全部。
+                return true;
+            }
+
+            if (pathIndex >= path.Count)
+            {
+                return false;
+            }
+
+            if (!MatchSegment(segment, path[pathIndex], comparison))
+            {
+                return false;
+            }
+
+            patternIndex++;
+            pathIndex++;
+        }
+
+        // 模式全部匹配完：路径可能更长（那就是「该目录下的内容」）—— 成立。
+        return true;
+    }
+
+    /// <summary>
+    /// 单段通配符匹配：<c>*</c> 任意多字符、<c>?</c> 恰好一个字符。
+    /// </summary>
+    /// <remarks>
+    /// 回溯实现：遇到不匹配就回退到最近的一个 <c>*</c>，让它多吞一个字符。
+    /// 单段最长也就是一个文件名的长度，回溯代价可以忽略。
+    /// </remarks>
+    private static bool MatchSegment(string pattern, string text, StringComparison comparison)
+    {
+        var patternIndex = 0;
+        var textIndex = 0;
+        var starIndex = -1;
+        var starMatch = 0;
+
+        while (textIndex < text.Length)
+        {
+            if (patternIndex < pattern.Length
+                && (pattern[patternIndex] == '?'
+                    || string.Compare(pattern, patternIndex, text, textIndex, 1, comparison) == 0))
+            {
+                patternIndex++;
+                textIndex++;
+                continue;
+            }
+
+            if (patternIndex < pattern.Length && pattern[patternIndex] == '*')
+            {
+                starIndex = patternIndex;
+                starMatch = textIndex;
+                patternIndex++;
+                continue;
+            }
+
+            if (starIndex >= 0)
+            {
+                patternIndex = starIndex + 1;
+                starMatch++;
+                textIndex = starMatch;
+                continue;
+            }
+
+            return false;
+        }
+
+        while (patternIndex < pattern.Length && pattern[patternIndex] == '*')
+        {
+            patternIndex++;
+        }
+
+        return patternIndex == pattern.Length;
+    }
+}

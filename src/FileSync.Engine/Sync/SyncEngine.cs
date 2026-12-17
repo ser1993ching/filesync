@@ -822,7 +822,8 @@ public sealed class SyncEngine
         // 不完整扫描：仍然生成计划（用户要看到「有哪些能做的」），但绝不产生删除。
         // 判定器本身已经保证「未知不产生删除」（CanDelete 要求两侧 Complete），
         // 这里不需要额外过滤，只需把可信度如实带进计划。
-        var reconciler = new Reconciler(_options.Reconcile);
+        // 判定器带上任务的排除规则（T4.5）：命中的路径在判定表里不存在。
+        var reconciler = new Reconciler(_options.Reconcile with { Excludes = task.Excludes });
 
         // 连续永久失败已达阈值的路径：不再进计划（WORKLOG §21.3 遗留债）。
         var suppressed = LoadSuppressedKeys();

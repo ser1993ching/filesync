@@ -58,6 +58,7 @@ internal sealed class Win32Window : IDisposable
     private const uint WM_DESTROY = 0x0002;
     private const uint WM_SIZE = 0x0005;
     private const uint WM_KEYDOWN = 0x0100;
+    private const uint WM_CHAR = 0x0102;
     private const uint WM_ERASEBKGND = 0x0014;
     private const uint WM_GETMINMAXINFO = 0x0024;
     private const uint WM_VSCROLL = 0x0115;
@@ -134,6 +135,12 @@ internal sealed class Win32Window : IDisposable
     /// <summary>冲突中心 / 恢复中心 / 日志的状态（T4.4）。</summary>
     private readonly UiCenterView _centers = new();
 
+    /// <summary>设置页的状态（T4.5）。</summary>
+    private readonly UiSettingsView _settings = new();
+
+    /// <summary>单行文本输入（设置页新增排除规则用，T4.5）。</summary>
+    private readonly UiTextInput _input = new();
+
     /// <summary>二次确认状态（预览决策与立即恢复共用一份）。</summary>
     private readonly UiConfirm _confirm = new();
 
@@ -171,6 +178,9 @@ internal sealed class Win32Window : IDisposable
 
     /// <summary>二次确认状态（测试与诊断用）。</summary>
     public UiConfirm Confirm => _confirm;
+
+    /// <summary>设置页状态（测试与诊断用）。</summary>
+    public UiSettingsView Settings => _settings;
 
     public void Dispose()
     {
@@ -271,6 +281,10 @@ internal sealed class Win32Window : IDisposable
 
             case WM_KEYDOWN:
                 OnKeyDown(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_CHAR:
+                OnChar(wParam);
                 return IntPtr.Zero;
 
             case WM_LBUTTONDOWN:
@@ -402,6 +416,10 @@ internal sealed class Win32Window : IDisposable
                 HandleLogKey(hwnd, action);
                 break;
 
+            case UiScreen.Settings:
+                HandleSettingsKey(hwnd, action);
+                break;
+
             default:
                 break;
         }
@@ -417,7 +435,39 @@ internal sealed class Win32Window : IDisposable
             return _run.Screen;
         }
 
-        return _centers.Screen;
+        if (_centers.Screen != UiScreen.TaskList)
+        {
+            return _centers.Screen;
+        }
+
+        return _settings.Screen;
+    }
+
+    /// <summary>
+    /// 字符输入（T4.5 设置页）。
+    ///
+    /// 只在**输入态**吃字符；其余时候一律丢弃（窗口其它地方没有文本框）。
+    /// Backspace 走这里（0x08 是控制字符，WM_KEYDOWN 那边不处理）。
+    /// </summary>
+    private void OnChar(IntPtr wParam)
+    {
+        if (!_input.Active)
+        {
+            return;
+        }
+
+        var ch = (char)(wParam.ToInt64() & 0xFFFF);
+
+        if (ch == UiKeyMap.VkBack)
+        {
+            _input.Backspace();
+        }
+        else
+        {
+            _input.Append(ch);
+        }
+
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
     }
 
     /// <summary>任务列表画面的按键。</summary>
@@ -482,6 +532,10 @@ internal sealed class Win32Window : IDisposable
 
             case UiAction.OpenLogs:
                 OpenLogView();
+                break;
+
+            case UiAction.OpenSettings:
+                OpenSettings();
                 break;
 
             case UiAction.Escape:
@@ -734,6 +788,173 @@ internal sealed class Win32Window : IDisposable
             default:
                 return;
         }
+    }
+
+    /// <summary>设置页的按键（T4.5）。</summary>
+    private void HandleSettingsKey(IntPtr hwnd, UiAction action)
+    {
+        // 输入态独占键盘：只有 Enter（提交）、Esc（取消）有效（Backspace 走 WM_CHAR 分支）。
+        if (_input.Active)
+        {
+            switch (action)
+            {
+                case UiAction.Confirm:
+                    SubmitNewRule();
+                    break;
+
+                case UiAction.Escape:
+                    _input.Close();
+                    _settings.CancelAdd();
+                    break;
+
+                default:
+                    break;
+            }
+
+            return;
+        }
+
+        switch (action)
+        {
+            case UiAction.MoveDown:
+                _settings.MoveSelection(1);
+                break;
+
+            case UiAction.MoveUp:
+                _settings.MoveSelection(-1);
+                break;
+
+            case UiAction.AddRule:
+                _settings.BeginAdd();
+                _input.Open();
+                break;
+
+            case UiAction.RemoveRule:
+                RemoveSelectedRule();
+                break;
+
+            case UiAction.Confirm:
+                // Enter：重新取一次设置（刷新）。
+                LoadSettings();
+                break;
+
+            case UiAction.Refresh:
+                LoadSettings();
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                _settings.BackToTasks();
+                break;
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>打开设置页。</summary>
+    private void OpenSettings()
+    {
+        var selected = _selection.SelectedIndex;
+
+        if (selected < 0 || selected >= _page.Items.Count)
+        {
+            _run.Notify("先选中一个任务再按 S。");
+            return;
+        }
+
+        var task = _page.Items[selected];
+
+        _settings.Open(task.TaskId, task.Name);
+        LoadSettings();
+    }
+
+    /// <summary>取设置（只读）。</summary>
+    private void LoadSettings()
+    {
+        if (_settings.TaskId is null)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<GetTaskSettingsResponse>(
+            new GetTaskSettingsRequest { TaskId = _settings.TaskId },
+            _pipeName);
+
+        if (response?.Settings is null)
+        {
+            _settings.Fail(error ?? "取不到任务设置。");
+            return;
+        }
+
+        _settings.ApplySettings(response.Settings);
+    }
+
+    /// <summary>提交新规则（写入走 Host 校验）。</summary>
+    private void SubmitNewRule()
+    {
+        var pattern = _input.Text.Trim();
+
+        _input.Close();
+
+        if (pattern.Length == 0)
+        {
+            _settings.CancelAdd();
+            _settings.Fail("规则不能为空。");
+            return;
+        }
+
+        if (_settings.TaskId is null)
+        {
+            _settings.CancelAdd();
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<AddExcludeRuleResponse>(
+            new AddExcludeRuleRequest { TaskId = _settings.TaskId, Pattern = pattern },
+            _pipeName);
+
+        if (response?.Settings is null)
+        {
+            _settings.Fail(error ?? "Host 拒绝了这条规则。");
+            return;
+        }
+
+        _settings.ApplySettings(response.Settings);
+        _settings.Notify($"已新增排除规则：{pattern}（下次同步生效；被排除的路径不参与判定，也不会产生删除）。");
+    }
+
+    /// <summary>删除选中的规则（写入走 Host）。</summary>
+    private void RemoveSelectedRule()
+    {
+        var pattern = _settings.SelectedPattern();
+
+        if (pattern is null)
+        {
+            _settings.Notify("没有选中的规则。");
+            return;
+        }
+
+        if (_settings.TaskId is null)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<RemoveExcludeRuleResponse>(
+            new RemoveExcludeRuleRequest { TaskId = _settings.TaskId, Pattern = pattern },
+            _pipeName);
+
+        if (response?.Settings is null)
+        {
+            _settings.Fail(error ?? "Host 拒绝了删除请求。");
+            return;
+        }
+
+        _settings.ApplySettings(response.Settings);
+        _settings.Notify($"已删除排除规则：{pattern}（下次同步生效；被排除过的文件会按正常三方判定回来）。");
     }
 
     /// <summary>二次确认被接受（Y）：按种类分别执行。</summary>
@@ -1374,6 +1595,12 @@ internal sealed class Win32Window : IDisposable
                     DrawCenterActionBar(dc, _centers.Status, _centers.Problem);
                     break;
 
+                case UiScreen.Settings:
+                    DrawSettingsSummary(dc);
+                    DrawSettingsRules(dc);
+                    DrawSettingsActionBar(dc);
+                    break;
+
                 default:
                     DrawSummary(dc);
                     DrawDetail(dc);
@@ -1407,6 +1634,7 @@ internal sealed class Win32Window : IDisposable
             UiScreen.ConflictCenter => $"FileSync — 冲突中心  {_centers.TaskName}",
             UiScreen.RecoveryCenter => $"FileSync — 恢复中心  {_centers.TaskName}",
             UiScreen.LogView => $"FileSync — 日志  {_centers.TaskName}",
+            UiScreen.Settings => $"FileSync — 设置  {_settings.TaskName}",
             _ => _page.Available
                 ? $"FileSync — 任务列表  {_page.RangeText}"
                 : "FileSync — 任务列表",
@@ -1704,7 +1932,7 @@ internal sealed class Win32Window : IDisposable
 
         // 与规范 §5 的底栏一致：动作 + 快捷键提示。真正的决策面（1–5 + Enter）在 T4.3 接，
         // 这里先把「底栏存在、键盘有提示」这件事画出来，不假装能点。
-        var shortcuts = "↑↓ 移动    PgUp/PgDn 翻页    Enter 预览    C 冲突    R 恢复    L 日志    F5 刷新    F1 帮助    Esc 退出";
+        var shortcuts = "↑↓ 移动    PgUp/PgDn 翻页    Enter 预览    C 冲突    R 恢复    L 日志    S 设置    F5 刷新    F1 帮助    Esc 退出";
 
         DrawTextBlock(
             dc,
@@ -2626,6 +2854,216 @@ internal sealed class Win32Window : IDisposable
         }
     }
 
+    /// <summary>设置页的左栏：任务设置（只读）。</summary>
+    private void DrawSettingsSummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "任务设置",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += line + 4;
+
+        var settings = _settings.Settings;
+
+        if (settings is null)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line * 3 },
+                _settings.Problem ?? _settings.Status ?? "正在取设置…",
+                _settings.Problem is null ? ColorMuted : ColorWarning,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+            return;
+        }
+
+        var rows = new (string Label, string Value)[]
+        {
+            ("方向", settings.Direction.ToString()),
+            ("冲突策略", settings.ConflictPolicy.ToString()),
+            ("A 删除", settings.DeleteModeA.ToString()),
+            ("B 删除", settings.DeleteModeB.ToString()),
+            ("排除规则", settings.ExcludeRules.Count.ToString(CultureInfo.InvariantCulture)),
+        };
+
+        foreach (var (label, value) in rows)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = x + _layout.SummaryWidth / 2, Bottom = y + line },
+                label,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + _layout.SummaryWidth / 2, Top = y, Right = area.Right - 8, Bottom = y + line },
+                value,
+                ColorText,
+                _fontMono,
+                DT_RIGHT | DT_SINGLELINE);
+
+            y += line + 2;
+        }
+
+        y += 6;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "A: " + settings.RootA,
+            ColorMuted,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+        y += line;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "B: " + settings.RootB,
+            ColorMuted,
+            _fontMono,
+            DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+    }
+
+    /// <summary>设置页的右栏：排除规则列表 + 输入行。</summary>
+    private void DrawSettingsRules(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + _layout.DetailHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 6;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+            "排除规则（被排除的路径在判定表里不存在：不产生动作，也不产生删除）",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line + 4;
+
+        var rules = _settings.Settings?.ExcludeRules ?? [];
+
+        for (var i = 0; i < rules.Count; i++)
+        {
+            var selected = i == _settings.SelectedRule;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+                (selected ? "▶ " : "  ") + rules[i],
+                selected ? ColorAccent : ColorText,
+                selected ? _fontBold : _fontMono,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += line;
+        }
+
+        if (rules.Count == 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + line },
+                "（还没有排除规则；按 A 新增）",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE);
+        }
+
+        // 输入行：只在输入态显示。
+        if (_input.Active)
+        {
+            var inputTop = area.Bottom - line - 4;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = inputTop - line, Right = area.Right - 8, Bottom = inputTop },
+                "新规则：",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + 60, Top = inputTop - line, Right = area.Right - 8, Bottom = inputTop },
+                _input.Text + "_",
+                ColorText,
+                _fontMono,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    /// <summary>设置页的底栏。</summary>
+    private void DrawSettingsActionBar(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = 0,
+            Top = _layout.ActionBarTop,
+            Right = _layout.ClientWidth,
+            Bottom = _layout.ClientHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = 12;
+        var y = area.Top + 8;
+        var line = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            _settings.Problem ?? _settings.Status ?? string.Empty,
+            _settings.Problem is null ? ColorMuted : ColorWarning,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        y += line;
+
+        var hints = _input.Active
+            ? "输入规则：* ? 通配，** 跨目录，末尾 / 表示目录前缀    Enter 提交    Esc 取消"
+            : "A 新增规则    Delete 删除选中规则    ↑↓ 选择    Enter/F5 刷新    Esc 返回任务列表";
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 12, Bottom = y + line },
+            hints,
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
     /// <summary>中心画面的通用底栏（状态 / 错误 + 快捷键提示）。</summary>
     private void DrawCenterActionBar(IntPtr dc, string? status, string? problem)
     {
@@ -2705,6 +3143,7 @@ internal sealed class Win32Window : IDisposable
             "Tab       切换区域（统计 / 明细 / 底栏）",
             "Enter     任务列表：打开首次同步预览（只读）",
             "C / R / L 任务列表：冲突中心 / 恢复中心 / 日志",
+            "S         任务列表：设置（增删排除规则）",
             "1 – 5     预览画面：选策略（全保留 / 以A / 以B / 只新增 / 不同步）",
             "Enter     预览画面：提交决策（需再按 Y 二次确认）",
             "F5        重新取当前页 / 刷新进度",

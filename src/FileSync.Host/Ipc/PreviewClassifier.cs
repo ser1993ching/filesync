@@ -26,6 +26,12 @@ public static class PreviewClassifier
     {
         ArgumentNullException.ThrowIfNull(decision);
 
+        // ★ 排除项先判：它不是「未知」，是用户主动不看的东西（T4.5）。
+        if (decision.Excluded)
+        {
+            return PreviewCategory.Excluded;
+        }
+
         return decision.Result.Decision switch
         {
             SyncDecision.NoAction => PreviewCategory.Same,

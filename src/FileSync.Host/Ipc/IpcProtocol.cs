@@ -91,6 +91,9 @@ public sealed record IpcRequestEnvelope
     /// <summary>行数（<c>GetLogTail</c> 用）。</summary>
     public int? Lines { get; init; }
 
+    /// <summary>排除规则写法（<c>AddExcludeRule</c> / <c>RemoveExcludeRule</c> 用）。</summary>
+    public string? Pattern { get; init; }
+
     /// <summary>
     /// 转成具体请求。
     /// </summary>
@@ -338,6 +341,45 @@ public sealed record IpcRequestEnvelope
                     Lines = Lines ?? 200,
                 };
 
+            case "GetTaskSettings":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "GetTaskSettings 需要 taskId。";
+                    return null;
+                }
+
+                return new GetTaskSettingsRequest { TaskId = TaskId };
+
+            case "AddExcludeRule":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "AddExcludeRule 需要 taskId。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(Pattern))
+                {
+                    error = "AddExcludeRule 需要 pattern。";
+                    return null;
+                }
+
+                return new AddExcludeRuleRequest { TaskId = TaskId, Pattern = Pattern };
+
+            case "RemoveExcludeRule":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "RemoveExcludeRule 需要 taskId。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(Pattern))
+                {
+                    error = "RemoveExcludeRule 需要 pattern。";
+                    return null;
+                }
+
+                return new RemoveExcludeRuleRequest { TaskId = TaskId, Pattern = Pattern };
+
             default:
                 // 不认识的 kind 是**可读的应答**而不是断连接 / 抛异常：
                 // 断连接会让 UI 无法区分「Host 死了」和「这个版本不认识这条命令」，
@@ -435,6 +477,23 @@ public sealed record IpcRequestEnvelope
                 TaskId = tail.TaskId,
                 FileName = tail.FileName,
                 Lines = tail.Lines,
+            },
+            GetTaskSettingsRequest settings => new IpcRequestEnvelope
+            {
+                Kind = settings.Kind,
+                TaskId = settings.TaskId,
+            },
+            AddExcludeRuleRequest add => new IpcRequestEnvelope
+            {
+                Kind = add.Kind,
+                TaskId = add.TaskId,
+                Pattern = add.Pattern,
+            },
+            RemoveExcludeRuleRequest remove => new IpcRequestEnvelope
+            {
+                Kind = remove.Kind,
+                TaskId = remove.TaskId,
+                Pattern = remove.Pattern,
             },
             _ => new IpcRequestEnvelope { Kind = request.Kind },
         };

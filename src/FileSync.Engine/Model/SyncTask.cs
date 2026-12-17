@@ -1,4 +1,5 @@
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Engine.Model;
@@ -28,4 +29,13 @@ public sealed record SyncTask
 
     /// <summary>单次运行的传输并发上限；默认 1。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;
+
+    /// <summary>
+    /// 排除规则（T4.5）：这些相对路径**在判定表里不存在**。
+    ///
+    /// ★ 语义边界（写在这里是为了让每个读到这个字段的人都先看到）：
+    /// 排除**绝不产生删除结论**，也**不改已提交的 Base**。
+    /// 详见 <see cref="ExcludeRuleSet"/> 的类注释。
+    /// </summary>
+    public ExcludeRuleSet Excludes { get; init; } = ExcludeRuleSet.Empty;
 }

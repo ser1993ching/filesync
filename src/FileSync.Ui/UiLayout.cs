@@ -76,6 +76,15 @@ public enum UiAction
     /// <summary>打开日志（L）。</summary>
     OpenLogs,
 
+    /// <summary>打开设置（S）。</summary>
+    OpenSettings,
+
+    /// <summary>新增一条排除规则（A）。</summary>
+    AddRule,
+
+    /// <summary>删除选中的排除规则（Delete）。</summary>
+    RemoveRule,
+
     /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
     Escape,
 
@@ -469,6 +478,18 @@ public static class UiKeyMap
     /// <summary>字符 'L'</summary>
     public const int VkL = 0x4C;
 
+    /// <summary>字符 'S'</summary>
+    public const int VkS = 0x53;
+
+    /// <summary>字符 'A'</summary>
+    public const int VkA = 0x41;
+
+    /// <summary>VK_DELETE</summary>
+    public const int VkDelete = 0x2E;
+
+    /// <summary>VK_BACK</summary>
+    public const int VkBack = 0x08;
+
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
     /// <param name="shift">Shift 是否按下（Shift+Tab 反向切区）。</param>
@@ -494,6 +515,9 @@ public static class UiKeyMap
         VkC => UiAction.OpenConflicts,
         VkR => UiAction.OpenRecovery,
         VkL => UiAction.OpenLogs,
+        VkS => UiAction.OpenSettings,
+        VkA => UiAction.AddRule,
+        VkDelete => UiAction.RemoveRule,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

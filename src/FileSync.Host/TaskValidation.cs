@@ -22,7 +22,7 @@ public sealed class TaskConfigurationException : Exception
 /// <item>root 必须存在且是目录 —— 不存在就是配置写错了，早失败比跑到一半失败好；</item>
 /// <item>两侧 root 不能互相重叠 —— 重叠会让「A 同步到 B」变成把目录复制进自己；</item>
 /// <item>任务数据目录不能落在任一同步 root 内（F15）—— 否则扫描器把自己的状态当用户文件同步出去；</item>
-/// <item>Exclude 必须为空 —— 排除规则过滤尚未实现（T4.5），非空就意味着「配置了但不生效」，属数据事故级坑；</item>
+/// <item>Exclude 里的规则写法必须合法（T4.5：排除规则已实现，写错的规则会挡住运行）——</item>
 /// <item>并发上限至少为 1。</item>
 /// </list>
 /// </summary>
@@ -73,10 +73,11 @@ public static class TaskValidation
                 + "删除熔断（比例 + 绝对数）仍然生效，回收区这一道防线则不再有。");
         }
 
-        if (definition.Exclude.Count > 0)
+        if (definition.Exclude.Count > 0 && !ExcludeRuleSet.TryValidateAll(definition.Exclude, out var excludeError))
         {
-            throw new TaskConfigurationException(
-                "该任务配置了排除规则，但排除规则过滤尚未实现（见任务计划 T4.5），拒绝运行。");
+            // 排除规则现在**真的会生效**（T4.5），所以写法错误必须在配置校验阶段挡住 ——
+            // 一条写错的规则会让它本该排除的东西继续同步（或者更糟：让人误以为排掉了）。
+            throw new TaskConfigurationException(excludeError!);
         }
 
         // 周期对账（T2.6）：手改 tasks.json 能造出 CLI 拒绝写入的形状，这里照样挡住。

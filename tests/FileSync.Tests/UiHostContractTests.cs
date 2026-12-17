@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Tasks;
 using FileSync.Host.Ipc;
 using FileSync.Ui;
 
@@ -99,6 +100,72 @@ public sealed class UiHostContractTests
         var list = Assert.IsType<ListTasksRequest>(request);
         Assert.Equal(0, list.Offset);
         Assert.Equal(50, list.Limit);
+    }
+
+    [Fact]
+    public void 设置请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new GetTaskSettingsRequest { TaskId = "t1" },
+            typeof(GetTaskSettingsRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var settings = Assert.IsType<GetTaskSettingsRequest>(request);
+        Assert.Equal("t1", settings.TaskId);
+    }
+
+    [Fact]
+    public void 增删排除规则请求_UI序列化后Host能认出来_且规则原文不丢()
+    {
+        var add = JsonSerializer.Serialize(
+            new AddExcludeRuleRequest { TaskId = "t1", Pattern = "*.tmp" },
+            typeof(AddExcludeRuleRequest),
+            HostBridge.Json);
+
+        var addRequest = Assert.IsType<AddExcludeRuleRequest>(ParseHost(add));
+
+        Assert.Equal("t1", addRequest.TaskId);
+        Assert.Equal("*.tmp", addRequest.Pattern);
+
+        var remove = JsonSerializer.Serialize(
+            new RemoveExcludeRuleRequest { TaskId = "t1", Pattern = "build/" },
+            typeof(RemoveExcludeRuleRequest),
+            HostBridge.Json);
+
+        var removeRequest = Assert.IsType<RemoveExcludeRuleRequest>(ParseHost(remove));
+
+        Assert.Equal("build/", removeRequest.Pattern);
+    }
+
+    [Fact]
+    public void 设置应答_Host序列化后UI能读回来_排除规则不丢()
+    {
+        var response = new GetTaskSettingsResponse
+        {
+            Settings = new TaskSettings
+            {
+                TaskId = "t1",
+                Name = "任务一",
+                RootA = "C:\\A",
+                RootB = "D:\\B",
+                Direction = SyncDirection.TwoWay,
+                ConflictPolicy = ConflictPolicy.KeepBoth,
+                DeleteModeA = DeleteMode.Recycle,
+                DeleteModeB = DeleteMode.Recycle,
+                ExcludeRules = ["*.tmp", "build/"],
+            },
+        };
+
+        var json = IpcProtocol.Serialize(response);
+
+        var parsed = JsonSerializer.Deserialize<GetTaskSettingsResponse>(json, HostBridge.Json);
+
+        Assert.NotNull(parsed);
+        Assert.NotNull(parsed!.Settings);
+        Assert.Equal(["*.tmp", "build/"], parsed.Settings!.ExcludeRules);
+        Assert.Equal(SyncDirection.TwoWay, parsed.Settings.Direction);
     }
 
     [Fact]

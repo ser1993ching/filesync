@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Paths;
+using FileSync.Engine.Model;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Sync;
 using FileSync.Host.Commands;
@@ -380,7 +381,7 @@ public sealed class SyncRunManager : IDisposable
                 .RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
                 .ConfigureAwait(false);
 
-            var summary = await BuildPreviewAsync(run, result, workspace, ct).ConfigureAwait(false);
+            var summary = await BuildPreviewAsync(run, result, workspace, task, ct).ConfigureAwait(false);
 
             run.CompletePreview(summary);
         }
@@ -463,6 +464,7 @@ public sealed class SyncRunManager : IDisposable
         RunRecord run,
         SyncRunResult result,
         TaskWorkspace workspace,
+        SyncTask task,
         CancellationToken ct)
     {
         var indexPath = Path.Combine(workspace.Layout.DataRoot, "preview", run.RunId + ".jsonl");
@@ -478,7 +480,14 @@ public sealed class SyncRunManager : IDisposable
         // 否则每预览一次就积一份（10 万条差异约 10 MB），任务数据目录会被慢慢吃满。
         DeleteOtherPreviewIndexes(workspace.Layout.DataRoot, indexPath, conflictIndexPath);
 
-        var reconciler = new Reconciler(new ReconcileOptions { NameComparison = workspace.Comparison });
+        // ★ 必须带上任务的排除规则（T4.5）：这一遍判定是给「预览分类」用的，
+        // 不带规则就会把被排除的路径算成「仅 A 有」—— 预览里就看不到「排除项」了
+        // （用户会以为那些文件真的要被同步过去）。
+        var reconciler = new Reconciler(new ReconcileOptions
+        {
+            NameComparison = workspace.Comparison,
+            Excludes = task.Excludes,
+        });
 
         var baseIndexPath = File.Exists(workspace.BaseStore.BasePath)
             ? workspace.BaseStore.BasePath
@@ -491,6 +500,7 @@ public sealed class SyncRunManager : IDisposable
         var conflict = 0;
         var delete = 0;
         var attention = 0;
+        var excluded = 0;
         var directories = 0;
         long total = 0;
 
@@ -526,6 +536,9 @@ public sealed class SyncRunManager : IDisposable
                         break;
                     case PreviewCategory.Delete:
                         delete++;
+                        break;
+                    case PreviewCategory.Excluded:
+                        excluded++;
                         break;
                     default:
                         attention++;
@@ -564,6 +577,7 @@ public sealed class SyncRunManager : IDisposable
             ConflictCount = conflict,
             DeleteCount = delete,
             AttentionCount = attention,
+            ExcludedCount = excluded,
             DirectoryCount = directories,
         };
     }

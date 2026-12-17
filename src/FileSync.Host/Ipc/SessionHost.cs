@@ -60,6 +60,8 @@ public sealed class SessionHost
 
     private readonly TaskCenterService? _centers;
 
+    private readonly TaskSettingsService? _settings;
+
     private readonly Action? _onShutdownRequested;
 
     /// <summary>
@@ -77,11 +79,15 @@ public sealed class SessionHost
     /// <param name="centers">
     /// 中心服务（恢复中心 / 日志用）。为 null 时相关命令一律回「不支持」。
     /// </param>
+    /// <param name="settings">
+    /// 设置服务（排除规则增删用）。为 null 时相关命令一律回「不支持」。
+    /// </param>
     public SessionHost(
         PagedTaskQuery query,
         Action? onShutdownRequested = null,
         SyncRunManager? runs = null,
-        TaskCenterService? centers = null)
+        TaskCenterService? centers = null,
+        TaskSettingsService? settings = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -89,6 +95,7 @@ public sealed class SessionHost
         _onShutdownRequested = onShutdownRequested;
         _runs = runs;
         _centers = centers;
+        _settings = settings;
     }
 
     /// <summary>
@@ -425,6 +432,15 @@ public sealed class SessionHost
             case GetLogTailRequest tail:
                 return (GetLogTail(tail), false);
 
+            case GetTaskSettingsRequest settings:
+                return (GetTaskSettings(settings), false);
+
+            case AddExcludeRuleRequest add:
+                return (AddExcludeRule(add), false);
+
+            case RemoveExcludeRuleRequest remove:
+                return (RemoveExcludeRule(remove), false);
+
             case ShutdownRequest:
                 return (new ShutdownResponse(), true);
 
@@ -699,6 +715,68 @@ public sealed class SessionHost
                 Truncated = truncated,
             }
             : new GetLogTailResponse { Ok = false, Error = error };
+    }
+
+    /// <summary>读任务设置（只读）。</summary>
+    private IpcResponse GetTaskSettings(GetTaskSettingsRequest request)
+    {
+        if (_settings is null)
+        {
+            return new GetTaskSettingsResponse { Ok = false, Error = "Host 未装配设置服务，无法读取设置。" };
+        }
+
+        try
+        {
+            return new GetTaskSettingsResponse { Settings = _settings.GetSettings(request.TaskId) };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException)
+        {
+            return new GetTaskSettingsResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>新增一条排除规则（写入任务清单）。</summary>
+    private IpcResponse AddExcludeRule(AddExcludeRuleRequest request)
+    {
+        if (_settings is null)
+        {
+            return new AddExcludeRuleResponse { Ok = false, Error = "Host 未装配设置服务，无法新增排除规则。" };
+        }
+
+        try
+        {
+            var (settings, error) = _settings.AddExcludeRule(request.TaskId, request.Pattern);
+
+            return error is null
+                ? new AddExcludeRuleResponse { Settings = settings }
+                : new AddExcludeRuleResponse { Ok = false, Error = error };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException)
+        {
+            return new AddExcludeRuleResponse { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>删除一条排除规则（写入任务清单）。</summary>
+    private IpcResponse RemoveExcludeRule(RemoveExcludeRuleRequest request)
+    {
+        if (_settings is null)
+        {
+            return new RemoveExcludeRuleResponse { Ok = false, Error = "Host 未装配设置服务，无法删除排除规则。" };
+        }
+
+        try
+        {
+            var (settings, error) = _settings.RemoveExcludeRule(request.TaskId, request.Pattern);
+
+            return error is null
+                ? new RemoveExcludeRuleResponse { Settings = settings }
+                : new RemoveExcludeRuleResponse { Ok = false, Error = error };
+        }
+        catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException)
+        {
+            return new RemoveExcludeRuleResponse { Ok = false, Error = ex.Message };
+        }
     }
 
     private static async ValueTask WriteAsync(StreamWriter writer, IpcResponse response, CancellationToken ct)

@@ -54,6 +54,14 @@ public enum PreviewCategory
 
     /// <summary>不可判定 / 需人工处理（扫描不完整、名称冲突、删除-修改冲突等）。</summary>
     Attention,
+
+    /// <summary>
+    /// 被排除规则排除（T4.5）。
+    ///
+    /// ★ 必须**如实列出来**：用户得看见「这些我跳过了」。
+    /// 排除项在判定表里等价于「不存在」—— 不产生任何动作，也**不产生删除结论**。
+    /// </summary>
+    Excluded,
 }
 
 /// <summary>运行种类。</summary>
@@ -137,6 +145,14 @@ public sealed record PreviewSummary
 
     /// <summary>目录项数（文件的子集，单独计数便于展示）。</summary>
     public int DirectoryCount { get; init; }
+
+    /// <summary>
+    /// 被排除规则排除的项数（T4.5）。
+    ///
+    /// 单列一个计数（不混进「待人工」）：排除是用户主动不看的东西，
+    /// 混在一起会让「有 N 项需要人工处理」这类话产生歧义。
+    /// </summary>
+    public int ExcludedCount { get; init; }
 }
 
 /// <summary>预览差异明细的一行（一页 ≤ 100 行，UI 只保留当前页）。</summary>

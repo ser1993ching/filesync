@@ -25,4 +25,7 @@ public enum UiScreen
 
     /// <summary>日志（T4.4）：任务的日志文件与尾部。</summary>
     LogView,
+
+    /// <summary>设置（T4.5）：任务设置 + 排除规则的增删。</summary>
+    Settings,
 }

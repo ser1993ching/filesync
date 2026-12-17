@@ -179,6 +179,31 @@ public sealed class TaskStore
         Save(tasks);
     }
 
+    /// <summary>
+    /// 更新一个已存在的任务（替换定义）。
+    ///
+    /// 与 <see cref="Add"/> 的区别：<see cref="Add"/> 拒绝重名（防误覆盖），
+    /// 本方法**只**在 id 已存在时替换 —— 「更新」与「新增」必须是两个动作，
+    /// 否则一次手滑就会把别的任务覆盖掉。
+    /// </summary>
+    /// <exception cref="TaskStoreException">任务 id 不存在。</exception>
+    public void Update(TaskDefinition definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+
+        var tasks = Load().ToList();
+        var index = tasks.FindIndex(task =>
+            string.Equals(task.TaskId, definition.TaskId, StringComparison.OrdinalIgnoreCase));
+
+        if (index < 0)
+        {
+            throw new TaskStoreException($"任务 id 不存在：{definition.TaskId}");
+        }
+
+        tasks[index] = definition;
+        Save(tasks);
+    }
+
     /// <summary>删除一个任务；返回是否真的删掉了。</summary>
     public bool Remove(string taskId)
     {

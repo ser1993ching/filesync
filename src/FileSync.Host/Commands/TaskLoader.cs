@@ -1,4 +1,5 @@
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
 using FileSync.Engine.Model;
 using FileSync.Platform.Windows.Endpoints;
 
@@ -194,6 +195,23 @@ internal static class TaskLoader
             DeleteModeA = definition.DeleteModeA,
             DeleteModeB = definition.DeleteModeB,
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
+
+            // 排除规则（T4.5）：走**任务自己的**路径比较规则
+            //（任一端区分大小写 → 区分；否则不区分），与扫描、判定、基线同一条规则。
+            Excludes = new ExcludeRuleSet(
+                definition.Exclude,
+                ComparisonOf(endpointA, endpointB)),
         };
+    }
+
+    /// <summary>任务级路径比较规则：任一端区分大小写 → 区分。</summary>
+    private static StringComparison ComparisonOf(
+        IFileSystemEndpoint endpointA,
+        IFileSystemEndpoint endpointB)
+    {
+        var sensitive = endpointA.Descriptor.Comparison.IsCaseSensitive
+            || endpointB.Descriptor.Comparison.IsCaseSensitive;
+
+        return sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
     }
 }

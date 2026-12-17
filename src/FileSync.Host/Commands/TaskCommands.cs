@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Platform.Windows.Credentials;
 using FileSync.Platform.Windows.Endpoints;
@@ -17,11 +18,14 @@ public static class TaskCommands
     private static readonly CommandSpec AddSpec = new(
         "task add",
         [
-            "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency", "exclude",
+            "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency",
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
         ],
-        ["no-recycle", "i-accept-unrecoverable-deletes", "lease"]);
+        ["no-recycle", "i-accept-unrecoverable-deletes", "lease"])
+    {
+        MultiValueOptions = ["exclude"],
+    };
 
     private static readonly CommandSpec ListSpec = new("task list", [], []);
 
@@ -66,14 +70,13 @@ public static class TaskCommands
             return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, parsed.Error!);
         }
 
-        // 排除规则过滤尚未实现（T4.5）：直接拒绝，不静默存一条不生效的规则。
-        if (parsed.Value("exclude") is not null)
+        // 排除规则（T4.5）：**真的会生效**（判定阶段跳过两侧观察）。
+        // 写法必须先校验 —— 一条写错的规则会让用户以为排掉了、实际没排。
+        var excludes = parsed.ValuesOf("exclude");
+
+        if (!ExcludeRuleSet.TryValidateAll(excludes, out var excludeError))
         {
-            return CommandOutput.Fail(
-                context,
-                "task.add",
-                ExitCodes.UsageError,
-                "排除规则过滤尚未实现，见 T4.5：--exclude 不接受写入（存下来不生效比报错更危险）。");
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, excludeError!);
         }
 
         var name = parsed.Value("name");
@@ -246,6 +249,7 @@ public static class TaskCommands
             CredentialTargetA = credentialA,
             CredentialTargetB = credentialB,
             Lease = parsed.Has("lease"),
+            Exclude = excludes,
         };
 
         var stateRoot = context.TaskStateRoot(definition.TaskId);
@@ -383,6 +387,9 @@ public static class TaskCommands
                 ["credentialA"] = task.CredentialTargetA,
                 ["credentialB"] = task.CredentialTargetB,
                 ["lease"] = task.Lease,
+
+                // 排除规则（T4.5）：如实列出（用户要能看见「哪些路径被排除了」）。
+                ["exclude"] = JsonEnvelope.ToArray(task.Exclude),
             });
         }
 
@@ -397,7 +404,11 @@ public static class TaskCommands
         {
             foreach (var task in tasks.OrderBy(task => task.TaskId, StringComparer.Ordinal))
             {
-                lines.Add($"{task.TaskId}\t{task.Name}\t{task.Direction}\t{task.ConflictPolicy}\t{task.RootA}\t{task.RootB}");
+                var exclude = task.Exclude.Count == 0
+                    ? string.Empty
+                    : "  排除：" + string.Join(", ", task.Exclude);
+
+                lines.Add($"{task.TaskId}\t{task.Name}\t{task.Direction}\t{task.ConflictPolicy}\t{task.RootA}\t{task.RootB}{exclude}");
             }
         }
 

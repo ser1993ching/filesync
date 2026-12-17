@@ -147,8 +147,8 @@ public sealed class UiSkeletonTests
     [Fact]
     public void 键盘映射_未绑定的键返回None_不吞键也不乱动()
     {
-        // 'A' = 0x41
-        Assert.Equal(UiAction.None, UiKeyMap.Translate(0x41));
+        // 'Z' = 0x5A（没绑任何动作）
+        Assert.Equal(UiAction.None, UiKeyMap.Translate(0x5A));
     }
 
     [Fact]

@@ -82,6 +82,14 @@ public sealed record PlanSummary
 
     /// <summary>目录删除动作数量（执行阶段尚不启用，等待 T1.5 仅空目录回收能力）。</summary>
     public required int DirectoryDeleteCount { get; init; }
+
+    /// <summary>
+    /// 被排除规则跳过的项数（T4.5）。
+    ///
+    /// 单列一个计数（而不是混进 <see cref="SkippedCount"/>）：排除**不是**「跳过的待办」，
+    /// 它是「用户主动不看的东西」。混在一起会让「有 N 项需要人工处理」这类话产生歧义。
+    /// </summary>
+    public required int ExcludedCount { get; init; }
 }
 
 /// <summary>
@@ -152,6 +160,7 @@ public sealed class Planner
         var segmentPath = planPath + ".dir-delete";
         var permanentDeleteCount = 0;
         var suspendedDeletes = 0;
+        var excludedCount = 0;
         DirectoryDeleteSegment? segment = null;
 
         try
@@ -161,6 +170,15 @@ public sealed class Planner
             await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
+
+                // ★ 被排除的路径不进计划、也不进「需人工处理」清单（T4.5）：
+                // 排除是用户主动不看它，不是「做不到」。
+                // 它由判定层如实报出来，在预览里列成「排除项」。
+                if (decision.Excluded)
+                {
+                    excludedCount++;
+                    continue;
+                }
 
                 var item = BuildItem(decision, task, scanEpochId, index++, header.CreatedAtUtc);
 
@@ -294,6 +312,7 @@ public sealed class Planner
                 SuspendedDeleteCount = suspendedDeletes,
                 CopyCount = copyCount,
                 DirectoryDeleteCount = directoryDeleteCount,
+                ExcludedCount = excludedCount,
             };
         }
         finally
