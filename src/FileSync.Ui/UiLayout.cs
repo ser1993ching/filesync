@@ -84,6 +84,8 @@ public enum UiAction
 
     /// <summary>删除选中的排除规则（Delete）。</summary>
     RemoveRule,
+    /// <summary>打开回收区（T）。</summary>
+    OpenRecycle,
 
     /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
     Escape,
@@ -489,6 +491,8 @@ public static class UiKeyMap
 
     /// <summary>VK_BACK</summary>
     public const int VkBack = 0x08;
+    /// <summary>字符 'T'（回收区 Trash）</summary>
+    public const int VkT = 0x54;
 
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
@@ -518,6 +522,7 @@ public static class UiKeyMap
         VkS => UiAction.OpenSettings,
         VkA => UiAction.AddRule,
         VkDelete => UiAction.RemoveRule,
+        VkT => UiAction.OpenRecycle,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

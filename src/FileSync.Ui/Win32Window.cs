@@ -141,7 +141,10 @@ internal sealed class Win32Window : IDisposable
     /// <summary>单行文本输入（设置页新增排除规则用，T4.5）。</summary>
     private readonly UiTextInput _input = new();
 
-    /// <summary>二次确认状态（预览决策与立即恢复共用一份）。</summary>
+    /// <summary>回收区画面的状态（阶段 4）：查看 / 定位 / 还原。</summary>
+    private readonly UiRecycleView _recycle = new();
+
+    /// <summary>二次确认状态（预览决策 / 立即恢复 / 还原共用一份）。</summary>
     private readonly UiConfirm _confirm = new();
 
     /// <summary>预览跑完之后要去的中心（None = 停在预览画面）。</summary>
@@ -175,6 +178,9 @@ internal sealed class Win32Window : IDisposable
 
     /// <summary>中心状态（测试与诊断用）。</summary>
     public UiCenterView CenterView => _centers;
+
+    /// <summary>回收区状态（测试与诊断用）。</summary>
+    public UiRecycleView RecycleView => _recycle;
 
     /// <summary>二次确认状态（测试与诊断用）。</summary>
     public UiConfirm Confirm => _confirm;
@@ -420,6 +426,10 @@ internal sealed class Win32Window : IDisposable
                 HandleSettingsKey(hwnd, action);
                 break;
 
+            case UiScreen.RecycleCenter:
+                HandleRecycleKey(hwnd, action);
+                break;
+
             default:
                 break;
         }
@@ -435,12 +445,24 @@ internal sealed class Win32Window : IDisposable
             return _run.Screen;
         }
 
+        // 打开一张子画面时**它自己不负责**把别的子画面收回去（三个视图各管各的状态），
+        // 所以这里三个都要看：谁不在 TaskList 状态，它就是当前画面。
+        // 顺序是为了「万一同时开着」时不随机 —— 实际不会发生，原因逐条写在这里：
+        //   · 从任务列表按 S / T 进子画面时，必然是列表态（Esc 已经让上一个子画面 BackToTasks）；
+        //   · 子画面里按键只在自己的 HandleXxxKey 里分派，别的画面收不到打开指令；
+        //   · 界面上没有「子画面里再开另一个子画面」的入口。
+        // 若哪天加了这种入口，**在那里**先 BackToTasks 再 Open，别指望这里兜底。
         if (_centers.Screen != UiScreen.TaskList)
         {
             return _centers.Screen;
         }
 
-        return _settings.Screen;
+        if (_settings.Screen != UiScreen.TaskList)
+        {
+            return _settings.Screen;
+        }
+
+        return _recycle.Screen;
     }
 
     /// <summary>
@@ -536,6 +558,10 @@ internal sealed class Win32Window : IDisposable
 
             case UiAction.OpenSettings:
                 OpenSettings();
+                break;
+
+            case UiAction.OpenRecycle:
+                OpenRecycleCenter();
                 break;
 
             case UiAction.Escape:
@@ -855,6 +881,79 @@ internal sealed class Win32Window : IDisposable
         }
     }
 
+    /// <summary>回收区画面的按键。</summary>
+    private void HandleRecycleKey(IntPtr hwnd, UiAction action)
+    {
+        switch (action)
+        {
+            case UiAction.MoveDown:
+                if (_recycle.MoveSelection(1))
+                {
+                    LoadRecycleDetail();
+                }
+
+                break;
+
+            case UiAction.MoveUp:
+                if (_recycle.MoveSelection(-1))
+                {
+                    LoadRecycleDetail();
+                }
+
+                break;
+
+            case UiAction.PageDown:
+                LoadRecyclePage(_recycle.NextPageOffset());
+                break;
+
+            case UiAction.PageUp:
+                LoadRecyclePage(_recycle.PreviousPageOffset());
+                break;
+
+            case UiAction.Home:
+                LoadRecyclePage(0);
+                break;
+
+            case UiAction.End:
+                LoadRecyclePage(_recycle.NextPageOffset());
+                break;
+
+            case UiAction.Confirm:
+                {
+                    // ★ 还原是**写操作**：先攒确认正文（这一步不写），拿到正文才开确认层。
+                    var text = _recycle.TryBeginRestoreConfirm();
+
+                    if (text is not null)
+                    {
+                        _confirm.Open(UiConfirmKind.RestoreRecycle, text);
+                    }
+
+                    break;
+                }
+
+            case UiAction.Refresh:
+                LoadRecyclePage(_recycle.Offset);
+                break;
+
+            case UiAction.OpenRecycle:
+                // T：在 A / B / 两侧之间切。纯筛选，不改任何东西。
+                _recycle.CycleSide();
+                LoadRecyclePage(0);
+                break;
+
+            case UiAction.Help:
+                _showHelp = !_showHelp;
+                break;
+
+            case UiAction.Escape:
+                _recycle.BackToTasks();
+                break;
+
+            default:
+                return;
+        }
+    }
+
     /// <summary>打开设置页。</summary>
     private void OpenSettings()
     {
@@ -975,6 +1074,10 @@ internal sealed class Win32Window : IDisposable
 
             case UiConfirmKind.RunRecovery:
                 RunRecoveryNow();
+                break;
+
+            case UiConfirmKind.RestoreRecycle:
+                RestoreRecycleNow();
                 break;
 
             default:
@@ -1407,6 +1510,116 @@ internal sealed class Win32Window : IDisposable
         _centers.ApplyLogLines(response.Lines);
     }
 
+    /// <summary>打开回收区画面（查看 / 定位 / 还原）。</summary>
+    private void OpenRecycleCenter()
+    {
+        var selected = _selection.SelectedIndex;
+
+        if (selected < 0 || selected >= _page.Items.Count)
+        {
+            _run.Notify("先选中一个任务再按 T。");
+            return;
+        }
+
+        var task = _page.Items[selected];
+
+        _recycle.Open(task.TaskId, task.Name);
+        LoadRecyclePage(0);
+    }
+
+    /// <summary>取回收区的一页（**只读**：只发 ListRecycle）。</summary>
+    private void LoadRecyclePage(int offset)
+    {
+        if (_recycle.TaskId is null)
+        {
+            return;
+        }
+
+        var limit = Math.Max(1, _layout.PageSize);
+
+        var (response, error) = HostBridge.Send<ListRecycleResponse>(
+            new ListRecycleRequest
+            {
+                TaskId = _recycle.TaskId,
+                Side = _recycle.Side,
+                Offset = Math.Max(0, offset),
+                Limit = limit,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _recycle.Fail(error ?? "取不到回收区列表。");
+            return;
+        }
+
+        _recycle.ApplyPage(
+            response.Page.Items,
+            response.Page.TotalCount,
+            response.Page.Offset,
+            limit,
+            response.Summary);
+    }
+
+    /// <summary>取选中条目的实地信息（**只读**：只发 GetRecycleEntry）。</summary>
+    private void LoadRecycleDetail()
+    {
+        if (_recycle.TaskId is null || _recycle.Selected is not { } entry)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<GetRecycleEntryResponse>(
+            new GetRecycleEntryRequest
+            {
+                TaskId = _recycle.TaskId,
+                Side = entry.Side,
+                RecyclePath = entry.RecyclePath,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _recycle.Fail(error ?? "取不到条目信息。");
+            return;
+        }
+
+        _recycle.ApplyDetail(response);
+    }
+
+    /// <summary>执行还原（**写操作**，已二次确认）。</summary>
+    private void RestoreRecycleNow()
+    {
+        if (_recycle.TaskId is null || _recycle.Selected is not { } entry)
+        {
+            return;
+        }
+
+        var (response, error) = HostBridge.Send<RestoreRecycleEntryResponse>(
+            new RestoreRecycleEntryRequest
+            {
+                TaskId = _recycle.TaskId,
+                Side = entry.Side,
+                RecyclePath = entry.RecyclePath,
+                TargetPath = _recycle.TargetPath,
+            },
+            _pipeName);
+
+        if (response is null)
+        {
+            _recycle.Fail(error ?? "还原没跑起来。源文件仍在回收区原处。");
+            return;
+        }
+
+        _recycle.ApplyRestore(response);
+
+        // 还原成功后回收区里已经没这条了：重新取当前页（不假设它一定成功）。
+        if (response.Succeeded)
+        {
+            LoadRecyclePage(_recycle.Offset);
+        }
+    }
+
     /// <summary>当前选中任务的显示名（中心的标题用）。</summary>
     private string CurrentTaskName()
     {
@@ -1601,6 +1814,12 @@ internal sealed class Win32Window : IDisposable
                     DrawSettingsActionBar(dc);
                     break;
 
+                case UiScreen.RecycleCenter:
+                    DrawRecycleSummary(dc);
+                    DrawRecycleList(dc);
+                    DrawCenterActionBar(dc, _recycle.Status, _recycle.Problem);
+                    break;
+
                 default:
                     DrawSummary(dc);
                     DrawDetail(dc);
@@ -1635,6 +1854,7 @@ internal sealed class Win32Window : IDisposable
             UiScreen.RecoveryCenter => $"FileSync — 恢复中心  {_centers.TaskName}",
             UiScreen.LogView => $"FileSync — 日志  {_centers.TaskName}",
             UiScreen.Settings => $"FileSync — 设置  {_settings.TaskName}",
+            UiScreen.RecycleCenter => $"FileSync — 回收区  {_recycle.TaskName}  [{_recycle.SideText}]",
             _ => _page.Available
                 ? $"FileSync — 任务列表  {_page.RangeText}"
                 : "FileSync — 任务列表",
@@ -2361,7 +2581,12 @@ internal sealed class Win32Window : IDisposable
 
         var lines = new List<string>
         {
-            _confirm.Kind == UiConfirmKind.RunRecovery ? "确认执行恢复" : "确认提交决策",
+            _confirm.Kind switch
+            {
+                UiConfirmKind.RunRecovery => "确认执行恢复",
+                UiConfirmKind.RestoreRecycle => "确认还原（目标为推定值）",
+                _ => "确认提交决策",
+            },
             string.Empty,
         };
 
@@ -2768,6 +2993,272 @@ internal sealed class Win32Window : IDisposable
         }
     }
 
+    /// <summary>回收区画面的统计区（摘要 + 推定目标提示 + 选中项详情）。</summary>
+    private void DrawRecycleSummary(IntPtr dc)
+    {
+        var area = new Rect
+        {
+            Left = _layout.SummaryLeft,
+            Top = _layout.SummaryTop + 26,
+            Right = _layout.SummaryLeft + _layout.SummaryWidth,
+            Bottom = _layout.SummaryTop + _layout.SummaryHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        var x = area.Left + 12;
+        var y = area.Top + 8;
+        var lineHeight = _layout.RowHeight + 4;
+        var wrapWidth = Math.Max(8, (_layout.SummaryWidth - 24) / 12);
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+            "回收区",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE);
+
+        y += lineHeight + 4;
+
+        var rows = new (string Label, string Value)[]
+        {
+            ("侧", _recycle.SideText),
+            ("条目总数", _recycle.Total.ToString(CultureInfo.InvariantCulture)),
+            ("本页", _recycle.Entries.Count.ToString(CultureInfo.InvariantCulture)
+                + " / 起始 " + _recycle.Offset.ToString(CultureInfo.InvariantCulture)),
+            ("总字节", FormatBytes(_recycle.Summary?.TotalBytes ?? 0)),
+        };
+
+        foreach (var (label, value) in rows)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = x + _layout.SummaryWidth / 2, Bottom = y + _layout.RowHeight },
+                label,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + _layout.SummaryWidth / 2, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                value,
+                ColorText,
+                _fontMono,
+                DT_RIGHT | DT_SINGLELINE);
+
+            y += lineHeight;
+        }
+
+        y += 8;
+
+        // ★ 推定目标这条限制必须在主画面上就能看到，不能只藏在确认框里。
+        foreach (var part in Wrap(UiRecycleView.InferredTargetNotice, wrapWidth))
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                part,
+                ColorWarning,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += _layout.RowHeight;
+        }
+
+        // 选中项详情。
+        if (_recycle.Selected is { } selected)
+        {
+            y += 8;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                "选中：" + selected.OriginalName,
+                ColorText,
+                _fontBold,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += lineHeight;
+
+            var detailRows = new (string Label, string Value)[]
+            {
+                ("侧", selected.Side.ToUpperInvariant()),
+                ("类型", _recycle.SelectedDetail?.ActualKind ?? selected.Kind),
+                ("操作编号", selected.OperationId),
+                ("删除时间", selected.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)),
+                ("回收区路径", selected.RecyclePath),
+            };
+
+            foreach (var (label, value) in detailRows)
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = x + _layout.SummaryWidth / 2, Bottom = y + _layout.RowHeight },
+                    label,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x + _layout.SummaryWidth / 2, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                    value,
+                    ColorText,
+                    _fontMono,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                y += lineHeight;
+            }
+
+            // 还原目标（推定值，可改）。
+            y += 4;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                "还原目标（推定）：" + _recycle.TargetPath,
+                ColorAccent,
+                _fontMono,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+
+            y += lineHeight;
+
+            if (_recycle.SelectedDetail is not null)
+            {
+                foreach (var part in Wrap(_recycle.SelectedDetail.Note, wrapWidth))
+                {
+                    DrawTextBlock(
+                        dc,
+                        new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                        part,
+                        ColorMuted,
+                        _fontUi,
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                    y += _layout.RowHeight;
+                }
+            }
+        }
+
+        // 最近一次还原的结果（成功/拒绝都说清）。
+        if (_recycle.LastRestore is { } restore)
+        {
+            y += 8;
+
+            foreach (var part in Wrap(restore.Message ?? (restore.Succeeded ? "已还原。" : "还原失败。"), wrapWidth))
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                    part,
+                    restore.Succeeded ? ColorMuted : ColorWarning,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                y += _layout.RowHeight;
+            }
+        }
+    }
+
+    /// <summary>回收区的列表区。</summary>
+    private void DrawRecycleList(IntPtr dc)
+    {
+        var header = new Rect
+        {
+            Left = _layout.DetailLeft,
+            Top = _layout.DetailTop + 26,
+            Right = _layout.DetailLeft + _layout.DetailWidth,
+            Bottom = _layout.DetailTop + 26 + _layout.RowHeight,
+        };
+
+        DrawPanel(dc, header, ColorPanel);
+        DrawTextBlock(
+            dc,
+            Inset(header, 8),
+            "侧  原名                          删除时间          大小      操作",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        var top = header.Bottom;
+        var bottom = _layout.DetailTop + _layout.DetailHeight;
+        var visible = Math.Max(1, (bottom - top) / Math.Max(1, _layout.RowHeight));
+
+        for (var i = 0; i < visible && i < _recycle.Entries.Count; i++)
+        {
+            var rowTop = top + (i * _layout.RowHeight);
+            var row = new Rect
+            {
+                Left = _layout.DetailLeft,
+                Top = rowTop,
+                Right = _layout.DetailLeft + _layout.DetailWidth,
+                Bottom = rowTop + _layout.RowHeight,
+            };
+
+            var entry = _recycle.Entries[i];
+            var isSelected = i == _recycle.SelectedIndex;
+            var color = isSelected ? ColorAccent : ColorText;
+
+            if (isSelected)
+            {
+                DrawPanel(dc, row, ColorPanel);
+            }
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + 8, Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.05), Bottom = row.Bottom },
+                entry.Side.ToUpperInvariant(),
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.05), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.38), Bottom = row.Bottom },
+                (entry.Kind == "Directory" ? "[目录] " : string.Empty) + entry.OriginalName,
+                color,
+                _fontUi,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.38), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.58), Bottom = row.Bottom },
+                entry.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.58), Top = row.Top, Right = row.Left + (int)(_layout.DetailWidth * 0.7), Bottom = row.Bottom },
+                entry.Kind == "Directory" ? "—" : FormatBytes(entry.Length),
+                ColorMuted,
+                _fontMono,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = row.Left + (int)(_layout.DetailWidth * 0.72), Top = row.Top, Right = row.Right - 8, Bottom = row.Bottom },
+                entry.OperationId,
+                ColorMuted,
+                _fontMono,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        if (_recycle.Entries.Count == 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = _layout.DetailLeft + 12, Top = top + 8, Right = _layout.DetailLeft + _layout.DetailWidth - 12, Bottom = top + _layout.RowHeight * 3 },
+                _recycle.Summary is null ? "回收区没有条目。" : _recycle.Summary.Note,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_WORDBREAK);
+        }
+    }
+
     /// <summary>日志画面的统计区（文件列表 + 当前文件）。</summary>
     private void DrawLogSummary(IntPtr dc)
     {
@@ -3095,6 +3586,7 @@ internal sealed class Win32Window : IDisposable
         {
             UiScreen.ConflictCenter => "PgUp/PgDn 翻页    F5 刷新    Esc 返回任务列表",
             UiScreen.RecoveryCenter => "PgUp/PgDn 翻页    Enter 立即恢复（需再按 Y 确认）    F5 刷新    Esc 返回任务列表",
+            UiScreen.RecycleCenter => "↑↓ 选条目    PgUp/PgDn 翻页    T 切 A/B/两侧    Enter 还原（需再按 Y 确认）    F5 刷新    Esc 返回任务列表",
             _ => "↑↓ 选文件    PgUp/PgDn 滚内容    F5 刷新    Esc 返回任务列表",
         };
 

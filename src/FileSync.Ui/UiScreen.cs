@@ -28,4 +28,6 @@ public enum UiScreen
 
     /// <summary>设置（T4.5）：任务设置 + 排除规则的增删。</summary>
     Settings,
+    /// <summary>回收区（阶段 4 界面债）：条目列表 + 推定目标 + 还原（唯一的写）。</summary>
+    RecycleCenter,
 }

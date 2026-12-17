@@ -346,6 +346,140 @@ public sealed class UiHostContractTests
         Assert.Equal(34, parsed.Progress.Total);
     }
 
+    // ---------------------------------------------------------------- 回收区（v3）
+
+    [Fact]
+    public void 回收区列表请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new ListRecycleRequest { TaskId = "t1", Side = "b", Offset = 10, Limit = 25 },
+            typeof(ListRecycleRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var list = Assert.IsType<ListRecycleRequest>(request);
+
+        Assert.Equal("t1", list.TaskId);
+        Assert.Equal("b", list.Side);
+        Assert.Equal(10, list.Offset);
+        Assert.Equal(25, list.Limit);
+    }
+
+    [Fact]
+    public void 回收区单条目请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new GetRecycleEntryRequest
+            {
+                TaskId = "t1",
+                Side = "a",
+                RecyclePath = "20260102/op-1/x.txt",
+            },
+            typeof(GetRecycleEntryRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var entry = Assert.IsType<GetRecycleEntryRequest>(request);
+
+        Assert.Equal("a", entry.Side);
+        Assert.Equal("20260102/op-1/x.txt", entry.RecyclePath);
+    }
+
+    [Fact]
+    public void 回收区还原请求_UI序列化后Host能认出来()
+    {
+        var json = JsonSerializer.Serialize(
+            new RestoreRecycleEntryRequest
+            {
+                TaskId = "t1",
+                Side = "a",
+                RecyclePath = "20260102/op-1/x.txt",
+                TargetPath = "sub/x.txt",
+            },
+            typeof(RestoreRecycleEntryRequest),
+            HostBridge.Json);
+
+        var request = ParseHost(json);
+
+        var restore = Assert.IsType<RestoreRecycleEntryRequest>(request);
+
+        Assert.Equal("a", restore.Side);
+        Assert.Equal("20260102/op-1/x.txt", restore.RecyclePath);
+        Assert.Equal("sub/x.txt", restore.TargetPath);
+    }
+
+    [Fact]
+    public void 回收区应答_Host序列化后UI能读回来()
+    {
+        var response = new ListRecycleResponse
+        {
+            Page = new PagedResult<RecycleEntryInfo>
+            {
+                Items =
+                [
+                    new RecycleEntryInfo
+                    {
+                        Side = "a",
+                        RecyclePath = "20260102/op-1/x.txt",
+                        OriginalName = "x.txt",
+                        OperationId = "op-1",
+                        CreatedAtUtc = new DateTimeOffset(2026, 1, 2, 0, 0, 0, TimeSpan.Zero),
+                        Length = 42,
+                        Kind = "File",
+                        SuggestedTarget = "x.txt",
+                    },
+                ],
+                TotalCount = 1,
+                Offset = 0,
+                Limit = 50,
+            },
+            Summary = new RecycleSummary
+            {
+                AvailableSides = ["a", "b"],
+                TotalCount = 1,
+                TotalBytes = 42,
+                Note = "回收区只记录了原名，还原时给出的目标是推定值。",
+            },
+        };
+
+        var json = IpcProtocol.Serialize(response);
+
+        var parsed = JsonSerializer.Deserialize<ListRecycleResponse>(json, HostBridge.Json);
+
+        Assert.NotNull(parsed);
+
+        var item = Assert.Single(parsed!.Page.Items);
+
+        Assert.Equal("a", item.Side);
+        Assert.Equal("x.txt", item.OriginalName);
+        Assert.Equal("x.txt", item.SuggestedTarget);
+        Assert.Equal(42, item.Length);
+        Assert.Equal("File", item.Kind);
+        Assert.Equal(2, parsed.Summary!.AvailableSides.Count);
+    }
+
+    [Fact]
+    public void 还原应答_Host序列化后UI能读回来()
+    {
+        var response = new RestoreRecycleEntryResponse
+        {
+            Succeeded = false,
+            RefusalKind = "TargetExists",
+            Message = "目标已存在，拒绝覆盖。源文件仍在回收区原处。",
+        };
+
+        var json = IpcProtocol.Serialize(response);
+
+        var parsed = JsonSerializer.Deserialize<RestoreRecycleEntryResponse>(json, HostBridge.Json);
+
+        Assert.NotNull(parsed);
+        Assert.False(parsed!.Succeeded);
+        Assert.Equal("TargetExists", parsed.RefusalKind);
+        Assert.Contains("回收区原处", parsed.Message!, StringComparison.Ordinal);
+    }
+
     /// <summary>用 Host 的信封解析一行请求（与管道里走的是同一条路）。</summary>
     private static IpcRequest ParseHost(string json)
     {

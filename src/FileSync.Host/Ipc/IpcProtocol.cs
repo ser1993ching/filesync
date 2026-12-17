@@ -27,8 +27,10 @@ public static class IpcProtocol
     /// v2：新增首次同步三段式的命令（<c>StartPreview</c> / <c>GetRunProgress</c> /
     /// <c>GetPreviewPage</c> / <c>StartSync</c>）。v1 的命令与字段一个没动，
     /// 所以旧 UI 连新 Host 仍然能用（只是用不了新功能）。
+    /// v3：新增回收区命令（<c>ListRecycle</c> / <c>GetRecycleEntry</c> / <c>RestoreRecycleEntry</c>）。
+    /// 同样是**只加不改**：v1/v2 的命令与字段一个没动。
     /// </remarks>
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
 
     /// <summary>序列化选项（单行、不缩进）。</summary>
     public static readonly JsonSerializerOptions Options = new()
@@ -93,6 +95,14 @@ public sealed record IpcRequestEnvelope
 
     /// <summary>排除规则写法（<c>AddExcludeRule</c> / <c>RemoveExcludeRule</c> 用）。</summary>
     public string? Pattern { get; init; }
+    /// <summary>所属侧（回收区命令用：<c>a</c> / <c>b</c>）。</summary>
+    public string? Side { get; init; }
+
+    /// <summary>回收区路径（回收区命令用；相对回收根，形如 <c>20260102/op-1/x.txt</c>）。</summary>
+    public string? RecyclePath { get; init; }
+
+    /// <summary>还原目标（回收区还原用；相对该侧同步 root）。</summary>
+    public string? TargetPath { get; init; }
 
     /// <summary>
     /// 转成具体请求。
@@ -379,6 +389,104 @@ public sealed record IpcRequestEnvelope
                 }
 
                 return new RemoveExcludeRuleRequest { TaskId = TaskId, Pattern = Pattern };
+            case "ListRecycle":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "ListRecycle 需要 taskId。";
+                    return null;
+                }
+
+                if (Side is not null && !IsValidSide(Side))
+                {
+                    error = $"ListRecycle 的 side 只能是 a 或 b（收到 '{Side}'）。";
+                    return null;
+                }
+
+                if (Offset is { } recycleOffset && recycleOffset < 0)
+                {
+                    error = $"offset 不能为负（收到 {recycleOffset}）。";
+                    return null;
+                }
+
+                if (Limit is { } recycleLimit && recycleLimit <= 0)
+                {
+                    error = $"limit 必须为正整数（收到 {recycleLimit}）。";
+                    return null;
+                }
+
+                if (Limit is { } recycleTooLarge && recycleTooLarge > PagedTaskQuery.MaxLimit)
+                {
+                    error = $"limit 超过上限 {PagedTaskQuery.MaxLimit}（收到 {recycleTooLarge}）。";
+                    return null;
+                }
+
+                return new ListRecycleRequest
+                {
+                    TaskId = TaskId,
+                    Side = Side,
+                    Offset = Offset ?? 0,
+                    Limit = Limit ?? PagedTaskQuery.DefaultLimit,
+                };
+
+            case "GetRecycleEntry":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "GetRecycleEntry 需要 taskId。";
+                    return null;
+                }
+
+                if (!IsValidSide(Side))
+                {
+                    error = $"GetRecycleEntry 需要 side（a 或 b，收到 '{Side}'）。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(RecyclePath))
+                {
+                    error = "GetRecycleEntry 需要 recyclePath。";
+                    return null;
+                }
+
+                return new GetRecycleEntryRequest
+                {
+                    TaskId = TaskId,
+                    Side = Side!,
+                    RecyclePath = RecyclePath,
+                };
+
+            case "RestoreRecycleEntry":
+                if (string.IsNullOrWhiteSpace(TaskId))
+                {
+                    error = "RestoreRecycleEntry 需要 taskId。";
+                    return null;
+                }
+
+                if (!IsValidSide(Side))
+                {
+                    error = $"RestoreRecycleEntry 需要 side（a 或 b，收到 '{Side}'）。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(RecyclePath))
+                {
+                    error = "RestoreRecycleEntry 需要 recyclePath。";
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(TargetPath))
+                {
+                    // ★ 没有默认目标：宁可拒绕回「恢复到根目录」，也不在这里悄悄兜底。
+                    error = "RestoreRecycleEntry 需要 targetPath（界面默认给的是**推定目标**，用户可改）。";
+                    return null;
+                }
+
+                return new RestoreRecycleEntryRequest
+                {
+                    TaskId = TaskId,
+                    Side = Side!,
+                    RecyclePath = RecyclePath,
+                    TargetPath = TargetPath,
+                };
 
             default:
                 // 不认识的 kind 是**可读的应答**而不是断连接 / 抛异常：
@@ -386,10 +494,17 @@ public sealed record IpcRequestEnvelope
                 // 两者处置完全不同（前者重启 Host，后者升级 UI / 降级功能）。
                 error = $"不认识请求类型 '{Kind}'。"
                     + "支持：ListTasks / GetTaskStatus / StartPreview / GetRunProgress / GetPreviewPage / StartSync / "
-                    + "ListConflicts / GetRecovery / RunRecovery / ListLogs / GetLogTail / Shutdown。";
+                    + "ListConflicts / GetRecovery / RunRecovery / ListLogs / GetLogTail / "
+                    + "ListRecycle / GetRecycleEntry / RestoreRecycleEntry / Shutdown。";
                 return null;
         }
     }
+
+    /// <summary>回收区的 side 参数只接受 <c>a</c> / <c>b</c>（大小写不敏感）。</summary>
+    private static bool IsValidSide(string? side) =>
+        side is not null
+        && (string.Equals(side, "a", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(side, "b", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>解析策略名（未知值一律拒绝，不猜）。</summary>
     private static bool TryParseDecision(string? text, out IpcDecision decision)
@@ -494,6 +609,29 @@ public sealed record IpcRequestEnvelope
                 Kind = remove.Kind,
                 TaskId = remove.TaskId,
                 Pattern = remove.Pattern,
+            },
+            ListRecycleRequest recycle => new IpcRequestEnvelope
+            {
+                Kind = recycle.Kind,
+                TaskId = recycle.TaskId,
+                Side = recycle.Side,
+                Offset = recycle.Offset,
+                Limit = recycle.Limit,
+            },
+            GetRecycleEntryRequest recycleEntry => new IpcRequestEnvelope
+            {
+                Kind = recycleEntry.Kind,
+                TaskId = recycleEntry.TaskId,
+                Side = recycleEntry.Side,
+                RecyclePath = recycleEntry.RecyclePath,
+            },
+            RestoreRecycleEntryRequest restore => new IpcRequestEnvelope
+            {
+                Kind = restore.Kind,
+                TaskId = restore.TaskId,
+                Side = restore.Side,
+                RecyclePath = restore.RecyclePath,
+                TargetPath = restore.TargetPath,
             },
             _ => new IpcRequestEnvelope { Kind = request.Kind },
         };
