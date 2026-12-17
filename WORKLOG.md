@@ -834,3 +834,27 @@ UI 内存量具写了（`tools/FileSync.Experiments/Memory/UiMemoryAcceptanceCom
   新方案以 `docs/experiments/19-UI精简重构方案.md` 为准。
 - 预览 / 冲突 / 恢复 / 回收区界面已移除（CLI 与 Host IPC 能力保留）。
 - T4.6 内存与隔离验收仍未重测。
+
+## 75. 被移出的 UI 完整画面整理为待开发文档（2026-12-17）
+
+### 75.1 背景与做法
+
+按用户要求，把精简时移出的 UI 功能整理到独立的待开发文档：
+`docs/待开发-UI完整画面.md`。覆盖：首次预览 / 决策面 / 执行进度、冲突中心、恢复中心、
+回收区界面（查看 / 定位 / 还原）、独立设置页（排除规则增删）。
+
+文档逐项记录：
+
+- 已有 IPC 契约与 Host 服务（均仍在，恢复 UI 不需要改契约）；
+- UI 交互规格（布局、键位、确认层、只读/写边界、空状态）；
+- 验收清单与已知限制（`PreferA/PreferB/NewOnly` 引擎未实现、回收区 D9 只存 basename、
+  恢复中心写操作必须走 `StartupRecovery`、精简 UI 键位冲突、T4.6 内存待重测）；
+- 当前代码接入点（`UiScreen` / `UiLayout` / `UiConfirm` / `Win32Window` / `HostBridge` / `SessionHost`）
+  与旧实现/旧测试的取回方式（`git show d0fae88^:...`）。
+
+同步链接：`README.md`、`src/FileSync.Ui/README.md`、`docs/experiments/19-UI精简重构方案.md`。
+
+### 75.2 门禁
+
+仅文档改动，未改代码：沿用 §74.4 门禁结果（Build 0 错 0 警；Test 1312 = 1280 通过 / 32 跳过 / 0 失败；
+Format 干净）。

@@ -37,6 +37,7 @@ FileSync.Ui → FileSync.Abstractions
 ## 设计文档
 
 - `docs/experiments/19-UI精简重构方案.md`（本次精简后的画面、按键、字段与契约）
+- `docs/待开发-UI完整画面.md`（被移出的预览/决策进度/冲突/恢复/回收区/独立设置页待开发规格）
 - `docs/UI方案-自绘低内存.md`（历史完整 UI 方案，画面范围已被精简方案取代）
 
 ## 术语
