@@ -324,6 +324,23 @@ public static class TaskCommands
             ? $"  周期对账：每 {configuredInterval} 一次 / 最多 {EffectiveAuditMaxRuns(definition)} 轮一次"
             : "  周期对账：未启用（可用 --audit-interval 开启）");
 
+        // 排除规则：**写入时就把它实际会匹配什么说清楚**。
+        // 写法合法不等于语义符合意图 —— `node_modules` 语法没问题，却排不掉
+        // `node_modules/pkg.js`（逐段精确匹配、段数必须相等）。
+        // 等用户到 status 里才发现已经太晚：中间可能已经跑过几轮全量同步。
+        if (definition.Exclude.Count > 0)
+        {
+            var set = new ExcludeRuleSet(definition.Exclude);
+
+            lines.Add($"  排除规则（{definition.Exclude.Count} 条）：");
+
+            foreach (var rule in set.Rules)
+            {
+                lines.Add($"    {rule.Pattern}");
+                lines.Add($"      {rule.DescribeScope()}");
+            }
+        }
+
         return CommandOutput.Succeed(
             context,
             "task.add",

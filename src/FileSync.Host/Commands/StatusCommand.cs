@@ -196,9 +196,22 @@ public static class StatusCommand
 
         var lines = new List<string> { $"  排除规则（{definition.Exclude.Count} 条，被排除的路径在判定表里不存在）：" };
 
-        foreach (var rule in definition.Exclude)
+        // 逐条回显时**带上它实际匹配什么**：语法刻意最小（不做正则/取反），
+        // 但「node_modules」与「node_modules/」的差别是静默的 —— 前者排不掉整个目录。
+        // 只回显规则文本会让用户以为排掉了，实际全量同步。
+        var set = new ExcludeRuleSet(definition.Exclude);
+
+        foreach (var rule in set.Rules)
         {
-            lines.Add($"    {rule}");
+            lines.Add($"    {rule.Pattern}");
+            lines.Add($"      {rule.DescribeScope()}");
+        }
+
+        // 写法非法而被跳过的规则必须**明确报出来** —— 构造期不抛，跳过就是静默失效。
+        var parsedCount = set.Count;
+        if (parsedCount != definition.Exclude.Count)
+        {
+            lines.Add($"    ⚠ 有 {definition.Exclude.Count - parsedCount} 条规则写法不合法、已被跳过（这些规则不会生效）");
         }
 
         return lines;

@@ -31,6 +31,48 @@ public sealed record ExcludeRule
 
     /// <summary>按 <c>/</c> 分段后的模式段。</summary>
     public required IReadOnlyList<string> Segments { get; init; }
+
+    /// <summary>
+    /// 这条规则**实际会匹配什么**的一句话说明（回显给用户看）。
+    ///
+    /// 为什么需要它：规则的语义有一处**极易误读**的地方，而且误读是静默的 ——
+    /// 规则不带末尾 <c>/</c> 也不是目录前缀时，它走的是**逐段精确匹配、段数必须相等**。
+    /// 于是：
+    /// <list type="bullet">
+    /// <item><c>node_modules</c> 只匹配**根下同名文件**，匹配不到 <c>node_modules/pkg.js</c>；</item>
+    /// <item><c>*.log</c> 只匹配**根下**的 <c>.log</c>，匹配不到 <c>a/b/x.log</c>。</item>
+    /// </list>
+    /// 用户以为「整个目录都排掉了」、实际全量同步 —— 正是项目最不能接受的静默失效。
+    /// 既然语义刻意保持最小（不做正则/取反），就必须把「它到底匹配什么」说清楚。
+    /// </summary>
+    public string DescribeScope()
+    {
+        if (IsDirectoryPrefix)
+        {
+            return $"目录前缀：匹配 {Pattern} 这个目录及其下所有内容";
+        }
+
+        var hasWildcard = Segments.Any(s => s.Contains('*', StringComparison.Ordinal)
+            || s.Contains('?', StringComparison.Ordinal));
+
+        if (Segments.Contains("**", StringComparer.Ordinal))
+        {
+            return "跨层匹配：** 可跨任意层目录（含 0 层）";
+        }
+
+        var depth = Segments.Count;
+
+        if (!hasWildcard)
+        {
+            return depth == 1
+                ? "⚠ 只匹配根目录下同名文件/目录（不递归）。想排掉整个目录请写成 \"" + Pattern + "/\""
+                : $"⚠ 精确匹配 {depth} 层路径（段数必须相等，不递归）";
+        }
+
+        return depth == 1
+            ? "⚠ 只匹配根目录下的同名项（不跨目录）。想匹配任意层级请加 \"**/\" 前缀"
+            : $"匹配 {depth} 层路径（段数必须相等）";
+    }
 }
 
 /// <summary>
