@@ -199,7 +199,7 @@ internal sealed class Win32Window : IDisposable
     {
         var instance = GetModuleHandle(null);
 
-        var windowClass = new WindowClass
+        var windowClass = new WindowClassEx
         {
             Style = CS_HREDRAW | CS_VREDRAW,
             WindowProc = Marshal.GetFunctionPointerForDelegate(_windowProc),
@@ -208,11 +208,14 @@ internal sealed class Win32Window : IDisposable
             Cursor = LoadCursor(IntPtr.Zero, 32512),
             BackgroundBrush = (IntPtr)(COLOR_WINDOW_BRUSH + 1),
             ClassName = WindowClassName,
+            IconSmall = IntPtr.Zero,
         };
 
-        windowClass.Size = (uint)Marshal.SizeOf<WindowClass>();
+        windowClass.Size = (uint)Marshal.SizeOf<WindowClassEx>();
 
-        if (RegisterClass(ref windowClass) == 0)
+        // RegisterClassExW 要的是 **WNDCLASSEX**（80 字节），不是 11 字段的那个畸形结构体。
+        // 用错会静默地把 cbSize 当成 style（T4.6 修的那起错位事故）。
+        if (RegisterClassEx(ref windowClass) == 0)
         {
             return Marshal.GetLastWin32Error();
         }
@@ -355,9 +358,12 @@ internal sealed class Win32Window : IDisposable
     private void OnGetMinMaxInfo(IntPtr lParam)
     {
         // 最小窗口尺寸：勉强放得下两栏。太小的话布局会退化成一列，自绘会很难看。
+        //
+        // 写的是 ptMinTrackSize（偏移 24 处的 POINT）。旧代码写的 MinTrackX/MinTrackY
+        // 落在偏移 32/36，既不是 ptMinTrackSize 也不是 ptMaxTrackSize —— 等于从来没生效过。
         var info = Marshal.PtrToStructure<MinMaxInfo>(lParam);
-        info.MinTrackX = 480;
-        info.MinTrackY = 320;
+        info.MinTrackSize.X = 480;
+        info.MinTrackSize.Y = 320;
         Marshal.StructureToPtr(info, lParam, false);
     }
 
@@ -3861,6 +3867,24 @@ internal sealed class Win32Window : IDisposable
         public int Bottom;
     }
 
+    /// <summary>
+    /// <c>PAINTSTRUCT</c>（
+    /// <c>HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32];</c>）。
+    ///
+    /// ### 必须与 Win32 声明逐字节一致（T4.6 修的一起真事故）
+    ///
+    /// 旧定义只有 6 个字段（56 字节），**漏掉了 <c>rgbReserved[32]</c>**，而真实结构体是 72 字节。
+    /// <c>BeginPaint</c> 会无条件写满 72 字节到调用方给的栈槽 ——
+    /// 于是每次 <c>WM_PAINT</c> 都越界写 16 字节，踩到栈上的 /GS 守卫，
+    /// 进程直接 <c>0xC0000409</c>（STATUS_STACK_BUFFER_OVERRUN）崩掉。
+    ///
+    /// 这个 bug 从 T4.2 就存在，一直到 T4.6 才被发现，因为**没有任何用例真正创建过窗口**
+    /// （<c>tests/</c> 里 <c>Win32Window</c> 零引用）。症状还依赖栈布局：
+    /// 同样的 56 字节结构体在独立探针里不崩，在产品 <c>Paint()</c> 的栈帧里必崩。
+    ///
+    /// 修法上不要“加够 32 字节的填充就算”，要按字段名对齐 —— 以后有人要用
+    /// <c>fRestore</c>/<c>fIncUpdate</c> 时不会又踩一遍。
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct PaintStruct
     {
@@ -3869,7 +3893,10 @@ internal sealed class Win32Window : IDisposable
         public Rect PaintRect;
         public int Restore;
         public int IncUpdate;
-        public Rect ClipRect;
+
+        /// <summary>Win32 保留区（32 字节）。**不能删**：删了就回到 56 字节越界写。</summary>
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+        public byte[] Reserved;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -3883,20 +3910,42 @@ internal sealed class Win32Window : IDisposable
         public Point Location;
     }
 
+    /// <summary>
+    /// <c>MINMAXINFO</c> —— <b>五个 POINT，40 字节</b>。
+    ///
+    /// 旧定义是 7 个字段、48 字节，而且字段语义整个错：
+    /// <c>MinTrackX</c>/<c>MinTrackY</c> 落在偏移 32/36，而真实的 <c>ptMinTrackSize</c>
+    /// 是偏移 24 处的一个 <c>POINT</c>。后果有两个：
+    /// <list type="number">
+    /// <item>写 <c>MinTrackX/Y</c> 从来没生效过 —— 「最小窗口尺寸 480×320」形同虚设；</item>
+    /// <item><c>StructureToPtr</c> 往系统给的 40 字节缓冲区里写 48 字节，越界 8 字节。</item>
+    /// </list>
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct MinMaxInfo
     {
         public Point Reserved;
         public Point MaxSize;
         public Point MaxPosition;
-        public Point MinTrackSizeWordPad;
-        public int MinTrackX;
-        public int MinTrackY;
-        public Point MaximizePositionWordPad;
+        public Point MinTrackSize;
+        public Point MaxTrackSize;
     }
 
+    /// <summary>
+    /// <c>WNDCLASSEX</c>（12 个字段 / 80 字节），配 <c>RegisterClassExW</c>。
+    ///
+    /// 旧定义是 11 个字段、72 字节：带了 <c>cbSize</c> 却**缺 <c>hIconSm</c>**，
+    /// 两边都不对应 —— 而 <c>CharSet.Unicode</c> 解析到的是 <c>RegisterClassW</c>，
+    /// 它按 <c>WNDCLASS</c>（10 字段 / 40 字节、**无 cbSize**）读前 40 字节，于是整体错位一个字段：
+    /// Windows 把 <c>cbSize</c>(0x48) 读成了 <c>style</c>，`CS_HREDRAW|CS_VREDRAW` 从未生效
+    /// （实测 <c>GetClassLongPtr(GCL_STYLE)</c> 返回 0x0048，期望 0x0003），
+    /// 图标/光标/背景刷同样各自错位一格。
+    ///
+    /// 选 <c>WNDCLASSEX</c> 而不是裸 <c>WNDCLASS</c>：现有代码本来就在设 <c>cbSize</c>，
+    /// 走 Ex 版改造最小，而且 Ex 版才能指定小图标（任务栏/Alt+Tab 用的那个）。
+    /// </summary>
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WindowClass
+    private struct WindowClassEx
     {
         public uint Size;
         public uint Style;
@@ -3909,13 +3958,16 @@ internal sealed class Win32Window : IDisposable
         public IntPtr BackgroundBrush;
         public IntPtr MenuName;
         [MarshalAs(UnmanagedType.LPWStr)] public string ClassName;
+
+        /// <summary>小图标（16×16）。0 让系统退回用 <see cref="Icon"/> 缩放。</summary>
+        public IntPtr IconSmall;
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr GetModuleHandle(string? moduleName);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern ushort RegisterClass(ref WindowClass windowClass);
+    private static extern ushort RegisterClassEx(ref WindowClassEx windowClass);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowEx(
@@ -3958,8 +4010,15 @@ internal sealed class Win32Window : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TranslateMessage(ref NativeMessage message);
 
+    // DispatchMessageW 返回 LRESULT（LRESULT = LONG_PTR），**不是 BOOL**。
+    // 旧声明写成 `IntPtr` 却带了 `[return: MarshalAs(UnmanagedType.Bool)]`，
+    // 那是非法的托管/非托管类型组合 —— 一调用就抛 MarshalDirectiveException，
+    // 进程以 0xE0434352（托管未处理异常）退出。
+    //
+    // 症状很有欺骗性：窗口已经建出来了（所以 FindWindow 找得到），
+    // 但因为消息循环在第一次 DispatchMessage 就炸，ShowWindow / WM_PAINT 全没走完，
+    // 于是窗口“存在但不可见”。T4.6 的窗口启动用例正是这么把它抳出来的。
     [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern IntPtr DispatchMessage(ref NativeMessage message);
 
     [DllImport("user32.dll")]
