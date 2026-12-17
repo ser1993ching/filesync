@@ -60,6 +60,8 @@ public sealed class SessionHost
 
     private readonly TaskCenterService? _centers;
 
+    private readonly RecycleCenterService? _recycle;
+
     private readonly Action? _onShutdownRequested;
 
     /// <summary>
@@ -77,11 +79,16 @@ public sealed class SessionHost
     /// <param name="centers">
     /// 中心服务（恢复中心 / 日志用）。为 null 时相关命令一律回「不支持」。
     /// </param>
+    /// <param name="recycle">
+    /// 回收区服务（查看 / 定位 / 还原用）。为 null 时相关命令一律回「不支持」，
+    /// 而不是假装成功 —— 单测只需要列表功能时不必装配整套回收区能力。
+    /// </param>
     public SessionHost(
         PagedTaskQuery query,
         Action? onShutdownRequested = null,
         SyncRunManager? runs = null,
-        TaskCenterService? centers = null)
+        TaskCenterService? centers = null,
+        RecycleCenterService? recycle = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -89,6 +96,7 @@ public sealed class SessionHost
         _onShutdownRequested = onShutdownRequested;
         _runs = runs;
         _centers = centers;
+        _recycle = recycle;
     }
 
     /// <summary>
@@ -425,6 +433,15 @@ public sealed class SessionHost
             case GetLogTailRequest tail:
                 return (GetLogTail(tail), false);
 
+            case ListRecycleRequest recycle:
+                return (await ListRecycleAsync(recycle, ct).ConfigureAwait(false), false);
+
+            case GetRecycleEntryRequest recycleEntry:
+                return (await GetRecycleEntryAsync(recycleEntry, ct).ConfigureAwait(false), false);
+
+            case RestoreRecycleEntryRequest restore:
+                return (await RestoreRecycleAsync(restore, ct).ConfigureAwait(false), false);
+
             case ShutdownRequest:
                 return (new ShutdownResponse(), true);
 
@@ -662,6 +679,124 @@ public sealed class SessionHost
                                       or FileSync.Abstractions.Endpoints.EndpointException)
         {
             return new RunRecoveryResponse { Ok = false, Error = $"恢复失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>回收区列表（**只读**）。</summary>
+    private async ValueTask<IpcResponse> ListRecycleAsync(ListRecycleRequest request, CancellationToken ct)
+    {
+        if (_recycle is null)
+        {
+            return new ListRecycleResponse { Ok = false, Error = "Host 未装配回收区服务，无法查看回收区。" };
+        }
+
+        try
+        {
+            var result = await _recycle
+                .ListAsync(request.TaskId, request.Side, request.Offset, request.Limit, ct)
+                .ConfigureAwait(false);
+
+            return new ListRecycleResponse { Page = result.Page, Summary = result.Summary };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or InvalidDataException
+                                      or TaskConfigurationException
+                                      or TaskStoreException
+                                      or FileSync.Abstractions.Endpoints.EndpointException)
+        {
+            return new ListRecycleResponse { Ok = false, Error = $"读取回收区失败：{ex.Message}" };
+        }
+    }
+
+    /// <summary>查一个回收区条目（**只读**）。</summary>
+    private async ValueTask<IpcResponse> GetRecycleEntryAsync(
+        GetRecycleEntryRequest request,
+        CancellationToken ct)
+    {
+        if (_recycle is null)
+        {
+            return new GetRecycleEntryResponse
+            {
+                Ok = false,
+                Error = "Host 未装配回收区服务，无法查看回收区条目。",
+                ActualKind = "Missing",
+                Note = "Host 未装配回收区服务。",
+            };
+        }
+
+        try
+        {
+            return await _recycle
+                .InspectAsync(request.TaskId, request.Side, request.RecyclePath, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or InvalidDataException
+                                      or TaskConfigurationException
+                                      or TaskStoreException
+                                      or FileSync.Abstractions.Endpoints.EndpointException)
+        {
+            return new GetRecycleEntryResponse
+            {
+                Ok = false,
+                Error = $"读取回收区条目失败：{ex.Message}",
+                ActualKind = "Missing",
+                Note = $"读取回收区条目失败：{ex.Message}",
+            };
+        }
+    }
+
+    /// <summary>还原一条回收区条目（**写操作**：用户已二次确认）。</summary>
+    private async ValueTask<IpcResponse> RestoreRecycleAsync(
+        RestoreRecycleEntryRequest request,
+        CancellationToken ct)
+    {
+        if (_recycle is null)
+        {
+            return new RestoreRecycleEntryResponse
+            {
+                Ok = false,
+                Succeeded = false,
+                Error = "Host 未装配回收区服务，无法还原。",
+                Message = "Host 未装配回收区服务，无法还原。",
+            };
+        }
+
+        try
+        {
+            return await _recycle
+                .RestoreAsync(request.TaskId, request.Side, request.RecyclePath, request.TargetPath, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or InvalidDataException
+                                      or TaskConfigurationException
+                                      or TaskStoreException
+                                      or FileSync.Abstractions.Endpoints.EndpointException)
+        {
+            // ★ 失败时的措辞必须写清「源文件还在回收区」：用户最怕的是「搬一半没了」。
+            return new RestoreRecycleEntryResponse
+            {
+                Ok = false,
+                Succeeded = false,
+                Error = $"还原失败：{ex.Message}",
+                Message = $"还原失败：{ex.Message}。源文件仍在回收区原处，没有被移动。",
+            };
         }
     }
 

@@ -11,6 +11,9 @@ public enum UiConfirmKind
 
     /// <summary>立即执行一次恢复（**写操作**）。</summary>
     RunRecovery,
+
+    /// <summary>把一条回收区条目还原到正式路径（**写操作**）。</summary>
+    RestoreRecycle,
 }
 
 /// <summary>

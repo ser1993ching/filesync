@@ -25,4 +25,7 @@ public enum UiScreen
 
     /// <summary>日志（T4.4）：任务的日志文件与尾部。</summary>
     LogView,
+
+    /// <summary>回收区（阶段 4 界面债）：条目列表 + 推定目标 + 还原（唯一的写）。</summary>
+    RecycleCenter,
 }

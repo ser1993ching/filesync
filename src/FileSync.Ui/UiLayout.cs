@@ -76,6 +76,9 @@ public enum UiAction
     /// <summary>打开日志（L）。</summary>
     OpenLogs,
 
+    /// <summary>打开回收区（T）。</summary>
+    OpenRecycle,
+
     /// <summary>关闭帮助 / 取消当前层（Esc）。</summary>
     Escape,
 
@@ -469,6 +472,9 @@ public static class UiKeyMap
     /// <summary>字符 'L'</summary>
     public const int VkL = 0x4C;
 
+    /// <summary>字符 'T'（回收区 Trash）</summary>
+    public const int VkT = 0x54;
+
     /// <summary>把按键翻译成动作。</summary>
     /// <param name="virtualKey">虚拟键码。</param>
     /// <param name="shift">Shift 是否按下（Shift+Tab 反向切区）。</param>
@@ -494,6 +500,7 @@ public static class UiKeyMap
         VkC => UiAction.OpenConflicts,
         VkR => UiAction.OpenRecovery,
         VkL => UiAction.OpenLogs,
+        VkT => UiAction.OpenRecycle,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

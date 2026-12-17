@@ -62,7 +62,10 @@ public static class IpcCommand
         // 中心服务（恢复中心 / 日志）：同样是 Host 侧的事，UI 只读分页结果。
         var centers = new TaskCenterService(context.DataRoot);
 
-        var host = new SessionHost(query, stopping.Cancel, runs, centers);
+        // 回收区服务（查看 / 定位 / 还原）：查看只读，还原是唯一的写命令且需 UI 二次确认。
+        var recycle = new RecycleCenterService(context.DataRoot);
+
+        var host = new SessionHost(query, stopping.Cancel, runs, centers, recycle);
 
         // 先写就绪信息再开始接受连接：反过来的话脚本读不到「已就绪」就已经有连接进来了。
         if (context.Json)
