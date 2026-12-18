@@ -1,5 +1,7 @@
 # FileSync
 
+![FileSync 图标](assets/filesync-128.png)
+
 Windows 上的**低内存双目录双向同步工具**：把两个文件夹（A 与 B）当作地位对等的两端，自动发现新增、修改、重命名和删除，并把变化安全地同步到另一端。支持本地磁盘与本地磁盘之间、本地磁盘与 NAS（Network Attached Storage，网络附加存储）/ SMB（Server Message Block，服务器消息块，Windows 的文件共享协议）共享目录之间互相同步，NAS 上不需要安装任何代理程序。
 
 - **双向同步**：本地 → NAS、NAS → 本地都是核心能力，默认双向对等（TwoWay）。

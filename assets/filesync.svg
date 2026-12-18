@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>FileSync</title>
+  <desc>两个地位对等的目录 + 双向同步箭头</desc>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#23262E"/>
+  <g fill="#D77800">
+    <rect x="80" y="100.5" width="68" height="15"/>
+    <polygon points="176,108 148,93.0 148,123.0"/>
+    <rect x="108" y="144.5" width="68" height="15"/>
+    <polygon points="80,152 108,137.0 108,167.0"/>
+  </g>
+  <g fill="#E9ECF1">
+    <rect x="26" y="70" width="36" height="52.800000000000004" rx="13"/>
+    <rect x="26" y="94" width="68" height="96" rx="13"/>
+  </g>
+  <g fill="#E9ECF1">
+    <rect x="162" y="70" width="36" height="52.800000000000004" rx="13"/>
+    <rect x="162" y="94" width="68" height="96" rx="13"/>
+  </g>
+</svg>

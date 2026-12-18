@@ -176,13 +176,28 @@ internal sealed class Win32Window : IDisposable
     {
         var instance = GetModuleHandle(null);
 
+        // 窗口图标用**本模块的资源**（<c>&lt;ApplicationIcon&gt;</c> 嵌进去的那份），
+        // 而不是系统的 IDI_APPLICATION —— 否则标题栏 / 任务栏会挂一个系统默认图标。
+        //
+        // .NET SDK 的 Win32 资源生成把 <c>&lt;ApplicationIcon&gt;</c> 的图标组
+        // 放在 **RT_GROUP_ICON id = 32512**，正好是 IDI_APPLICATION 的值
+        // （实测：枚举 exe 资源得到 RT_GROUP_ICON id=32512 + RT_ICON id=1..9）。
+        // 前提由 <c>UiWindowStartupTests</c> 的「可执行文件里确实有这个图标组」用例钉住。
+        var icon = LoadIcon(instance, (IntPtr)32512);
+
+        if (icon == IntPtr.Zero)
+        {
+            // 资源里没有（理论上不会）：退回系统默认图标，绝不给窗口传 NULL。
+            icon = LoadIcon(IntPtr.Zero, (IntPtr)32512);
+        }
+
         var windowClass = new WindowClassEx
         {
             Style = CS_HREDRAW | CS_VREDRAW,
             WindowProc = Marshal.GetFunctionPointerForDelegate(_windowProc),
             Instance = instance,
-            Icon = LoadIcon(IntPtr.Zero, 32512),
-            Cursor = LoadCursor(IntPtr.Zero, 32512),
+            Icon = icon,
+            Cursor = LoadCursor(IntPtr.Zero, (IntPtr)32512),
             BackgroundBrush = (IntPtr)(COLOR_WINDOW_BRUSH + 1),
             ClassName = WindowClassName,
             IconSmall = IntPtr.Zero,
@@ -2656,11 +2671,13 @@ internal sealed class Win32Window : IDisposable
     [DllImport("gdi32.dll", EntryPoint = "SelectObject", ExactSpelling = true)]
     private static extern IntPtr SelectObject(IntPtr deviceContext, IntPtr @object);
 
+    // LoadIconW / LoadCursorW 的第二个参数是 LPCWSTR，但资源 id 要用 MAKEINTRESOURCE
+    // （把 id 放进指针低位）—— 所以类型是 IntPtr，调用方传 (IntPtr)32512。
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadIconW", ExactSpelling = true)]
-    private static extern IntPtr LoadIcon(IntPtr instance, int iconId);
+    private static extern IntPtr LoadIcon(IntPtr instance, IntPtr iconId);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadCursorW", ExactSpelling = true)]
-    private static extern IntPtr LoadCursor(IntPtr instance, int cursorId);
+    private static extern IntPtr LoadCursor(IntPtr instance, IntPtr cursorId);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW", ExactSpelling = true)]
     private static extern int MessageBox(IntPtr hwnd, string text, string caption, uint type);

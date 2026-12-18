@@ -1030,3 +1030,97 @@ user32  TranslateMessage    YES
   本轮的新改动（UI 层 P/Invoke + 排除规则计数）不触及 NAS 路径。
 - `docs/` 下的规范文档仍只读；本轮的 UI 行为调整只改了 `src/**` 与 `tests/**`。
 - T4.6 精简 UI 内存与隔离验收仍未重测。
+
+## 78. 应用图标：设计、生成与接线（2026-12-18）
+
+### 78.1 背景
+
+项目此前**没有任何图标资源**：窗口类挂的是系统的 `IDI_APPLICATION`（32512），
+可执行文件也没有 `<ApplicationIcon>`。资源管理器、任务栏、Alt-Tab 里
+FileSync 长得和随便一个 Win32 程序一样。
+
+### 78.2 设计意图（都来自本项目的真实特点）
+
+1. **两个一模一样的文件夹** —— 产品把 A / B 两端当作「**地位对等**」的两端（README 首句）。
+   所以两端**完全相同**（同样大小、同样形状、标签都在左上）。
+   ★ 刻意**不做镜像**：镜像会被读成「主目录 → 副目录」，与「对等」相悖。
+   （设计过程中先画了镜像版，截图复核时自己否掉了。）
+2. **中间两条反向箭头** —— 默认策略是 TwoWay 对等双向同步；
+   KeepBoth（保留双方版本）意味着两个方向都要真正走一遍数据，不是单向复制。
+3. **箭头画在文件夹之下** —— 箭杆从文件夹背后探出、箭头抵住对面文件夹，
+   读起来就是「数据在两端之间来回搬运」。
+   （前一版箭头画在文件夹之上，橙色戳在白块上，很脏。）
+4. **扁平纯几何、无渐变** —— 与 UI 的零框架 GDI 自绘风格一致。
+
+配色取自 UI 自身的常量：徽章 `#23262E`（深石墨）、文件夹 `#E9ECF1`（与面板灰 `#F7F7F7` 同族）、
+箭头 `#D77800`（**UI 强调色** `ColorAccent`）。
+
+### 78.3 产物
+
+- `assets/filesync.svg` —— **矢量源文件**（唯一真相，可编辑）
+- `assets/filesync.ico` —— 9 个尺寸（16/20/24/32/40/48/64/128/256），已接进
+  `FileSync.Ui.csproj` 的 `<ApplicationIcon>`
+- `assets/filesync-<n>.png` —— 各尺寸预览
+- `tools/icon/make-icon.py` —— 生成器（Pillow，开发期工具，不参与 .NET 构建门禁）
+- `assets/README.md` —— 设计意图、配色来源、重新生成的方法
+
+**SVG 与 PNG 严格同构**：SVG 用的是和 PIL 绘制**同一组图元**
+（圆角矩形 + 多边形），不是手工路径 —— 手工路径一旦写死就与实现分家。
+校验方式：解析 SVG 的图元用 PIL 重绘，与 `filesync-256.png` **逐像素比对，0 差异**。
+
+### 78.4 .ico 的格式：小的用 BMP、大的用 PNG（故意）
+
+- PNG 压缩体积小（整个 `.ico` 约 55 KB）；
+- BMP 是**未压缩像素**，测试侧可以**纯托管**解析
+  （ICONDIR → ICONDIRENTRY → BITMAPINFOHEADER → BGRA），
+  直接断言「图标里真的有那个品牌橙」—— 不用引 PNG 解码库，也不用跨进程读 GDI。
+
+### 78.5 接线：窗口图标
+
+.NET SDK 的 Win32 资源生成把 `<ApplicationIcon>` 的图标组放在
+**RT_GROUP_ICON id=32512**（实测枚举 exe 资源得到 RT_GROUP_ICON id=32512 + RT_ICON id=1..9）——
+正好是 `IDI_APPLICATION` 的值。所以窗口图标改成：
+
+```csharp
+var icon = LoadIcon(instance, (IntPtr)32512);   // 取本模块的资源
+if (icon == IntPtr.Zero) { icon = LoadIcon(IntPtr.Zero, (IntPtr)32512); }  // 兜底，绝不传 NULL
+```
+
+★ 这依赖 SDK 的资源 id 行为（**外部假设**），所以配了门禁钉住。
+
+### 78.6 踩过的坑
+
+1. **跨进程读 GDI 图标会崩**：GDI 对象是进程内的，跨进程拿到的 `HICON`
+   在本进程 `DrawIconEx` 直接 `AccessViolationException`；
+   `LoadImageW` 从「以镜像资源方式加载的 exe」取图标也一样崩。
+   ⇒ 只能**在测试进程里直接解析 .ico 的字节**。
+2. **BMP 是 BGRA 不是 RGBA**：按 RGBA 读会得到「R=0x00, G=0x78, B=0xD7」这种反的结论，
+   一开始以为图标里没有橙色。通道顺序写错，断言就永远红。
+3. **缩放后精确色会消失**：64×64 的箭头被抗锯齿混合后，精确的 `#D77800` 只剩 **6 个像素**
+   （32×64 那一帧是 0 个）。所以断言改成「品牌橙邻域」
+   （R>0x90、0x40<G<0xA8、B<0x60），精确色值改在 **SVG 源文件**里查（那是字面值）。
+4. **`ICONDIRENTRY` 字段偏移**：`dwBytesInRes` 在 **+8**、`dwImageOffset` 在 **+12**
+   （不是 +4/+8）。写错就是「数据范围不对」。
+5. `LoadIcon` / `LoadCursor` 的第二个参数类型从 `int` 改成 `IntPtr` ——
+   Win32 签名是 `LPCWSTR`，资源 id 要用 `MAKEINTRESOURCE`（把 id 放进指针低位）。
+
+### 78.7 新增门禁
+
+| 用例 | 抓什么 | 需要桌面 |
+|---|---|---|
+| `UiWindowStartupTests.可执行文件里有应用图标组` | SDK 改了 RT_GROUP_ICON 的 id → 窗口图标静默变回系统默认 | 是 |
+| `UiWindowStartupTests.图标资源里有本项目的强调橙而不是系统默认图标` | 图标资源被换过 / 配色改了 | 否 |
+| `UiWindowStartupTests.图标源文件用的是UI强调色` | SVG 源文件的字面色值 | 否 |
+| `UiWindowStartupTests.图标资源包含全部需要的尺寸` | 缺尺寸 → Windows 临时缩放、看起来发虚 | 否 |
+
+### 78.8 验收
+
+- 真机截图复核：原生标题栏显示完整标题 **且左侧挂着新图标**
+  （16×16 下深色徽章 + 两个白色文件夹 + 橙色箭头，清晰可辨）；
+- 真机 UI 脚本（`tools/ui-check/run-ui-check.ps1`）11 项全绿，退出码 0。
+
+### 78.9 门禁
+
+- Build：`dotnet build FileSync.sln --nologo` **11 项目 0 错误 0 警告**
+- Test：**1326 项 = 1294 通过 / 32 跳过 / 0 失败**（不设 SMB）
+- Format：`dotnet format FileSync.sln --verify-no-changes --no-restore` 干净

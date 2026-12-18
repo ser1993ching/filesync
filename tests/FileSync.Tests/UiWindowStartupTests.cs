@@ -138,6 +138,12 @@ public sealed class UiWindowStartupTests
     private const uint ExpectedStyle = CS_HREDRAW | CS_VREDRAW;
     private const uint WM_CLOSE = 0x0010;
 
+    /// <summary>RT_GROUP_ICON。</summary>
+    private static readonly IntPtr RT_GROUP_ICON = (IntPtr)14;
+
+    /// <summary>LOAD_LIBRARY_AS_DATAFILE：只当数据文件打开 exe（不执行它的入口点）。</summary>
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr FindWindow(string? className, string? windowName);
 
@@ -155,6 +161,19 @@ public sealed class UiWindowStartupTests
     // 显式绑 W 变体：默认的 CharSet.Ansi 会探测到 GetWindowTextA（同样会把标题读成 ANSI 字节）。
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW", ExactSpelling = true)]
     private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadLibraryExW", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr LoadLibraryEx(string fileName, IntPtr file, uint flags);
+
+    [DllImport("kernel32.dll", EntryPoint = "FindResourceW", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+
+    [DllImport("kernel32.dll", EntryPoint = "SizeofResource", ExactSpelling = true, SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+
+    [DllImport("kernel32.dll", EntryPoint = "FreeLibrary", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FreeLibrary(IntPtr module);
 
     /// <summary>
     /// 起一个真实的 <c>FileSync.Ui.exe</c>。
@@ -227,6 +246,196 @@ public sealed class UiWindowStartupTests
         finally
         {
             process.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 校验 exe 里确实有应用图标组。
+    ///
+    /// 窗口图标靠 <c>LoadIconW(hInstance, MAKEINTRESOURCE(32512))</c> 取，
+    /// 而这个 32512 是 .NET SDK 的 Win32 资源生成器放 RT_GROUP_ICON 的位置
+    /// （实测枚举得到 RT_GROUP_ICON id=32512 + RT_ICON id=1..9）。
+    ///
+    /// 这是个**外部假设**（依赖 SDK 的行为），所以要有用例钉住 ——
+    /// SDK 一旦改了 id，窗口图标会静默变回系统默认图标，而界面看起来「只是图标不对」，
+    /// 不会有任何报错。
+    /// </summary>
+    [UiDesktopFact]
+    public void 可执行文件里有应用图标组()
+    {
+        var exe = Path.Combine(AppContext.BaseDirectory, "FileSync.Ui.exe");
+
+        Assert.True(File.Exists(exe), $"未找到 FileSync.Ui.exe：{exe}");
+
+        var module = LoadLibraryEx(exe, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+
+        Assert.True(module != IntPtr.Zero, $"LoadLibraryEx 打不开 {exe}（Win32 {Marshal.GetLastWin32Error()}）。");
+
+        try
+        {
+            var group = FindResource(module, (IntPtr)32512, RT_GROUP_ICON);
+
+            Assert.True(
+                group != IntPtr.Zero,
+                "FileSync.Ui.exe 里没有 RT_GROUP_ICON id=32512 —— "
+                + "窗口图标会静默退回系统默认图标（界面看起来「只是图标不对」，不会有任何报错）。"
+                + "检查 <ApplicationIcon> 是否还指向 assets/filesync.ico。");
+
+            Assert.True(SizeofResource(module, group) > 0, "图标组资源长度是 0。");
+        }
+        finally
+        {
+            FreeLibrary(module);
+        }
+    }
+
+    /// <summary>
+    /// 跑起来的窗口**确实挂着我们的图标**（而不是系统默认图标）。
+    ///
+    /// 判据不是「图标句柄非空」——系统默认图标也非空。
+    /// 判据是**像素**：把图标资源里的 64×64 那一帧解出来，检查里面有没有
+    /// 本项目专有的强调橙。系统默认图标绝不含这个颜色。
+    ///
+    /// ### 为什么在测试进程里解资源、而不是去画远端窗口的图标
+    ///
+    /// GDI 对象（DC、位图、图标句柄）是**进程内**的：
+    /// 跨进程拿到的 <c>HICON</c> 在本进程里 <c>DrawIconEx</c> 会直接崩
+    /// （实测：<c>AccessViolationException</c>）。所以「跨进程画图标」这条路走不通。
+    ///
+    /// 而 <c>assets/filesync.ico</c> 的**小尺寸条目是 BMP 格式**（未压缩像素），
+    /// 可以纯托管解析：ICONDIR → ICONDIRENTRY → BITMAPINFOHEADER → BGRA 像素。
+    /// 这条路不引 PNG 解码库、不跨进程、不依赖 GDI 共享句柄。
+    /// </summary>
+    [Fact]
+    public void 图标资源里有本项目的强调橙而不是系统默认图标()
+    {
+        var bytes = File.ReadAllBytes(IconPath());
+
+        // ICONDIR：reserved(2) type(2) count(2)
+        Assert.Equal((ushort)0, BitConverter.ToUInt16(bytes, 0));
+        Assert.Equal((ushort)1, BitConverter.ToUInt16(bytes, 2));
+
+        var count = BitConverter.ToUInt16(bytes, 4);
+        Assert.True(count >= 9, $".ico 里只有 {count} 个尺寸条目，至少要有 9 个。");
+
+        // 取 64×64 那一条
+        // ICONDIRENTRY 布局：bWidth(1) bHeight(1) bColorCount(1) bReserved(1)
+        //                   wPlanes(2) wBitCount(2) dwBytesInRes(4) dwImageOffset(4)
+        var entry = -1;
+        var dataOffset = 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            var at = 6 + (16 * i);
+            var width = bytes[at] == 0 ? 256 : bytes[at];
+            var height = bytes[at + 1] == 0 ? 256 : bytes[at + 1];
+
+            if (width == 64 && height == 64)
+            {
+                entry = at;
+                dataOffset = (int)BitConverter.ToUInt32(bytes, at + 12);
+
+                break;
+            }
+        }
+
+        Assert.True(entry >= 0, ".ico 里没有 64×64 的条目。");
+
+        var size = (int)BitConverter.ToUInt32(bytes, entry + 8);
+        Assert.True(size > 0 && dataOffset + size <= bytes.Length, "64×64 条目的数据范围不对。");
+
+        var blob = bytes.AsSpan(dataOffset, size).ToArray();
+
+        // 条目必须是 BMP（不是 PNG）—— 本用例靠解析 BGRA 像素，PNG 就解不了
+        Assert.False(
+            blob.Length > 8 && blob[0] == 0x89 && blob[1] == 0x50,
+            "64×64 条目是 PNG 编码 —— 测试侧解析不了像素。改用 tools/icon/make-icon.py 重新生成"
+            + "（小尺寸必须是 BMP，>=128 才用 PNG）。");
+
+        // BITMAPINFOHEADER：biSize(4) biWidth(4) biHeight(4) biPlanes(2) biBitCount(2)
+        var biWidth = BitConverter.ToInt32(blob, 4);
+        var biHeight = BitConverter.ToInt32(blob, 8);
+        var bitCount = BitConverter.ToUInt16(blob, 14);
+
+        Assert.Equal(64, biWidth);
+        Assert.Equal(128, biHeight);  // 图标位图的高度是 XOR+AND 两倍
+        Assert.Equal((ushort)32, bitCount);
+
+        // 像素从 BITMAPINFOHEADER(40 字节) 之后开始，**BGRA** 顺序（B 在前）
+        var pixels = blob.AsSpan(40, 64 * 64 * 4);
+
+        var orange = 0;
+
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            var b = pixels[i];
+            var g = pixels[i + 1];
+            var r = pixels[i + 2];
+
+            // 品牌橙 #D77800 的「邻域」：红高、绿中、蓝低。
+            // 用邻域而不是精确值：缩放到 64×64 时箭头边缘必然被抗锯齿混合，
+            // 精确的 #D77800 只剩 6 个像素（实测），太脆。
+            // 系统默认图标里连一个这种像素都没有。
+            if (r > 0x90 && g > 0x40 && g < 0xA8 && b < 0x60)
+            {
+                orange++;
+            }
+        }
+
+        Assert.True(
+            orange > 0,
+            "图标里找不到本项目的品牌橙（#D77800 邻域）—— 图标资源被换过了，"
+            + "或生成脚本的配色改了（见 tools/icon/make-icon.py）。");
+    }
+
+    /// <summary>
+    /// 图标源文件用的是 UI 的强调色常量。
+    ///
+    /// 渲染后的 .ico 里精确的 <c>#D77800</c> 会被抗锯齿稀释，这条查的是
+    /// <b>源文件里的字面值</b> —— 也就是「设计上就是这个色」。
+    /// </summary>
+    [Fact]
+    public void 图标源文件用的是UI强调色()
+    {
+        var svg = Path.Combine(AppContext.BaseDirectory, "assets", "filesync.svg");
+
+        Assert.True(File.Exists(svg), $"未找到图标源文件：{svg}");
+
+        var text = File.ReadAllText(svg);
+
+        Assert.Contains("#D77800", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("#23262E", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("#E9ECF1", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>图标资源文件路径（随测试输出一起拷贝）。</summary>
+    private static string IconPath() =>
+        Path.Combine(AppContext.BaseDirectory, "assets", "filesync.ico");
+
+    /// <summary>
+    /// .ico 里的尺寸条目要齐全：Windows 会按显示 DPI 选最合适的那一帧，
+    /// 缺了就会临时缩放，看起来发虚。
+    /// </summary>
+    [Fact]
+    public void 图标资源包含全部需要的尺寸()
+    {
+        var ico = Path.Combine(AppContext.BaseDirectory, "assets", "filesync.ico");
+
+        Assert.True(File.Exists(ico), $"未找到图标资源：{ico}");
+
+        var bytes = File.ReadAllBytes(ico);
+        var count = BitConverter.ToUInt16(bytes, 4);
+        var sizes = new List<int>();
+
+        for (var i = 0; i < count; i++)
+        {
+            var at = 6 + (16 * i);
+            sizes.Add(bytes[at] == 0 ? 256 : bytes[at]);
+        }
+
+        foreach (var expected in new[] { 16, 20, 24, 32, 40, 48, 64, 128, 256 })
+        {
+            Assert.True(sizes.Contains(expected), $".ico 里缺 {expected}×{expected} 这一帧（现有：{string.Join(",", sizes)}）。");
         }
     }
 

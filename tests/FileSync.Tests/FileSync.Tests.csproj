@@ -58,4 +58,12 @@
           CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- 应用图标资源：用例要校验 .ico 里真的有本项目的强调橙（纯托管解 BMP 像素）、
+       以及 SVG 源文件用的就是这个强调色。 -->
+  <ItemGroup>
+    <None Include="..\..\assets\filesync.ico;..\..\assets\filesync.svg"
+          Link="assets\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

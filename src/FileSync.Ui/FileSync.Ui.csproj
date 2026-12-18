@@ -6,6 +6,8 @@
     <AssemblyName>FileSync.Ui</AssemblyName>
     <UseWindowsForms>false</UseWindowsForms>
     <UseWPF>false</UseWPF>
+    <!-- 可执行文件图标（资源管理器 / Alt-Tab / 文件属性）。矢量源见 assets/filesync.svg。 -->
+    <ApplicationIcon>..\..\assets\filesync.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
