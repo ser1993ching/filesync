@@ -229,8 +229,8 @@ internal sealed partial class Win32Window
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
 
-        // ③ 筛选状态 + [详细] 提示（右对齐）。
-        var hint = _drawerOpen ? "[详细] 已展开（Tab）" : "[详细] 配置（Tab）";
+        // ③ 筛选 / 抽屉状态（右对齐；不写快捷键提示）。
+        var hint = _drawerOpen ? "详细配置：已展开" : "详细配置：已收起";
         var hintWidth = ScaleForDpi(160);
         var hintLeft = Math.Max(0, area.Right - hintWidth - padding);
 
@@ -309,7 +309,7 @@ internal sealed partial class Win32Window
         {
             Left = 0,
             Top = _pairLayout.RowsTop,
-            Right = _layout.ClientWidth,
+            Right = _pairLayout.BodyRight,
             Bottom = _pairLayout.RowsTop + _pairLayout.RowsHeight,
         };
 
@@ -326,8 +326,18 @@ internal sealed partial class Win32Window
         var visible = _pairLayout.VisibleRows;
         var end = Math.Min(rows.Count, _fileScrollTop + visible);
 
+        // 行区不能画到底栏上（底栏是通用布局给的，比双列布局里的 28px 高）。
+        var bottom = Math.Min(_pairLayout.RowsTop + _pairLayout.RowsHeight, _layout.ActionBarTop);
+
         for (var i = _fileScrollTop; i < end; i++)
         {
+            var top = _pairLayout.RowsTop + ((i - _fileScrollTop) * _pairLayout.RowHeight);
+
+            if (top + _pairLayout.RowHeight > bottom)
+            {
+                break;
+            }
+
             DrawFilePairRow(dc, rows[i], i - _fileScrollTop, i);
         }
     }
@@ -344,7 +354,7 @@ internal sealed partial class Win32Window
         {
             DrawPanel(
                 dc,
-                new Rect { Left = 0, Top = top, Right = _layout.ClientWidth, Bottom = bottom },
+                new Rect { Left = 0, Top = top, Right = _pairLayout.BodyRight, Bottom = bottom },
                 ColorSelection);
 
             // 左侧强调条：与任务列表一致（选中行靠它，不只靠底色）。
@@ -470,7 +480,7 @@ internal sealed partial class Win32Window
             // ★ 有数据但当前筛选下为空 —— 必须说清是筛选造成的，
             // 否则用户会以为「文件都不见了」。
             title = "当前筛选下没有文件";
-            detail = "按 F 清空筛选试试。";
+            detail = "清空筛选条件试试。";
         }
 
         var centerY = area.Top + ((area.Bottom - area.Top) / 2) - _pairLayout.RowHeight;
@@ -563,7 +573,7 @@ internal sealed partial class Win32Window
         DrawTextBlock(
             dc,
             new Rect { Left = area.Left + padding, Top = area.Bottom - _pairLayout.RowHeight - padding, Right = area.Right - padding, Bottom = area.Bottom - padding },
-            "完整编辑：Esc 返回列表 → Enter",
+            "完整编辑在配置详情页。",
             ColorFaint,
             _fontUi,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -572,13 +582,14 @@ internal sealed partial class Win32Window
     /// <summary>底栏：状态 + 快捷键。</summary>
     private void DrawFilePairActionBar(IntPtr dc)
     {
-        var message = _fileNotice
-            ?? (_files.Available ? _files.RangeText : _files.Problem);
+        var message = _fileSearchActive
+            ? $"筛选：{_fileSearchBuffer}▏"
+            : _fileNotice
+                ?? (_files.Available ? _files.RangeText : _files.Problem);
 
         DrawActionBar(
             dc,
-            message,
-            "↑↓ 选择   PgUp/PgDn 翻页   Tab 详细配置   ←/→ 缩进   F 筛选   F5 重新分析   Esc 返回   F1 帮助");
+            message);
     }
 
     /// <summary>方向的中文标签（工具条与抽屉共用）。</summary>
@@ -685,6 +696,20 @@ internal sealed partial class Win32Window
                 _showHelp = !_showHelp;
                 break;
 
+            case UiAction.ToggleHideExcluded:
+                // 隐藏被排除规则跳过的文件（最常用的一条筛选）。
+                _fileFilter.HideExcluded = !_fileFilter.HideExcluded;
+                _fileSelected = -1;
+                break;
+
+            case UiAction.CategoryPrevious:
+                CycleFileCategory(-1);
+                break;
+
+            case UiAction.CategoryNext:
+                CycleFileCategory(1);
+                break;
+
             default:
                 // 字母键不作为页面快捷键（避免误触）；筛选靠 F 键进入输入态。
                 switch (virtualKey)
@@ -692,17 +717,6 @@ internal sealed partial class Win32Window
                     case UiKeyMap.VkF:
                         _fileSearchActive = true;
                         _fileSearchBuffer = _fileFilter.PathContains;
-                        break;
-
-                    case UiKeyMap.VkSpace:
-                        // 空格 = 切换「隐藏已排除」（最常用的一条筛选）。
-                        _fileFilter.HideExcluded = !_fileFilter.HideExcluded;
-                        _fileSelected = -1;
-                        break;
-
-                    case UiKeyMap.VkLeft:
-                    case UiKeyMap.VkRight:
-                        CycleFileCategory(virtualKey == UiKeyMap.VkRight ? 1 : -1);
                         break;
 
                     default:

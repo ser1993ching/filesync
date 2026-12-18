@@ -129,7 +129,7 @@ public sealed class UiConfigView
         Dirty = false;
         Screen = UiScreen.ConfigDetail;
         SelectedIndex = 1;
-        Status = "配置已加载。Enter 编辑当前字段，S 保存，L 看日志与完成项，Esc 返回。";
+        Status = "配置已加载。";
         Problem = null;
         CancelEdit();
     }
@@ -142,7 +142,7 @@ public sealed class UiConfigView
         Dirty = false;
         Screen = UiScreen.ConfigDetail;
         SelectedIndex = 1;
-        Status = "新建任务配置：Enter 编辑字段，A 添加排除规则，S 保存。";
+        Status = "新建任务配置。";
         Problem = null;
         CancelEdit();
     }
@@ -307,7 +307,7 @@ public sealed class UiConfigView
         }
         else
         {
-            Status = "已修改，按 S 保存。";
+            Status = "已修改（尚未保存）。";
         }
 
         return true;
@@ -384,7 +384,7 @@ public sealed class UiConfigView
     {
         _addingRule = true;
         _editKey = "exclude:new";
-        Status = "输入排除规则后按 Enter 确认（还要按 S 才会写入 Host）。";
+        Status = "输入排除规则后确认（还需要保存才会写入 Host）。";
         Problem = null;
 
         return string.Empty;
@@ -406,7 +406,7 @@ public sealed class UiConfigView
             _editKey = null;
             Dirty = true;
             Select(MainFieldCount + _excludes.Count - 1);
-            Status = "已添加排除规则，按 S 保存。";
+            Status = "已添加排除规则（尚未保存）。";
             Problem = null;
             return true;
         }
@@ -476,7 +476,7 @@ public sealed class UiConfigView
 
         _editKey = null;
         Dirty = true;
-        Status = "已修改，按 S 保存。";
+        Status = "已修改（尚未保存）。";
         Problem = null;
 
         return true;
@@ -506,7 +506,7 @@ public sealed class UiConfigView
         _excludes.RemoveAt(field.ExcludeIndex);
         Dirty = true;
         ClampSelection();
-        Status = $"已删除排除规则「{removed}」，按 S 保存。";
+        Status = $"已删除排除规则「{removed}」（尚未保存）。";
         Problem = null;
 
         return removed;
@@ -576,7 +576,7 @@ public sealed class UiConfigView
 
         if (field.Kind == UiConfigFieldKind.ExcludeRule)
         {
-            return "排除规则：相对路径通配（如 *.tmp、build/、**/node_modules/）。Enter 编辑，Delete 删除，A 新增。";
+            return "排除规则：相对路径通配（如 *.tmp、build/、**/node_modules/）。";
         }
 
         return field.Key switch
@@ -585,8 +585,8 @@ public sealed class UiConfigView
             "name" => "任务显示名。",
             "rootA" => "A 端同步 root（本地目录或 \\\\服务器\\共享 形式）。",
             "rootB" => "B 端同步 root。",
-            "direction" => "同步方向：Enter 循环切换。",
-            "conflictPolicy" => "冲突策略：Enter 循环切换。引擎当前只实现 KeepBoth。",
+            "direction" => "同步方向：切换取值。",
+            "conflictPolicy" => "冲突策略：切换取值。引擎当前只实现 KeepBoth。",
             "deleteModeA" => "A 侧删除策略：回收区（可恢复）或永久删除（不可恢复）。",
             "deleteModeB" => "B 侧删除策略：回收区（可恢复）或永久删除（不可恢复）。",
             "ack" => "选择永久删除时必须设为「是」，否则 Host 会拒绝保存。",

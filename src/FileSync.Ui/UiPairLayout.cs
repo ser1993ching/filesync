@@ -50,7 +50,9 @@ public readonly record struct UIFilePairLayout(
     int ActionBarHeight,
     int RowHeight,
     int DrawerWidth,
-    bool IsCompact)
+    bool IsCompact,
+    int HelpLeft,
+    int HelpWidth)
 {
     /// <summary>工具条高度（DPI 96）：一行筛选控件。</summary>
     public const int ToolbarHeightPx = 36;
@@ -75,6 +77,12 @@ public readonly record struct UIFilePairLayout(
 
     /// <summary>窗口窄于它就进紧凑模式（抽屉更窄、传输带更细）。</summary>
     public const int CompactThresholdPx = 640;
+
+    /// <summary>右侧「快捷键与操作说明」板块的期望宽度（DPI 96）。</summary>
+    public const int PreferredHelpWidthPx = 260;
+
+    /// <summary>右侧说明板块的最小宽度（DPI 96）。</summary>
+    public const int MinHelpWidthPx = 180;
 
     /// <summary>可见的数据行数（至少 1 —— 再小的窗口也要能看见一行）。</summary>
     public int VisibleRows => Math.Max(1, RowsHeight / Math.Max(1, RowHeight));
@@ -110,9 +118,16 @@ public readonly record struct UIFilePairLayout(
         // 中间传输带：紧凑时压到 32 像素，但仍必须放得下三个 ASCII 箭头字符。
         var transfer = compact ? 32 : Math.Max(TransferWidthPx, Scaled(TransferWidthPx, scale));
 
+        // 右侧「快捷键与操作说明」板块：宽窗口用期望宽度，紧凑模式折半。
+        // 必须给两列 + 传输带留位置（每列至少 MinColumnWidthPx），极小窗口直接让位（HelpWidth = 0）。
+        var preferredHelp = Math.Max(MinHelpWidthPx, Scaled(PreferredHelpWidthPx, scale));
+        var desiredHelp = compact ? Math.Max(MinHelpWidthPx / 2, preferredHelp / 2) : preferredHelp;
+        var maxHelp = Math.Max(0, width - ((MinColumnWidthPx * 2) + transfer));
+        var helpWidth = Math.Clamp(desiredHelp, 0, maxHelp);
+
         // ★ 两列等宽是「左右对齐」的前提。剩余宽度先给两列，剩余不足时才让传输带负起责任
         //   —— 但传输带已经是最小值了，所以最终还是得由列来吸收（每列至少 1 像素，绝不出现负宽）。
-        var bodyWidth = Math.Max(1, width);
+        var bodyWidth = Math.Max(2, width - helpWidth);
         var allocatable = Math.Max(2, bodyWidth - transfer);
         var columnA = Math.Max(1, allocatable / 2);
         var columnB = Math.Max(1, allocatable - columnA);
@@ -147,8 +162,13 @@ public readonly record struct UIFilePairLayout(
             ActionBarHeight: Math.Max(0, Math.Min(actionBar, height)),
             RowHeight: rowHeight,
             DrawerWidth: drawerWidth,
-            IsCompact: compact);
+            IsCompact: compact,
+            HelpLeft: columnA + transfer + columnB,
+            HelpWidth: helpWidth);
     }
+
+    /// <summary>表格区（两列 + 传输带）的右边界 —— 右侧说明板块从这里开始。</summary>
+    public int BodyRight => ColumnBLeft + ColumnBWidth;
 
     /// <summary>抽屉展开时的左边界（从右侧覆盖）。</summary>
     public int DrawerLeft(int clientWidth) => Math.Max(0, Math.Max(1, clientWidth) - DrawerWidth);

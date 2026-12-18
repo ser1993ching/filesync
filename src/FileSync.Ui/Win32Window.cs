@@ -159,6 +159,13 @@ internal sealed partial class Win32Window : IDisposable
     // 当前画面
     private UiScreen _screen = UiScreen.TaskList;
 
+    // 底栏按钮 + 说明板块
+    /// <summary>最近一次执行的操作（右侧说明板块展示它的说明）。</summary>
+    private UiCommand? _lastCommand;
+
+    /// <summary>最近一次算出的按钮落位（画和点用同一份）。</summary>
+    private IReadOnlyList<UiCommandPlacement> _commandBar = [];
+
     public Win32Window(string title, string? pipeName = null, int requestedDpi = 96)
     {
         _title = title;
@@ -455,24 +462,7 @@ internal sealed partial class Win32Window : IDisposable
         var shift = (GetKeyState(0x10) & 0x8000) != 0;
         var action = UiKeyMap.Translate(virtualKey, shift);
 
-        switch (_screen)
-        {
-            case UiScreen.TaskList:
-                HandleTaskListKey(action);
-                break;
-
-            case UiScreen.ConfigDetail:
-                HandleConfigKey(action);
-                break;
-
-            case UiScreen.LogView:
-                HandleLogKey(action);
-                break;
-
-            case UiScreen.FilePair:
-                HandleFilePairKey(virtualKey, action);
-                break;
-        }
+        Dispatch(virtualKey, action);
 
         UpdateScrollBar();
         InvalidateRect(hwnd, IntPtr.Zero, false);
@@ -480,6 +470,20 @@ internal sealed partial class Win32Window : IDisposable
 
     private void OnChar(IntPtr wParam)
     {
+        if (_screen == UiScreen.FilePair && _fileSearchActive)
+        {
+            var typed = (char)(wParam.ToInt64() & 0xFFFF);
+
+            // 只追加可打印字符；退格 / 回车 / Esc 走 WM_KEYDOWN，那一条已经处理了。
+            if (typed >= 0x20 && typed != 0x7F)
+            {
+                _fileSearchBuffer += typed;
+                InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            }
+
+            return;
+        }
+
         if (!_input.Active)
         {
             return;
@@ -501,12 +505,31 @@ internal sealed partial class Win32Window : IDisposable
 
     private void OnLeftButtonDown(IntPtr lParam)
     {
+        var point = UnpackPoint(lParam);
+
+        // 浮层优先（模态），其次是底栏按钮，最后才是列表行。
+        if (HandleOverlayClick(point.X, point.Y))
+        {
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            return;
+        }
+
+        RefreshCommandBar();
+
+        var command = UiCommandBar.Hit(_commandBar, point.X, point.Y);
+
+        if (command is not null)
+        {
+            Dispatch(0, command.Action);
+            UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            return;
+        }
+
         if (_input.Active || _confirm.Active || _showHelp)
         {
             return;
         }
-
-        var point = UnpackPoint(lParam);
 
         if (point.X < _layout.DetailLeft
             || point.Y < _layout.DetailTop
@@ -575,6 +598,58 @@ internal sealed partial class Win32Window : IDisposable
         }
 
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
+    }
+
+    /// <summary>浮层上的点击（确认 / 取消 / 确定 / 关闭）。返回 true 表示这次点击已被浮层吃掉。</summary>
+    private bool HandleOverlayClick(int x, int y)
+    {
+        if (_confirm.Active)
+        {
+            var area = UiOverlays.ConfirmArea(_layout.ClientWidth, _layout.ClientHeight);
+            var (ok, cancel) = UiOverlays.ConfirmButtons(area, _dpi);
+
+            if (ok.Contains(x, y))
+            {
+                OnConfirmAccepted();
+            }
+            else if (cancel.Contains(x, y))
+            {
+                _confirm.Cancel();
+            }
+
+            return true;
+        }
+
+        if (_input.Active)
+        {
+            var area = UiOverlays.InputArea(_layout.ClientWidth, _layout.ClientHeight);
+            var (ok, cancel) = UiOverlays.InputButtons(area, _dpi);
+
+            if (ok.Contains(x, y))
+            {
+                SubmitInput();
+            }
+            else if (cancel.Contains(x, y))
+            {
+                CancelInput();
+            }
+
+            return true;
+        }
+
+        if (_showHelp)
+        {
+            var area = UiOverlays.HelpArea(_layout.ClientWidth, _layout.ClientHeight);
+
+            if (UiOverlays.HelpCloseButton(area, _dpi).Contains(x, y))
+            {
+                _showHelp = false;
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private void OnMouseWheel(IntPtr hwnd, IntPtr wParam)
@@ -757,11 +832,11 @@ internal sealed partial class Win32Window : IDisposable
                     _pendingDeleteTaskName = task.Name;
                     _confirm.Open(
                         UiConfirmKind.DeleteTask,
-                        $"删除任务配置「{task.Name}」？只删配置，不删同步目录与任务状态数据。按 Y 确认，N 取消。");
+                        $"删除任务配置「{task.Name}」？只删配置，不删同步目录与任务状态数据。点「确认」执行，点「取消」返回。");
                 }
                 else
                 {
-                    _taskProblem = "先选中一个任务再按 D。";
+                    _taskProblem = "先选中一个任务。";
                 }
 
                 break;
@@ -773,7 +848,7 @@ internal sealed partial class Win32Window : IDisposable
                 }
                 else
                 {
-                    _taskProblem = "先选中一个任务再按 L。";
+                    _taskProblem = "先选中一个任务。";
                 }
 
                 break;
@@ -807,7 +882,7 @@ internal sealed partial class Win32Window : IDisposable
     {
         if (!TryGetSelectedTask(out var task))
         {
-            _taskProblem = "先选中一个任务再按 Enter。";
+            _taskProblem = "先选中一个任务。";
             return;
         }
 
@@ -1063,7 +1138,7 @@ internal sealed partial class Win32Window : IDisposable
             case UiAction.RemoveRule:
                 if (_config.RemoveSelectedRule() is null)
                 {
-                    _config.SetStatus("当前行不是排除规则；把光标移到排除规则上再按 Delete。");
+                    _config.SetStatus("当前行不是排除规则：先把光标移到排除规则上。");
                 }
 
                 EnsureConfigSelectionVisible();
@@ -1076,7 +1151,7 @@ internal sealed partial class Win32Window : IDisposable
             case UiAction.OpenLogs:
                 if (string.IsNullOrEmpty(_config.TaskId))
                 {
-                    _config.SetStatus("先按 S 保存配置，再看日志与完成项。");
+                    _config.SetStatus("先保存配置，再看日志与完成项。");
                 }
                 else
                 {
@@ -1098,7 +1173,7 @@ internal sealed partial class Win32Window : IDisposable
                 {
                     _confirm.Open(
                         UiConfirmKind.DiscardChanges,
-                        "放弃未保存的配置修改并返回任务列表？按 Y 放弃，N 取消。");
+                        "放弃未保存的配置修改并返回任务列表？点「确认」放弃，点「取消」返回。");
                 }
                 else
                 {
@@ -1203,7 +1278,7 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_config.Dirty)
         {
-            _config.SetStatus("有未保存的修改：按 S 保存，或按 Esc 放弃后再刷新。");
+            _config.SetStatus("有未保存的修改：先保存或放弃，再刷新。");
             return;
         }
 
@@ -1617,8 +1692,7 @@ internal sealed partial class Win32Window : IDisposable
                     DrawTaskDetail(dc);
                     DrawActionBar(
                         dc,
-                        _taskProblem ?? _taskNotice ?? (_page.Available ? null : _page.Problem),
-                        "↑↓ 选择   Enter 配置   N 新建   D 删除   L 日志/完成项   F5 刷新   F1 帮助   Esc 退出");
+                        _taskProblem ?? _taskNotice ?? (_page.Available ? null : _page.Problem));
                     break;
 
                 case UiScreen.ConfigDetail:
@@ -1627,8 +1701,7 @@ internal sealed partial class Win32Window : IDisposable
                     DrawConfigDetail(dc);
                     DrawActionBar(
                         dc,
-                        _config.Problem ?? _config.Status,
-                        "Enter 编辑/切换   A 新增排除规则   Delete 删除规则   S 保存   L 日志   Esc 返回   F1 帮助");
+                        _config.Problem ?? _config.Status);
                     break;
 
                 case UiScreen.FilePair:
@@ -1641,12 +1714,11 @@ internal sealed partial class Win32Window : IDisposable
                     DrawLogDetail(dc);
                     DrawActionBar(
                         dc,
-                        _logs.Problem ?? _logs.Status,
-                        _logs.Mode == UiLogMode.Logs
-                            ? "↑↓ 选日志文件   PgUp/PgDn 滚动   C 完成项   F5 刷新   Esc 返回   F1 帮助"
-                            : "↑↓ / PgUp / PgDn 滚动   C 日志   F5 刷新   Esc 返回   F1 帮助");
+                        _logs.Problem ?? _logs.Status);
                     break;
             }
+
+            DrawHelpPanel(dc);
 
             if (_input.Active)
             {
@@ -1726,8 +1798,7 @@ internal sealed partial class Win32Window : IDisposable
         else if (_page.Available)
         {
             lines.Add(string.Empty);
-            lines.Add("按 Enter 打开配置");
-            lines.Add("按 N 新建任务配置");
+            lines.Add("选中一条任务查看详情");
         }
 
         foreach (var line in lines)
@@ -1982,7 +2053,7 @@ internal sealed partial class Win32Window : IDisposable
         {
             "还没有同步任务",
             "创建第一个任务，把两个目录配成对等的两端",
-            "按 N 新建任务",
+            "用底栏的「新建」创建第一个任务",
         };
 
         var blockHeight = iconSize + gap + (rowHeight * hints.Length);
@@ -2152,20 +2223,6 @@ internal sealed partial class Win32Window : IDisposable
                 dc,
                 new Rect { Left = x, Top = hintY, Right = area.Right - 8, Bottom = hintY + _layout.RowHeight },
                 "Enter 编辑 / 切换取值",
-                ColorMuted,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            DrawTextBlock(
-                dc,
-                new Rect { Left = x, Top = hintY + _layout.RowHeight, Right = area.Right - 8, Bottom = hintY + _layout.RowHeight * 2 },
-                "S 保存（Host 校验）",
-                ColorMuted,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            DrawTextBlock(
-                dc,
-                new Rect { Left = x, Top = hintY + _layout.RowHeight * 2, Right = area.Right - 8, Bottom = hintY + _layout.RowHeight * 3 },
-                "Esc 返回（未保存先确认）",
                 ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2484,7 +2541,7 @@ internal sealed partial class Win32Window : IDisposable
 
     // ------------------------------------------------------------------ 浮层
 
-    private void DrawActionBar(IntPtr dc, string? message, string hints)
+    private void DrawActionBar(IntPtr dc, string? message)
     {
         var area = new Rect
         {
@@ -2516,40 +2573,291 @@ internal sealed partial class Win32Window : IDisposable
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
+        // 按钮行：不再在界面上写快捷键说明（说明统一看右侧板块 / 帮助浮层）。
+        RefreshCommandBar();
+
+        foreach (var placement in _commandBar)
+        {
+            DrawCommandButton(dc, placement);
+        }
+    }
+
+    /// <summary>重算底栏按钮落位（绘制与命中共用同一份结果）。</summary>
+    private void RefreshCommandBar()
+    {
+        _commandBar = UiCommandBar.Place(
+            UiCommandBar.For(_screen, CommandState()),
+            new UiRect(0, _layout.ActionBarTop, _layout.ClientWidth, _layout.ClientHeight),
+            _layout.RowHeight,
+            _dpi);
+    }
+
+    /// <summary>按钮可用性依赖的当前状态。</summary>
+    private UiCommandState CommandState() => _screen switch
+    {
+        UiScreen.TaskList => new UiCommandState(HasSelection: TryGetSelectedTask(out _)),
+        UiScreen.ConfigDetail => new UiCommandState(
+            HasTaskId: !string.IsNullOrEmpty(_config.TaskId),
+            OnExcludeRule: _config.SelectedField?.Kind == UiConfigFieldKind.ExcludeRule),
+        UiScreen.LogView => new UiCommandState(LogsShowCompleted: _logs.Mode == UiLogMode.Completed),
+        UiScreen.FilePair => new UiCommandState(DrawerOpen: _drawerOpen, HideExcluded: _fileFilter.HideExcluded),
+        _ => default,
+    };
+
+    /// <summary>画一个可点按钮。</summary>
+    private void DrawCommandButton(IntPtr dc, UiCommandPlacement placement)
+    {
+        var rect = ToRect(placement.Rect);
+        var command = placement.Command;
+        var focused = _lastCommand is not null && _lastCommand.Action == command.Action;
+
+        var fill = !command.Enabled
+            ? ColorPanel
+            : command.Primary ? ColorAccentSoft : ColorBackground;
+        var border = !command.Enabled
+            ? ColorBorder
+            : focused || command.Primary ? ColorAccent : ColorBorderStrong;
+        var text = !command.Enabled
+            ? ColorFaint
+            : command.Destructive ? ColorDanger : command.Primary ? ColorAccentText : ColorText;
+
+        DrawPanel(dc, rect, fill);
+        DrawFrame(dc, rect, border);
         DrawTextBlock(
             dc,
-            new Rect { Left = 12, Top = area.Top + 10 + _layout.RowHeight, Right = area.Right - 12, Bottom = area.Bottom - 4 },
-            hints,
+            new Rect { Left = rect.Left + 4, Top = rect.Top, Right = rect.Right - 4, Bottom = rect.Bottom },
+            command.Label,
+            text,
+            _fontUi,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// <summary>
+    /// 右侧「快捷键与操作说明」板块：上半是最近一次操作的说明，下半是本画面的快捷键目录。
+    ///
+    /// 面上不写快捷键说明，全部集中到这里 —— 点哪个按钮，上面就显示那个操作的说明。
+    /// </summary>
+    private void DrawHelpPanel(IntPtr dc)
+    {
+        if (_layout.HelpWidth <= 0)
+        {
+            return;
+        }
+
+        var top = _screen == UiScreen.FilePair
+            ? _pairLayout.ToolbarTop + _pairLayout.ToolbarHeight
+            : _layout.DetailTop + 26;
+        var bottom = _layout.ActionBarTop;
+        var left = _layout.HelpLeft;
+        var right = left + _layout.HelpWidth;
+
+        if (bottom <= top || right <= left)
+        {
+            return;
+        }
+
+        var area = new Rect { Left = left, Top = top, Right = right, Bottom = bottom };
+
+        DrawPanel(dc, area, ColorPanel);
+
+        // 左边框：说明板块是常驻区，没有边界会与列表糊在一起。
+        DrawPanel(dc, new Rect { Left = area.Left, Top = area.Top, Right = area.Left + 1, Bottom = area.Bottom }, ColorBorder);
+
+        var pad = 10;
+        var x = area.Left + pad;
+        var textRight = area.Right - pad;
+        var y = area.Top + 8;
+        var rowHeight = _layout.RowHeight;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+            "快捷键与操作说明",
+            ColorText,
+            _fontHeading,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += rowHeight + 4;
+
+        // ① 当前操作说明
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+            "当前操作",
             ColorMuted,
             _fontCaption,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += rowHeight;
+
+        if (_lastCommand is { } command)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+                command.Label,
+                ColorAccentText,
+                _fontBold,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += rowHeight;
+
+            foreach (var line in Wrap(command.Description, 16))
+            {
+                if (y + rowHeight > area.Bottom - rowHeight)
+                {
+                    break;
+                }
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+                    line,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += rowHeight;
+            }
+        }
+        else
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+                "点击下方按钮，这里显示该操作的说明。",
+                ColorFaint,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += rowHeight;
+        }
+
+        y += 4;
+        DrawPanel(dc, new Rect { Left = x, Top = y, Right = textRight, Bottom = y + 1 }, ColorBorder);
+        y += 6;
+
+        // ② 本画面的快捷键目录
+        DrawTextBlock(
+            dc,
+            new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+            $"快捷键 · {UiShortcuts.ScreenName(_screen)}",
+            ColorMuted,
+            _fontCaption,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += rowHeight;
+
+        var keyWidth = Math.Min(110, Math.Max(56, (textRight - x) * 3 / 10));
+
+        foreach (var shortcut in UiShortcuts.For(_screen))
+        {
+            if (y + rowHeight > area.Bottom - 4)
+            {
+                break;
+            }
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x, Top = y, Right = x + keyWidth, Bottom = y + rowHeight },
+                shortcut.Key,
+                ColorAccentText,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = x + keyWidth, Top = y, Right = textRight, Bottom = y + rowHeight },
+                shortcut.Description,
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += rowHeight;
+        }
     }
+
+    /// <summary>
+    /// 统一的动作入口：键盘、底栏按钮、浮层按钮全部走这里。
+    ///
+    /// 先记下「当前操作」（右侧板块据此显示说明），再交给对应画面的既有处理器
+    /// —— 不新开第二条逻辑，确认层 / Host 校验 / 副作用全部照旧。
+    /// </summary>
+    private void Dispatch(int virtualKey, UiAction action)
+    {
+        if (action == UiAction.None)
+        {
+            return;
+        }
+
+        RecordCommand(action);
+
+        switch (_screen)
+        {
+            case UiScreen.TaskList:
+                HandleTaskListKey(action);
+                break;
+
+            case UiScreen.ConfigDetail:
+                HandleConfigKey(action);
+                break;
+
+            case UiScreen.LogView:
+                HandleLogKey(action);
+                break;
+
+            case UiScreen.FilePair:
+                // 筛选输入态下点按钮：先把输入态收了，否则输入态会吃掉按钮动作。
+                if (virtualKey == 0 && _fileSearchActive)
+                {
+                    _fileSearchActive = false;
+                    _fileSearchBuffer = _fileFilter.PathContains;
+                }
+
+                HandleFilePairKey(virtualKey, action);
+                break;
+        }
+    }
+
+    /// <summary>记下最近一次操作（供右侧说明板块展示）。</summary>
+    private void RecordCommand(UiAction action)
+    {
+        var command = UiCommandBar.Find(_screen, CommandState(), action);
+
+        if (command is not null)
+        {
+            _lastCommand = command;
+        }
+    }
+
+    private static Rect ToRect(UiRect rect) => new()
+    {
+        Left = rect.Left,
+        Top = rect.Top,
+        Right = rect.Right,
+        Bottom = rect.Bottom,
+    };
+
+    private static UiRect ToUiRect(Rect rect) => new(rect.Left, rect.Top, rect.Right, rect.Bottom);
 
     private void DrawInputOverlay(IntPtr dc)
     {
-        var width = Math.Min(_layout.ClientWidth - 40, 560);
-        var height = Math.Min(_layout.ClientHeight - 40, 120);
-        var left = (_layout.ClientWidth - width) / 2;
-        var top = _layout.ClientHeight - height - 24;
-
-        var area = new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
+        var areaRect = UiOverlays.InputArea(_layout.ClientWidth, _layout.ClientHeight);
+        var area = ToRect(areaRect);
         DrawPanel(dc, area, ColorBackground);
         DrawFrame(dc, area, ColorAccent);
 
         DrawTextBlock(
             dc,
             new Rect { Left = area.Left + 12, Top = area.Top + 8, Right = area.Right - 12, Bottom = area.Top + 8 + _layout.RowHeight },
-            $"编辑：{_inputLabel}（Enter 确认，Esc 取消）",
+            $"编辑：{_inputLabel}",
             ColorText,
             _fontBold,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+        var (ok, cancel) = UiOverlays.InputButtons(areaRect, _dpi);
+
+        // 输入框占标题与按钮行之间，按钮不拓在输入框上。
         var inputRect = new Rect
         {
             Left = area.Left + 12,
             Top = area.Top + 14 + _layout.RowHeight,
             Right = area.Right - 12,
-            Bottom = area.Bottom - 10,
+            Bottom = Math.Max(area.Top + 20 + _layout.RowHeight, ok.Top - 8),
         };
 
         DrawPanel(dc, inputRect, ColorPanel);
@@ -2562,16 +2870,15 @@ internal sealed partial class Win32Window : IDisposable
             ColorText,
             _fontUi,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        DrawOverlayButton(dc, ok, "确定", primary: true);
+        DrawOverlayButton(dc, cancel, "取消");
     }
 
     private void DrawConfirmOverlay(IntPtr dc)
     {
-        var width = Math.Min(_layout.ClientWidth - 40, 520);
-        var height = Math.Min(_layout.ClientHeight - 40, 180);
-        var left = (_layout.ClientWidth - width) / 2;
-        var top = (_layout.ClientHeight - height) / 2 - 20;
-
-        var area = new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
+        var areaRect = UiOverlays.ConfirmArea(_layout.ClientWidth, _layout.ClientHeight);
+        var area = ToRect(areaRect);
 
         DrawPanel(dc, area, ColorBackground);
         DrawFrame(dc, area, ColorAccent);
@@ -2592,67 +2899,95 @@ internal sealed partial class Win32Window : IDisposable
             lines.Add(part);
         }
 
-        lines.Add(string.Empty);
-        lines.Add("[Y] 确认    [N] 取消");
-
+        var (ok, cancel) = UiOverlays.ConfirmButtons(areaRect, _dpi);
+        var limitBottom = ok.Top - 4;
         var y = area.Top + 10;
 
-        foreach (var line in lines)
+        for (var i = 0; i < lines.Count; i++)
         {
+            if (y + _layout.RowHeight > limitBottom)
+            {
+                break;
+            }
+
             DrawTextBlock(
                 dc,
                 new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
-                line,
-                line.StartsWith('[') ? ColorAccentText : ColorMuted,
+                lines[i],
+                i == 0 ? ColorText : ColorMuted,
+                i == 0 ? _fontBold : _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += _layout.RowHeight;
+        }
+
+        DrawOverlayButton(dc, ok, "确认", danger: true);
+        DrawOverlayButton(dc, cancel, "取消", primary: true);
+    }
+
+    private void DrawHelpOverlay(IntPtr dc)
+    {
+        var areaRect = UiOverlays.HelpArea(_layout.ClientWidth, _layout.ClientHeight);
+        var area = ToRect(areaRect);
+
+        DrawPanel(dc, area, ColorBackground);
+        DrawFrame(dc, area, ColorAccent);
+
+        var close = UiOverlays.HelpCloseButton(areaRect, _dpi);
+        var y = area.Top + 10;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
+            $"帮助 · {UiShortcuts.ScreenName(_screen)}",
+            ColorText,
+            _fontBold,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += _layout.RowHeight + 2;
+
+        foreach (var shortcut in UiShortcuts.For(_screen))
+        {
+            if (y + _layout.RowHeight > close.Top - 4)
+            {
+                break;
+            }
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = area.Left + 14, Top = y, Right = area.Left + 130, Bottom = y + _layout.RowHeight },
+                shortcut.Key,
+                ColorAccentText,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = area.Left + 130, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
+                shortcut.Description,
+                ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             y += _layout.RowHeight;
         }
+
+        DrawOverlayButton(dc, close, "关闭", primary: true);
     }
 
-    private void DrawHelpOverlay(IntPtr dc)
+    /// <summary>画浮层上的按钮（颜色语义与底栏按钮一致）。</summary>
+    private void DrawOverlayButton(IntPtr dc, UiRect rect, string label, bool primary = false, bool danger = false)
     {
-        var width = Math.Min(_layout.ClientWidth - 40, 520);
-        var height = Math.Min(_layout.ClientHeight - 40, 260);
-        var left = (_layout.ClientWidth - width) / 2;
-        var top = (_layout.ClientHeight - height) / 2 - 20;
+        var r = ToRect(rect);
 
-        var area = new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
-
-        DrawPanel(dc, area, ColorBackground);
-        DrawFrame(dc, area, ColorAccent);
-
-        var lines = new[]
-        {
-            "帮助（F1 或 Esc 关闭）",
-            string.Empty,
-            "任务列表：↑↓ 选择，Enter 打开配置，N 新建，D 删除",
-            "配置页：↑↓ 选字段，Enter 编辑文本 / 切换枚举与开关",
-            "配置页：A 新增排除规则，Delete 删除选中排除规则",
-            "配置页：S 保存（校验在 Host），L 看日志与完成项",
-            "日志页：↑↓ 选日志文件，PgUp/PgDn 滚动，C 切完成项",
-            "通用：F5 刷新，Esc 返回上一层 / 关闭帮助",
-            "确认层：Y 确认，N / Esc 取消",
-            string.Empty,
-            "本窗口只做两件事：配置同步任务、查看配置的日志与完成项。",
-            "所有写入都经 Host 校验；UI 不直接改基线或文件。",
-        };
-
-        var y = area.Top + 10;
-
-        foreach (var line in lines)
-        {
-            DrawTextBlock(
-                dc,
-                new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
-                line,
-                y == area.Top + 10 ? ColorText : ColorMuted,
-                y == area.Top + 10 ? _fontBold : _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            y += _layout.RowHeight;
-        }
+        DrawPanel(dc, r, primary ? ColorAccentSoft : ColorBackground);
+        DrawFrame(dc, r, primary ? ColorAccent : ColorBorderStrong);
+        DrawTextBlock(
+            dc,
+            new Rect { Left = r.Left + 4, Top = r.Top, Right = r.Right - 4, Bottom = r.Bottom },
+            label,
+            danger ? ColorDanger : primary ? ColorAccentText : ColorText,
+            _fontUi,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     // ------------------------------------------------------------------ 布局辅助

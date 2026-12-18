@@ -106,8 +106,8 @@ public sealed class UiLogView
         Mode = Mode == UiLogMode.Logs ? UiLogMode.Completed : UiLogMode.Logs;
         Problem = null;
         Status = Mode == UiLogMode.Logs
-            ? "日志：↑↓ 选文件，PgUp/PgDn 滚动，F5 刷新，C 切到完成项，Esc 返回。"
-            : "完成项：↑↓ / PgUp / PgDn 滚动，F5 刷新，C 切回日志，Esc 返回。";
+            ? "日志：日志文件列表 + 日志尾部。"
+            : "完成项：最近完成的操作记录。";
         return Mode;
     }
 

@@ -1,0 +1,512 @@
+namespace FileSync.Ui;
+
+/// <summary>
+/// 客户区像素矩形（纯几何，不依赖 Win32 <c>RECT</c>）。
+///
+/// 按钮的「画」和「点」必须用同一个矩形 —— 否则会出现「看到的位置点不到」。
+/// 所以几何全部放在纯函数里，绘制与命中测试共用同一份结果。
+/// </summary>
+/// <param name="Left">左边界（含）。</param>
+/// <param name="Top">上边界（含）。</param>
+/// <param name="Right">右边界（不含）。</param>
+/// <param name="Bottom">下边界（不含）。</param>
+public readonly record struct UiRect(int Left, int Top, int Right, int Bottom)
+{
+    /// <summary>宽（可能为 0）。</summary>
+    public int Width => Math.Max(0, Right - Left);
+
+    /// <summary>高（可能为 0）。</summary>
+    public int Height => Math.Max(0, Bottom - Top);
+
+    /// <summary>点是否落在矩形内（右/下边界不含）。</summary>
+    public bool Contains(int x, int y) => x >= Left && x < Right && y >= Top && y < Bottom;
+}
+
+/// <summary>
+/// 底栏按钮（可点击）。
+///
+/// <see cref="Description"/> 只显示在右侧「快捷键与操作说明」板块里，不在按钮上；
+/// 条件允许时按钮可以同簇显示图标，但**不再把键名印在按钮上**（面上不出现键盘操作说明）。
+/// </summary>
+/// <param name="Action">点击后执行的动作（与键盘走同一个 <see cref="UiAction"/>）。</param>
+/// <param name="Label">按钮文字。</param>
+/// <param name="Description">这个操作做什么（显示在说明板块）。</param>
+/// <param name="Shortcut">等价快捷键的显示文本（只显示在说明 / 快捷键板块）。</param>
+/// <param name="Enabled">当前状态下是否可执行。</param>
+/// <param name="Destructive">是否破坏性操作（危险色）。</param>
+/// <param name="Primary">是否主操作（强调色）。</param>
+public sealed record UiCommand(
+    UiAction Action,
+    string Label,
+    string Description,
+    string Shortcut,
+    bool Enabled = true,
+    bool Destructive = false,
+    bool Primary = false);
+
+/// <summary>
+/// 按钮可用性依赖的当前状态（由窗口给出，纯数据 —— 让「禁用态」能离线断言）。
+/// </summary>
+/// <param name="HasSelection">当前是否选中了一条任务 / 字段。</param>
+/// <param name="HasTaskId">配置是否已有任务 id（已保存过）。</param>
+/// <param name="OnExcludeRule">选中的字段是不是一条排除规则。</param>
+/// <param name="LogsShowCompleted">日志页当前是否在「完成项」模式。</param>
+/// <param name="DrawerOpen">文件双列的详细配置抽屉是否展开。</param>
+/// <param name="HideExcluded">文件双列是否正在隐藏已排除项。</param>
+public readonly record struct UiCommandState(
+    bool HasSelection = false,
+    bool HasTaskId = false,
+    bool OnExcludeRule = false,
+    bool LogsShowCompleted = false,
+    bool DrawerOpen = false,
+    bool HideExcluded = false);
+
+/// <summary>一个按钮的落位（矩形 + 命令）。</summary>
+/// <param name="Rect">客户区像素矩形。</param>
+/// <param name="Command">命令。</param>
+public readonly record struct UiCommandPlacement(UiRect Rect, UiCommand Command);
+
+/// <summary>
+/// 底栏按钮的**目录 + 布局 + 命中**（纯函数，无 Win32）。
+///
+/// ### 为什么放在纯逻辑里
+///
+/// <list type="number">
+/// <item>布局是「给定底栏矩形算出每个按钮的矩形」，和 <see cref="UiLayout"/> 一样可穷举测试
+/// （极小窗口、高 DPI 溢出、禁用态）；</item>
+/// <item>绘制和命中都调 <see cref="Place"/>，不会出现两份几何各自漂移。</item>
+/// </list>
+///
+/// ### 溢出规则
+///
+/// <c>返回</c>（Esc）与<c>帮助</c>（F1）**钉在右侧**，其余按钮从左往右排，
+/// 排不下就停（后面的低优先级按钮不显示）—— 保证小窗口下仍然找得到返回与帮助。
+/// </summary>
+public static class UiCommandBar
+{
+    /// <summary>按钮高度（DPI 96）。</summary>
+    public const int ButtonHeightPx = 28;
+
+    /// <summary>按钮左右内边距（DPI 96）。</summary>
+    public const int ButtonPaddingPx = 10;
+
+    /// <summary>按钮间距（DPI 96）。</summary>
+    public const int ButtonGapPx = 6;
+
+    /// <summary>底栏左右边距（DPI 96）。</summary>
+    public const int InsetPx = 12;
+
+    /// <summary>文字宽度估算的单位宽（DPI 96）：半角 1 单位 ≈ 7px，全角 2 单位。</summary>
+    public const int UnitWidthPx = 7;
+
+    /// <summary>某画面的按钮目录（顺序 = 从左往右的优先级；返回 / 帮助会被钉到右侧）。</summary>
+    /// <param name="screen">当前画面。</param>
+    /// <param name="state">当前状态（决定禁用态与动态标签）。</param>
+    public static IReadOnlyList<UiCommand> For(UiScreen screen, UiCommandState state) => screen switch
+    {
+        UiScreen.TaskList =>
+        [
+            new(UiAction.Confirm, "打开", "打开选中任务的文件双列对比画面，逐条看两侧差异。", "Enter", Enabled: state.HasSelection),
+            new(UiAction.NewTask, "新建", "新建一条同步任务配置。", "N"),
+            new(UiAction.OpenConfig, "编辑配置", "打开选中任务的配置详情，逐字段编辑（校验在 Host）。", "E", Enabled: state.HasSelection),
+            new(UiAction.OpenLogs, "日志", "查看选中任务的日志文件与最近完成项。", "L", Enabled: state.HasSelection),
+            new(UiAction.DeleteTask, "删除", "删除选中任务配置（只删配置，不删同步目录与状态数据），需二次确认。", "D", Enabled: state.HasSelection, Destructive: true),
+            new(UiAction.Refresh, "刷新", "重新向 Host 取当前页数据。", "F5"),
+            new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),
+        ],
+
+        UiScreen.ConfigDetail =>
+        [
+            new(UiAction.SaveConfig, "保存", "保存当前配置：由 Host 校验后写入，并把回读结果覆盖草稿。", "S", Primary: true),
+            new(UiAction.Confirm, "编辑/切换", "编辑当前选中的字段：文本类型打开输入框，枚举与开关切换取值。", "Enter"),
+            new(UiAction.AddRule, "新增规则", "新增一条排除规则（相对路径通配）。", "A"),
+            new(UiAction.RemoveRule, "删除规则", "删除选中的排除规则。", "Delete", Enabled: state.OnExcludeRule, Destructive: true),
+            new(UiAction.OpenLogs, "日志", "查看该任务的日志与完成项（需先保存配置）。", "L", Enabled: state.HasTaskId),
+            new(UiAction.Refresh, "刷新", "从 Host 重新读取配置（有未保存修改时拒绝）。", "F5"),
+            new(UiAction.Escape, "返回", "返回任务列表；有未保存修改时先二次确认。", "Esc"),
+            new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),
+        ],
+
+        UiScreen.LogView =>
+        [
+            new(UiAction.ToggleCompleted, state.LogsShowCompleted ? "查看日志" : "查看完成项", state.LogsShowCompleted ? "切回日志文件列表与日志尾部。" : "查看最近完成的操作记录（只读）。", "C"),
+            new(UiAction.Refresh, "刷新", "重新读取日志文件列表 / 日志尾部 / 完成项。", "F5"),
+            new(UiAction.Escape, "返回", "返回上一层画面。", "Esc"),
+            new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),
+        ],
+
+        UiScreen.FilePair =>
+        [
+            new(UiAction.FocusNext, state.DrawerOpen ? "收起详细" : "详细配置", state.DrawerOpen ? "收起右侧任务配置抽屉。" : "展开右侧任务配置抽屉（只读展示当前任务配置）。", "Tab"),
+            new(UiAction.ToggleHideExcluded, state.HideExcluded ? "显示已排除" : "隐藏已排除", "切换是否隐藏被排除规则跳过的文件。", "Space"),
+            new(UiAction.CategoryPrevious, "上一类别", "筛选类别向前切换（全部 / 各差异类别）。", "←"),
+            new(UiAction.CategoryNext, "下一类别", "筛选类别向后切换（全部 / 各差异类别）。", "→"),
+            new(UiAction.Refresh, "重新分析", "重新发起只读预览，分析两侧差异。", "F5"),
+            new(UiAction.Escape, "返回", "返回任务列表；抽屉展开时先收起抽屉。", "Esc"),
+            new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),
+        ],
+
+        _ => [],
+    };
+
+    /// <summary>按动作找一个命令（说明板块据此显示「当前操作」）。</summary>
+    /// <param name="screen">当前画面。</param>
+    /// <param name="state">当前状态。</param>
+    /// <param name="action">动作。</param>
+    public static UiCommand? Find(UiScreen screen, UiCommandState state, UiAction action)
+    {
+        foreach (var command in For(screen, state))
+        {
+            if (command.Action == action)
+            {
+                return command;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 把命令排进底栏的按钮行。返回的矩形保证都在底栏内、互不重叠。
+    /// </summary>
+    /// <param name="commands">命令目录（<see cref="For"/> 的结果）。</param>
+    /// <param name="bar">底栏矩形（<c>Left=0, Top=ActionBarTop, Right=ClientWidth, Bottom=ClientHeight</c>）。</param>
+    /// <param name="rowHeight">正文行高（DPI 缩放后）。</param>
+    /// <param name="dpi">窗口 DPI（绝对值，96 = 100%）。</param>
+    public static IReadOnlyList<UiCommandPlacement> Place(
+        IReadOnlyList<UiCommand> commands,
+        UiRect bar,
+        int rowHeight,
+        int dpi)
+    {
+        ArgumentNullException.ThrowIfNull(commands);
+
+        var scale = Math.Max(96, dpi) / 96.0;
+        var padX = Math.Max(4, (int)Math.Round(ButtonPaddingPx * scale));
+        var gap = Math.Max(2, (int)Math.Round(ButtonGapPx * scale));
+        var inset = Math.Max(4, (int)Math.Round(InsetPx * scale));
+
+        var top = bar.Top + Math.Max(2, (int)Math.Round(6 * scale)) + Math.Max(1, rowHeight) + Math.Max(1, (int)Math.Round(2 * scale));
+        var height = Math.Min(
+            Math.Max(12, (int)Math.Round(ButtonHeightPx * scale)),
+            bar.Bottom - top - Math.Max(2, (int)Math.Round(4 * scale)));
+
+        var placements = new List<UiCommandPlacement>(commands.Count);
+
+        if (height < 8 || bar.Width <= inset * 2)
+        {
+            return placements;
+        }
+
+        // 1) 钉在右侧的按钮：帮助最右，返回在它左边。从后往前摆。
+        var cursor = bar.Right - inset;
+
+        for (var i = commands.Count - 1; i >= 0; i--)
+        {
+            var command = commands[i];
+
+            if (!IsPinned(command))
+            {
+                continue;
+            }
+
+            var width = Measure(command.Label, scale, padX);
+
+            if (cursor - width < bar.Left + inset)
+            {
+                continue;
+            }
+
+            placements.Add(new UiCommandPlacement(
+                new UiRect(cursor - width, top, cursor, top + height),
+                command));
+
+            cursor -= width + gap;
+        }
+
+        var limit = cursor;
+
+        // 2) 其余按钮从左往右排，排不下就停。
+        var x = bar.Left + inset;
+
+        foreach (var command in commands)
+        {
+            if (IsPinned(command))
+            {
+                continue;
+            }
+
+            var width = Measure(command.Label, scale, padX);
+
+            if (x + width > limit)
+            {
+                break;
+            }
+
+            placements.Add(new UiCommandPlacement(
+                new UiRect(x, top, x + width, top + height),
+                command));
+
+            x += width + gap;
+        }
+
+        return placements;
+    }
+
+    /// <summary>命中测试：返回点中的可点按钮（没有则 null）。禁用按钮不响应点击。</summary>
+    /// <param name="placements"><see cref="Place"/> 的结果。</param>
+    /// <param name="x">客户区 x。</param>
+    /// <param name="y">客户区 y。</param>
+    public static UiCommand? Hit(IReadOnlyList<UiCommandPlacement> placements, int x, int y)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+
+        foreach (var placement in placements)
+        {
+            if (placement.Command.Enabled && placement.Rect.Contains(x, y))
+            {
+                return placement.Command;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsPinned(UiCommand command) =>
+        command.Action is UiAction.Escape or UiAction.Help;
+
+    private static int Measure(string text, double scale, int padX) =>
+        (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits(text) * UnitWidthPx * scale);
+}
+
+/// <summary>一条快捷键说明（键 + 这个键做什么）。</summary>
+/// <param name="Key">键的显示文本（如 <c>↑ / ↓</c>、<c>F5</c>）。</param>
+/// <param name="Description">这个键做什么。</param>
+public sealed record UiShortcut(string Key, string Description);
+
+/// <summary>
+/// 快捷键目录：右侧「快捷键与操作说明」板块与帮助浮层的内容源（纯数据）。
+///
+/// 键位本身由 <see cref="UiKeyMap"/> 翻译；这里只负责「怎么讲清楚」。
+/// </summary>
+public static class UiShortcuts
+{
+    /// <summary>某个画面可用的快捷键。</summary>
+    /// <param name="screen">画面。</param>
+    public static IReadOnlyList<UiShortcut> For(UiScreen screen) => screen switch
+    {
+        UiScreen.TaskList =>
+        [
+            new("↑ / ↓", "选择任务"),
+            new("PgUp / PgDn", "翻页"),
+            new("Home / End", "跳到首行 / 末行"),
+            new("Tab / Shift+Tab", "切换焦点区"),
+            new("Enter", "打开选中任务的文件双列对比"),
+            new("E", "编辑选中任务的配置"),
+            new("N", "新建任务配置"),
+            new("D", "删除选中任务配置"),
+            new("L", "查看日志与完成项"),
+            new("F5", "刷新当前页"),
+            new("F1", "打开 / 关闭帮助"),
+            new("Esc", "退出程序"),
+        ],
+
+        UiScreen.ConfigDetail =>
+        [
+            new("↑ / ↓", "选择字段"),
+            new("PgUp / PgDn", "翻页"),
+            new("Home / End", "跳到首行 / 末行"),
+            new("Enter", "编辑 / 切换当前字段"),
+            new("A", "新增排除规则"),
+            new("Delete", "删除选中的排除规则"),
+            new("S", "保存配置（Host 校验）"),
+            new("L", "查看日志与完成项"),
+            new("F5", "重新读取配置"),
+            new("F1", "打开 / 关闭帮助"),
+            new("Esc", "返回任务列表"),
+        ],
+
+        UiScreen.LogView =>
+        [
+            new("↑ / ↓", "选日志文件 / 滚动完成项"),
+            new("PgUp / PgDn", "滚动一页"),
+            new("Home / End", "跳到顶部 / 底部"),
+            new("C", "在日志与完成项之间切换"),
+            new("F5", "刷新"),
+            new("F1", "打开 / 关闭帮助"),
+            new("Esc", "返回上一层"),
+        ],
+
+        UiScreen.FilePair =>
+        [
+            new("↑ / ↓", "选择文件"),
+            new("PgUp / PgDn", "翻页"),
+            new("Home / End", "跳到首行 / 末行"),
+            new("Tab", "展开 / 收起详细配置"),
+            new("← / →", "切换筛选类别"),
+            new("F", "输入路径筛选"),
+            new("Space", "切换「隐藏已排除」"),
+            new("F5", "重新分析差异"),
+            new("F1", "打开 / 关闭帮助"),
+            new("Esc", "返回任务列表 / 收起抽屉"),
+        ],
+
+        _ => [],
+    };
+
+    /// <summary>确认层与输入层的快捷键说明（帮助浮层用）。</summary>
+    public static IReadOnlyList<UiShortcut> Overlay =>
+    [
+        new("Y", "确认层：确认执行"),
+        new("N / Esc", "确认层：取消"),
+        new("Enter", "输入框：提交"),
+        new("Esc", "输入框 / 帮助：取消 / 关闭"),
+        new("← / →", "输入框：移动光标"),
+    ];
+
+    /// <summary>画面中文名（板块标题用）。</summary>
+    /// <param name="screen">画面。</param>
+    public static string ScreenName(UiScreen screen) => screen switch
+    {
+        UiScreen.TaskList => "任务列表",
+        UiScreen.ConfigDetail => "配置详情",
+        UiScreen.LogView => "日志与完成项",
+        UiScreen.FilePair => "文件双列对比",
+        _ => screen.ToString(),
+    };
+
+    /// <summary>
+    /// 文字宽度估算：全角 / CJK 记 2 个单位，其余记 1 个单位。
+    /// 只用于按钮宽度估算（绘制时仍用 <c>DT_END_ELLIPSIS</c> 兜底）。
+    /// </summary>
+    /// <param name="text">文本。</param>
+    public static int EstimateUnits(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
+        var units = 0;
+
+        foreach (var ch in text)
+        {
+            units += ch >= 0x2E80 ? 2 : 1;
+        }
+
+        return units;
+    }
+}
+
+/// <summary>
+/// 浮层（确认 / 输入 / 帮助）的几何：区域 + 按钮。
+///
+/// 绘制与命中都调这里 —— 浮层按钮和底栏按钮一样，不能有「画一套、点另一套」。
+/// </summary>
+public static class UiOverlays
+{
+    /// <summary>确认浮层的最大宽（DPI 96）。</summary>
+    public const int ConfirmMaxWidthPx = 520;
+
+    /// <summary>确认浮层的最大高（DPI 96）。</summary>
+    public const int ConfirmMaxHeightPx = 180;
+
+    /// <summary>输入浮层的最大宽（DPI 96）。</summary>
+    public const int InputMaxWidthPx = 560;
+
+    /// <summary>输入浮层的最大高（DPI 96）。</summary>
+    public const int InputMaxHeightPx = 170;
+
+    /// <summary>帮助浮层的最大宽（DPI 96）。</summary>
+    public const int HelpMaxWidthPx = 520;
+
+    /// <summary>帮助浮层的最大高（DPI 96）。</summary>
+    public const int HelpMaxHeightPx = 320;
+
+    /// <summary>确认层矩形（居中偏上）。</summary>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="clientHeight">客户区高。</param>
+    public static UiRect ConfirmArea(int clientWidth, int clientHeight)
+    {
+        var width = Math.Max(1, Math.Min(clientWidth - 40, ConfirmMaxWidthPx));
+        var height = Math.Max(1, Math.Min(clientHeight - 40, ConfirmMaxHeightPx));
+        var left = Math.Max(0, (clientWidth - width) / 2);
+        var top = Math.Max(0, ((clientHeight - height) / 2) - 20);
+
+        return new UiRect(left, top, left + width, top + height);
+    }
+
+    /// <summary>输入层矩形（底部居中）。</summary>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="clientHeight">客户区高。</param>
+    public static UiRect InputArea(int clientWidth, int clientHeight)
+    {
+        var width = Math.Max(1, Math.Min(clientWidth - 40, InputMaxWidthPx));
+        var height = Math.Max(1, Math.Min(clientHeight - 40, InputMaxHeightPx));
+        var left = Math.Max(0, (clientWidth - width) / 2);
+        var top = Math.Max(0, clientHeight - height - 24);
+
+        return new UiRect(left, top, left + width, top + height);
+    }
+
+    /// <summary>帮助层矩形（居中偏上）。</summary>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="clientHeight">客户区高。</param>
+    public static UiRect HelpArea(int clientWidth, int clientHeight)
+    {
+        var width = Math.Max(1, Math.Min(clientWidth - 40, HelpMaxWidthPx));
+        var height = Math.Max(1, Math.Min(clientHeight - 40, HelpMaxHeightPx));
+        var left = Math.Max(0, (clientWidth - width) / 2);
+        var top = Math.Max(0, ((clientHeight - height) / 2) - 20);
+
+        return new UiRect(left, top, left + width, top + height);
+    }
+
+    /// <summary>确认层的两个按钮：主（确认）在左，次（取消）在右。</summary>
+    /// <param name="area">浮层矩形。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static (UiRect Primary, UiRect Secondary) ConfirmButtons(UiRect area, int dpi) =>
+        PairButtons(area, dpi, "确认", "取消");
+
+    /// <summary>输入层的两个按钮：确定在左，取消在右。</summary>
+    /// <param name="area">浮层矩形。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static (UiRect Primary, UiRect Secondary) InputButtons(UiRect area, int dpi) =>
+        PairButtons(area, dpi, "确定", "取消");
+
+    /// <summary>帮助层的「关闭」按钮（右下角）。</summary>
+    /// <param name="area">浮层矩形。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static UiRect HelpCloseButton(UiRect area, int dpi)
+    {
+        var scale = Math.Max(96, dpi) / 96.0;
+        var padX = Math.Max(4, (int)Math.Round(UiCommandBar.ButtonPaddingPx * scale));
+        var pad = Math.Max(4, (int)Math.Round(12 * scale));
+        var height = Math.Max(12, (int)Math.Round(UiCommandBar.ButtonHeightPx * scale));
+        var width = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits("关闭") * UiCommandBar.UnitWidthPx * scale);
+
+        var bottom = Math.Max(area.Top + height, area.Bottom - pad);
+        var top = Math.Max(area.Top, bottom - height);
+        var right = Math.Max(area.Left + width, area.Right - pad);
+
+        return new UiRect(right - width, top, right, top + (bottom - top));
+    }
+
+    private static (UiRect Primary, UiRect Secondary) PairButtons(UiRect area, int dpi, string primaryLabel, string secondaryLabel)
+    {
+        var scale = Math.Max(96, dpi) / 96.0;
+        var padX = Math.Max(4, (int)Math.Round(UiCommandBar.ButtonPaddingPx * scale));
+        var pad = Math.Max(4, (int)Math.Round(12 * scale));
+        var gap = Math.Max(2, (int)Math.Round(UiCommandBar.ButtonGapPx * scale));
+        var height = Math.Max(12, (int)Math.Round(UiCommandBar.ButtonHeightPx * scale));
+
+        var secondaryWidth = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits(secondaryLabel) * UiCommandBar.UnitWidthPx * scale);
+        var primaryWidth = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits(primaryLabel) * UiCommandBar.UnitWidthPx * scale);
+
+        var bottom = Math.Max(area.Top + height, area.Bottom - pad);
+        var top = Math.Max(area.Top, bottom - height);
+        var secondaryRight = Math.Max(area.Left + secondaryWidth, area.Right - pad);
+        var secondary = new UiRect(secondaryRight - secondaryWidth, top, secondaryRight, top + (bottom - top));
+        var primaryRight = Math.Max(area.Left + primaryWidth, secondary.Left - gap);
+        var primary = new UiRect(primaryRight - primaryWidth, top, primaryRight, top + (bottom - top));
+
+        return (primary, secondary);
+    }
+}

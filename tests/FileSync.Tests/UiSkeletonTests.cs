@@ -27,8 +27,12 @@ public sealed class UiSkeletonTests
     {
         var layout = UiLayout.Compute(1100, 720);
 
-        // 左栏 + 右栏宽度 == 客户区宽度
-        Assert.Equal(layout.ClientWidth, layout.SummaryWidth + layout.DetailWidth);
+        // 左栏 + 右栏 + 右侧说明板块的宽度 == 客户区宽度
+        Assert.Equal(layout.ClientWidth, layout.SummaryWidth + layout.DetailWidth + layout.HelpWidth);
+
+        // 说明板块紧跟在明细区右边（不叠在明细上）
+        Assert.Equal(layout.DetailLeft + layout.DetailWidth, layout.HelpLeft);
+        Assert.Equal(layout.ClientWidth, layout.HelpLeft + layout.HelpWidth);
 
         // 右栏：列表 + 详情 == 正文高度
         Assert.Equal(layout.SummaryHeight, layout.DetailHeight + layout.DetailInfoHeight);
@@ -61,6 +65,7 @@ public sealed class UiSkeletonTests
         Assert.True(layout.ActionBarHeight > 0);
         Assert.True(layout.RowHeight > 0);
         Assert.True(layout.VisibleRows >= 1);
+        Assert.True(layout.HelpWidth > 0, $"{width}x{height} 下右侧说明板块宽度为 0");
     }
 
     [Fact]

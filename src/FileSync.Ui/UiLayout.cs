@@ -76,6 +76,15 @@ public enum UiAction
     /// <summary>删除选中的排除规则（Delete）。</summary>
     RemoveRule,
 
+    /// <summary>文件双列：切换「隐藏已排除」（Space）。</summary>
+    ToggleHideExcluded,
+
+    /// <summary>文件双列：筛选类别向前切换（←）。</summary>
+    CategoryPrevious,
+
+    /// <summary>文件双列：筛选类别向后切换（→）。</summary>
+    CategoryNext,
+
     /// <summary>关闭帮助 / 取消当前层 / 返回上一层（Esc）。</summary>
     Escape,
 
@@ -136,10 +145,18 @@ public readonly record struct UiLayout(
     int ActionBarTop,
     int ActionBarHeight,
     int RowHeight,
-    bool IsCompact)
+    bool IsCompact,
+    int HelpLeft,
+    int HelpWidth)
 {
-    /// <summary>底栏高度（固定）。</summary>
+    /// <summary>底栏高度（固定）：一行状态 + 一行按钮。</summary>
     public const int ActionBarHeightPx = 72;
+
+    /// <summary>右侧「快捷键与操作说明」板块的期望宽度。</summary>
+    public const int PreferredHelpWidthPx = 260;
+
+    /// <summary>右侧说明板块的最小宽度（再窄说明文字就放不下）。</summary>
+    public const int MinHelpWidthPx = 180;
 
     /// <summary>统计抽屉的期望宽度。</summary>
     public const int PreferredSummaryWidthPx = 260;
@@ -203,16 +220,27 @@ public readonly record struct UiLayout(
 
         var maxSummary = width - MinDetailWidthPx;
 
+        // 右侧「快捷键与操作说明」板块：宽窗口用期望宽度，紧凑模式折半（但不少于最小宽度）。
+        // 必须给明细区留够 MinDetailWidthPx（宽窗口）/ 至少 1px（极窄窗口）。
+        var preferredHelp = Math.Max(MinHelpWidthPx, (int)Math.Round(PreferredHelpWidthPx * scale));
+        var desiredHelp = compact ? Math.Max(MinHelpWidthPx / 2, preferredHelp / 2) : preferredHelp;
+
+        // 极窄窗口：抽屉先让路（原有逻辑），说明板块再让路 —— 绝不让明细区变成 0。
         if (maxSummary < MinSummaryWidthPx)
         {
-            // 窗口窄到连「最小抽屉 + 最小明细」都放不下：抽屉压成 1/3，明细拿剩下的。
             summaryWidth = Math.Max(1, width / 3);
             maxSummary = summaryWidth;
         }
 
         summaryWidth = Math.Clamp(summaryWidth, 1, Math.Max(1, maxSummary));
 
-        var detailWidth = Math.Max(1, width - summaryWidth);
+        var remainingAfterSummary = Math.Max(0, width - summaryWidth);
+        var detailFloor = Math.Min(MinDetailWidthPx, Math.Max(1, remainingAfterSummary / 2));
+        var maxHelp = Math.Max(0, remainingAfterSummary - Math.Max(1, detailFloor));
+        var helpWidth = Math.Clamp(desiredHelp, 0, maxHelp);
+
+        var detailWidth = Math.Max(1, width - summaryWidth - helpWidth);
+
 
         var bodyHeight = Math.Max(1, height - actionBar);
 
@@ -240,7 +268,9 @@ public readonly record struct UiLayout(
             ActionBarTop: bodyHeight,
             ActionBarHeight: Math.Max(0, height - bodyHeight),
             RowHeight: rowHeight,
-            IsCompact: compact);
+            IsCompact: compact,
+            HelpLeft: summaryWidth + detailWidth,
+            HelpWidth: helpWidth);
     }
 }
 
@@ -495,6 +525,9 @@ public static class UiKeyMap
         VkD => UiAction.DeleteTask,
         VkA => UiAction.AddRule,
         VkDelete => UiAction.RemoveRule,
+        VkSpace => UiAction.ToggleHideExcluded,
+        VkLeft => UiAction.CategoryPrevious,
+        VkRight => UiAction.CategoryNext,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };
