@@ -165,6 +165,65 @@ public sealed class SessionHost
     }
 
     /// <summary>
+    /// 先真正把管道建起来，再返回 —— 让调用方能在**确认可以服务**之后才宣布「已就绪」。
+    ///
+    /// ### 为什么需要这个
+    ///
+    /// 修之前 <c>ipc serve</c> 是这么干的：先打印「IPC 服务已就绪」，
+    /// 然后才进 <see cref="RunAsync"/> 去 <c>new NamedPipeServerStream</c>。
+    /// 如果名字已被另一个 Host 占用，人看到的就是：
+    /// <code>
+    /// IPC 服务已就绪：管道 X（Ctrl+C 退出）
+    /// Unhandled exception. System.IO.IOException: 所有的管道范例都在使用中。
+    /// </code>
+    /// —— 「已就绪」是假的，而 UI 那边只会说「连不上」，两边的话都对不上。
+    ///
+    /// 所以把「建第一条管道」提到宣布就绪之前：能建成功才算就绪。
+    /// 返回的流由调用方接管（`RunAsync` 会把它当成第一条待 accept 的管道）。
+    /// </summary>
+    /// <param name="pipeName">管道名。</param>
+    /// <returns>已绑定、尚未 accept 的服务端流。</returns>
+    /// <exception cref="InvalidOperationException">名字已被占用或无权创建。</exception>
+    public static NamedPipeServerStream CreateServer(string pipeName)
+    {
+        var invalid = ValidatePipeName(pipeName);
+        if (invalid is not null)
+        {
+            throw new ArgumentException(invalid, nameof(pipeName));
+        }
+
+        try
+        {
+            return new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                maxNumberOfServerInstances: 1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new InvalidOperationException(
+                $"无法创建命名管道 '{pipeName}'：{ex.Message}（可能已有同名管道由别的进程持有）。",
+                ex);
+        }
+        catch (IOException ex) when (IsPipeNameInUse(ex))
+        {
+            throw new InvalidOperationException(
+                $"命名管道 '{pipeName}' 已被另一个 FileSync.Host 占用。"
+                + "先结束那个进程（tasklist | findstr FileSync.Host），"
+                + "或给两边都加 --pipe <不同的名>。",
+                ex);
+        }
+        catch (IOException ex)
+        {
+            throw new InvalidOperationException(
+                $"无法创建命名管道 '{pipeName}'：{ex.Message}",
+                ex);
+        }
+    }
+
+    /// <summary>
     /// 接受连接直到取消或收到 <c>Shutdown</c>。
     ///
     /// 串行处理连接：UI 是单进程单窗口、请求都是小查询；并发写同一份状态的收益抵不上
@@ -172,7 +231,16 @@ public sealed class SessionHost
     /// </summary>
     /// <param name="pipeName">管道名（见 <see cref="DefaultPipeName"/>）。</param>
     /// <param name="ct">取消令牌。</param>
-    public async Task RunAsync(string pipeName, CancellationToken ct)
+    public Task RunAsync(string pipeName, CancellationToken ct) => RunAsync(pipeName, ct, first: null);
+
+    /// <summary>
+    /// 从一条**已绑定**的管道开始接受连接（由 <see cref="CreateServer"/> 预先建好）。
+    /// 这样调用方可以先确认管道真的能建起来，再对外宣布服务就绪。
+    /// </summary>
+    /// <param name="pipeName">管道名。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <param name="first">已绑定的第一条服务端流（null = 自己建）。</param>
+    public async Task RunAsync(string pipeName, CancellationToken ct, NamedPipeServerStream? first)
     {
         var invalid = ValidatePipeName(pipeName);
         if (invalid is not null)
@@ -184,30 +252,15 @@ public sealed class SessionHost
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
 
+        var pending = first;
+
         try
         {
             while (!linked.IsCancellationRequested)
             {
-                // 每次 accept 用一条新的服务端流：NamedPipeServerStream 连过一次就不能再 accept
-                // （Disconnect 之后复用有竞态，且会留下「已连接」状态）。
-                NamedPipeServerStream server;
-                try
-                {
-                    server = new NamedPipeServerStream(
-                        pipeName,
-                        PipeDirection.InOut,
-                        maxNumberOfServerInstances: 1,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-
-                    // 注意：这条 server 在 finally 里 Dispose —— 包括 accept 被取消的情形。
-                }
-                catch (UnauthorizedAccessException ex)
-                {
-                    throw new InvalidOperationException(
-                        $"无法创建命名管道 '{pipeName}'：{ex.Message}（可能已有同名管道由别的进程持有）。",
-                        ex);
-                }
+                // 第一条可能已由 CreateServer 建好了（那样「已就绪」才是真的）。
+                var server = pending ?? CreateServer(pipeName);
+                pending = null;
 
                 try
                 {
@@ -241,6 +294,12 @@ public sealed class SessionHost
         }
         finally
         {
+            // 预先建好但没来得及 accept 的那条也要释放（取消发生在第一轮时就是这个情形）。
+            if (pending is not null)
+            {
+                pending.Dispose();
+            }
+
             stopping.Dispose();
         }
     }
@@ -299,6 +358,31 @@ public sealed class SessionHost
             DisposeQuietly(writer);
             DisposeQuietly(reader);
         }
+    }
+
+    /// <summary>
+    /// 判断创建管道失败是不是因为「名字已被另一个进程占用」。
+    ///
+    /// ### 为什么要单独判
+    ///
+    /// 同一管道名起第二个 Host 时，.NET 抛的是 <see cref="IOException"/>，
+    /// 消息是「所有的管道范例都在使用中」（含错误码 <c>ERROR_PIPE_BUSY</c> 231）。
+    /// 而 <see cref="UnauthorizedAccessException"/> 是另一种错（名字已存在但权限不够）。
+    /// 两种都不是「配置写错」，但只有前者会被当成崩溃 —— 所以这里把它挑出来，
+    /// 让调用方能给出一句人话（「先结束那个进程」）而不是原始堆栈。
+    /// </summary>
+    /// <param name="ex">创建管道抛出的异常。</param>
+    /// <returns>是「已被占用」则 true。</returns>
+    private static bool IsPipeNameInUse(IOException ex)
+    {
+        // ERROR_PIPE_BUSY (231)：所有实例都在使用中 = 名字已被另一个服务端持有。
+        // 也可能包在 Win32Exception 里（.NET 不同版本包装方式不完全一致），两种都认。
+        return ex.HResult switch
+        {
+            unchecked((int)0x800700E7) => true, // ERROR_PIPE_BUSY
+            _ => ex.Message.Contains("管道范例", StringComparison.Ordinal)
+                || ex.Message.Contains("all pipe instances", StringComparison.OrdinalIgnoreCase),
+        };
     }
 
     /// <summary>释放时吞掉「管道已断」类异常（对端可能已经走了）。</summary>

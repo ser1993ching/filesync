@@ -1460,3 +1460,123 @@ ui-check-task   [双向]   空闲   冲突 0   恢复 0
 - P3–P7（鼠标补全 / 字段分组 / 浮层专业化 / 输入框增强 / 收口）：见方案 §5 分期表；
 - 两个推迟项（字段级校验错误、鼠标右键菜单）：规格见方案 §11，任务计划 **T4.8**。
 - 本轮的截图是**人工/像素复核材料**，不是像素断言基线（与 P1 口径一致）。
+
+---
+
+## 82. 修「UI 经常连不上 Host」（2026-12-18）
+
+> 触发：用户反馈「经常在调试的时候出现 UI 连不上 Host」，并追问记录里有没有解决办法。
+> **查过了：`docs/` / WORKLOG / 已知限制 / 使用手册 全都没有这一条**——这是空白，不是漏读。
+
+### 82.1 先定位：三种情况报错一模一样
+
+UI 只有一条数据通路：命名管道，默认名 `FileSync.Host.<用户 SID>`，
+**UI 与 Host 各自算一遍**（UI 只能依赖 `Abstractions`，拿不到 `SessionHost`）。
+实测复现（`work-pipe-diag/`，已清）：
+
+| 场景 | 实测结果 |
+|---|---|
+| Host 用 `--pipe MyDebugPipe`，UI 用默认名 | `连不上 Host（管道 FileSync.Host.S-1-5-21-…-1001）：The operation has timed out.` |
+| Host 根本没起 | **同上，一字不差** |
+| 管道名拼错 | **同上，一字不差** |
+
+★ 这就是「经常提示连不上」的体感来源：**三种完全不同的原因，报错完全相同**，
+而最常见的那种（只给一边 `--pipe`）会被误判成「Host 没起来」，于是去查一个没坏的东西。
+
+顺便排除掉的（都实测过，**不是**原因）：
+UAC 提权**不影响**管道名（提权前后 SID 完全相同，elevated 客户端连非提权 Host 也 `CONNECT_OK`）；
+并发多调用没问题（4 个并发全成功，短连接串行 accept 能顶住）。
+
+### 82.2 挖出两个真缺陷
+
+**缺陷 1：「已就绪」是假的。** `IpcCommand` 在调 `RunAsync` **之前**就打印
+「IPC 服务已就绪」，而管道要到 `RunAsync` 里才 `new NamedPipeServerStream`。实测：
+
+```
+IPC 服务已就绪：管道 Dup1（Ctrl+C 退出）        ← 先说了这句
+Unhandled exception. System.IO.IOException: 所有的管道实例都在使用中。
+   at FileSync.Host.Ipc.SessionHost.RunAsync ... line 196
+```
+
+**缺陷 2：异常分类漏了一种，于是直接崩。** `SessionHost` 只 catch
+`UnauthorizedAccessException`（转成「可能已有同名管道」这句人话），
+而「名字已被占用」实际抛的是 **`IOException`（`ERROR_PIPE_BUSY` 231）**，
+于是**未处理异常、只剩英文堆栈**，那句友好提示根本没机会出现。
+这对应调试时的另一半：**上一轮的 Host 没退干净**，新 Host 起来就崩，
+崩之前还打了假的「已就绪」，UI 连谁都不对。
+
+### 82.3 修法
+
+**Host 侧**
+
+- 抽出 `SessionHost.CreateServer(pipeName)`：建管道 + 统一异常翻译；
+  `RunAsync` 新增重载接受一条**预先建好**的流；
+  `IOException`/`ERROR_PIPE_BUSY` 由 `IsPipeNameInUse` 认出来 → `InvalidOperationException`（人话）；
+- `IpcCommand` **先** `CreateServer`，成功之后**才**打印「已就绪」；
+  失败退**退出码 6**（EndpointUnavailable，与「NAS 掉线」同类）。实测第二个 Host：
+
+  ```
+  EXIT=6
+  错误[endpoint_unavailable]：命名管道 'DupX' 已被另一个 FileSync.Host 占用。
+  先结束那个进程（tasklist | findstr FileSync.Host），或给两边都加 --pipe <不同的名>。
+  ```
+
+**UI 侧**
+
+- `HostBridge.DescribeConnectFailure`：连不上时把**实际尝试的管道名** + 该执行的命令
+  一起说出来（默认名 vs 显式 `--pipe` 给不同提示）；
+- `Win32Window.ReconnectIfUnavailable`：窗口拿回焦点（`WM_SETFOCUS`）时，
+  若上次是错误态就**自动重试一次**。配置页有未保存修改 / 新建未保存时**不碰**（草稿优先）。
+
+★ 为什么用焦点而不是轮询：`docs/UI方案-自绘低内存.md` §4 明确「无 hover 动画、**无定时器**」。
+焦点事件正好就是「人回到窗口」那个该重试的时刻，空闲 CPU 仍是 0，也不会在编辑时偷刷新。
+
+### 82.4 门禁
+
+| 项 | 结果 |
+|---|---|
+| Build | 11 项目 **0 错误 0 警告** |
+| Test | **1410 项 = 1378 通过 / 32 跳过 / 0 失败**（新增 5 项管道用例） |
+| Format | 干净 |
+| 随机模型 40 种子 | 40 通过 / 0 失败 |
+| 既有真机脚本 `run-ui-check.ps1` | 19 项全 PASS |
+| **新增**真机脚本 `run-ui-reconnect.ps1` | 6 项全 PASS |
+
+新增单测（`UiHostPipeTests.cs`，+5）：
+`连不上时的错误包含管道名和解决方法`、`默认名连不上时提示先确认Host在跑`、
+`同名管道起第二个Host_给出可读错误而不是崩溃`、`CreateServer建出的管道可以服务_取消后不挂住`、
+`CreateServer拒绝非法管道名`。
+
+### 82.5 真机重连验收（`tools/ui-check/run-ui-reconnect.ps1`）
+
+顺序照真实的调试顺序来：**先起 UI（Host 没跑）→ 起 Host → 只切焦点、不按 F5**。
+
+判据用**像素**而不是「窗口还在」——错误文案是 `Danger #C0392B`，正常画面里不出现这个颜色：
+
+```
+danger pixels before host     = 657
+danger pixels after focus-back = 0
+```
+
+★ **校准过这条测试真能分辨**：把同一脚本跑到**修之前**的代码上，
+`danger pixels after focus-back = 500` → **FAIL**。所以它不是空转。（WORKLOG 里记这一条，
+是因为写第一版时它「在旧代码上也通过」—— 那版用 `N`/`Esc` 做证据，
+而空列表上 `Esc` 就是退出，把「重连失败」和「我把它按关了」混成了同一个现象。）
+
+顺带记两个脚本坑：
+- **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析**，中文字符串直接语法错误 ——
+  新脚本必须带 BOM（`run-ui-check.ps1` 本来就有，我第一版漏了）；
+- `Add-Type` 里要用 `System.Drawing.Bitmap` 时得显式 `-ReferencedAssemblies System.Drawing`。
+
+### 82.6 文档
+
+- `docs/使用手册.md` §11.1「UI 提示『连不上 Host』」——面向使用者的排查表 + 三条规则；
+- `docs/已知限制.md` §10 ——面向维护者的行为边界：不自动探测 Host、重连靠焦点、
+  同一管道名只能有一个 Host。
+
+### 82.7 没做的事
+
+- **UI 不会自己找到 Host**：不做「枚举所有 `FileSync.Host.*` 管道挑一个连上」——
+  那等于「连到一个不知道是谁的 Host」，与「只跟自己那个 Host 说话」的数据安全前提冲突。
+  已写进已知限制 §10.1。
+- 没加后台轮询（§4 纪律），也没给重连加退避/上限——单次焦点事件只发一条 IPC，无可退避。

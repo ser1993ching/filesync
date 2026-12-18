@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Text.Json.Nodes;
 using FileSync.Host.Commands;
 
@@ -73,7 +74,25 @@ public static class IpcCommand
 
         var host = new SessionHost(query, stopping.Cancel, runs, centers, settings, recycle, configs);
 
-        // 先写就绪信息再开始接受连接：反过来的话脚本读不到「已就绪」就已经有连接进来了。
+        // ★ 先把管道真正建起来，**再**宣布就绪。
+        //
+        // 修之前的顺序是反的：先打「已就绪」，建管道时若名字被另一个 Host 占用
+        // 就抛未处理 IOException 直接崩 —— 人看到「已就绪」+ 一堆堆栈，UI 那边却说「连不上」，
+        // 两句话对不上，让人以为 Host 好好跑着只是 UI 坏了。
+        NamedPipeServerStream first;
+        try
+        {
+            first = SessionHost.CreateServer(pipeName);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 管道名被占用 / 无权创建：这是「环境已占用」，不是配置错误。
+            // 退回码 6（EndpointUnavailable），与「NAS 掉线、目录不可写」同一类。
+            return CommandOutput.Fail(context, "ipc", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+
+        // 现在管道确实存在了，说「已就绪」才算数。
+        // 仍先写就绪信息再开始 accept：反过来的话脚本读不到「已就绪」就已经有连接进来了。
         if (context.Json)
         {
             context.Output.WriteLine(JsonEnvelope.Success(
@@ -100,12 +119,17 @@ public static class IpcCommand
 
         try
         {
-            await host.RunAsync(pipeName, stopping.Token).ConfigureAwait(false);
+            await host.RunAsync(pipeName, stopping.Token, first).ConfigureAwait(false);
         }
         catch (InvalidOperationException ex)
         {
-            // 同名管道已被另一个进程持有：这是「环境已占用」，不是配置错误。
+            // 后续轮次建管道失败（或预先建的那条已释放后又抢不到）：同样归为环境已占用。
             return CommandOutput.Fail(context, "ipc", ExitCodes.EndpointUnavailable, ex.Message);
+        }
+        finally
+        {
+            // 正常路径下 RunAsync 已经接管并释放了它；取消/异常路径由这里关。
+            first.Dispose();
         }
 
         // Ctrl+C 与 Shutdown 都是**正常结束**（退出码 0）：用户主动停服务不是失败。

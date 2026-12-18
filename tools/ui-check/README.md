@@ -64,6 +64,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/ui-check/run-ui-check.
 
 ## 坑
 
+- **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析** —— 脚本里的中文字符串会直接语法错误
+  （`字符串缺少终止符`）。所以 `tools/ui-check/*.ps1` **必须带 UTF-8 BOM**。
+  新建脚本时别忘了（`run-ui-check.ps1` 本来就有）。
+- **`Add-Type` 里要用 `System.Drawing.Bitmap` 时必须显式**
+  `-ReferencedAssemblies System.Drawing`，否则报找不到类型。
 - **跑之前先清掉遗留的 `FileSync.Ui` 进程**：窗口类名是固定的
   （`FileSyncUiWindow`），旧进程还活着会让 `FindWindow` 找到**别人**的窗口，
   表现为莫名其妙的断言失败。脚本开头已经做了这一步，但如果你手工跑过 UI，先自己清一遍：
@@ -73,3 +78,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/ui-check/run-ui-check.
 - **PowerShell 的 `$Host` 是只读内置变量**，别拿它当宿主进程变量（脚本里用的是 `$hostProc`）。
 - **`FindWindow` 的标题参数必须显式传 `$null`**，否则 PowerShell 可能传空字符串而找不到窗口。
 - **`Add-Type` 内嵌的 C# 块里不要写中文注释**：可能按 ANSI 编译失败。诊断脚本用纯 ASCII 注释。
+
+---
+
+## run-ui-reconnect.ps1 — 「先开 UI、后起 Host」自动重连验收
+
+```bash
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/ui-check/run-ui-reconnect.ps1
+```
+
+对应 WORKLOG §82。要验证的是一个**调试时最常见的真实顺序**：
+
+1. 先起 UI（此时 Host 还没跑）→ 窗口显示「连不上 Host」；
+2. 去另一个终端起 Host；
+3. **只把焦点切回 UI 窗口，不按 F5** → 窗口应当自动重连成功。
+
+### 判据为什么用像素而不是「窗口还在」
+
+「窗口还在」区分不了「连上了」和「挂着旧错误」—— 两种都在。
+所以用 `Danger #C0392B` 的像素数：**错误文案用这个颜色，正常画面里不出现**。
+
+| 时点 | 期望 |
+|---|---|
+| Host 启动前 | `dangerPixels > 0`（确实进了错误态，否则后面的断言是空转） |
+| 焦点切回后 | `dangerPixels == 0`（错误文案消失 = 重连成功） |
+| 之后 | 填最小配置 + `S` 能存进 Host（管道真的活着） |
+
+★ 这条测试**校准过**：跑到修之前的代码上是 `danger = 500` → FAIL。
+写第一版时它「在旧代码上也通过」，因为当时用 `N` / `Esc` 当证据 ——
+而**空的任务列表上 `Esc` 就是退出**，把「重连失败」和「我把它按关了」混成了同一个现象。

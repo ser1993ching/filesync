@@ -317,6 +317,14 @@ internal sealed class Win32Window : IDisposable
                 return IntPtr.Zero;
 
             case WM_SETFOCUS:
+                // 回到窗口时如果上一次没连上 Host，自动重试一次。
+                //
+                // 这是调试时「经常提示连不上」的主药：典型顺序是「先开 UI，再去另一个终端
+                // 启 Host，然后回来点窗口」—— 之前必须手动 F5，而且不按就一直是错的状态。
+                //
+                // ★ 不用定时器：规范 §4 明确「无 hover 动画、无定时器」。
+                // 焦点事件驱动同样能覆盖这个场景，而且空闲 CPU 仍然是 0。
+                ReconnectIfUnavailable();
                 InvalidateRect(hwnd, IntPtr.Zero, false);
                 return IntPtr.Zero;
 
@@ -873,6 +881,73 @@ internal sealed class Win32Window : IDisposable
         }
 
         EnsureTaskSelectionVisible();
+    }
+
+    /// <summary>
+    /// 窗口重新拿到焦点时，如果上次因为连不上 Host 而显示错误，就**自动重试一次**。
+    ///
+    /// ### 要解决的问题
+    ///
+    /// 调试时的真实顺序常常是：先起 UI（此时 Host 还没跑）→ 窗口显示「连不上 Host」→
+    /// 去另一个终端起 Host → 回来看窗口。修之前这一步之后**必须手动按 F5**，
+    /// 不按就一直挂着旧的错误——这就是「经常提示连不上」的体感来源。
+    ///
+    /// ### 为什么钉在焦点事件上
+    ///
+    /// 规范 §4 写的是「无定时器」（内存 + 闪烁 + 可预测性三重不划算），
+    /// 而「人回到窗口」正好就是那个该重试的时刻：不需要后台轮询，
+    /// 空闲时 CPU 仍是 0，也不会在用户正编辑时偷偷刷新。
+    ///
+    /// ### 不做什么
+    ///
+    /// - 不重试已经连上的情况（否则每次切窗口都多一条 IPC）；
+    /// - 不动「有未保存修改」的配置页（那会丢掉草稿，而且 <see cref="ReloadConfig"/> 自己会拦）；
+    /// - 新建未保存的配置也不碰。
+    /// </summary>
+    private void ReconnectIfUnavailable()
+    {
+        switch (_screen)
+        {
+            case UiScreen.TaskList:
+                if (_page.Available)
+                {
+                    return;
+                }
+
+                ReloadPage(_selection.PageOffset);
+                break;
+
+            case UiScreen.ConfigDetail:
+                // 草稿优先：脏或未保存时不碰，交给 F5 / S 的既有拦截逻辑。
+                if (_config.IsNew || _config.Dirty || string.IsNullOrEmpty(_config.TaskId))
+                {
+                    return;
+                }
+
+                // 只有真的出过错才重读（连上了就不该平白多一次 IPC）。
+                if (_config.Problem is null)
+                {
+                    return;
+                }
+
+                ReloadConfig();
+                break;
+
+            case UiScreen.LogView:
+                if (_logs.Mode == UiLogMode.Logs)
+                {
+                    ReloadLogs();
+                }
+                else
+                {
+                    ReloadCompleted();
+                }
+
+                break;
+
+            default:
+                return;
+        }
     }
 
     private void EnsureTaskSelectionVisible()

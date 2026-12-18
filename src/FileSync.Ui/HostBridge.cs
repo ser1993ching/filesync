@@ -96,6 +96,45 @@ public static class HostBridge
     }
 
     /// <summary>
+    /// 把「连不上」翻译成**能照着做**的话。
+    ///
+    /// ### 为什么不能只报原始异常
+    ///
+    /// 管道名对不上、Host 没起、Host 崩了 —— 三种情况底层都是
+    /// <c>The operation has timed out</c>，**报错一字不差**。
+    /// 而调试时最常见的恰恰是第一种（用了 <c>--pipe</c> 但只给了一边），
+    /// 人的第一反应却是「Host 没起来」，于是去查一个根本没坏的东西。
+    ///
+    /// 所以这里把「UI 当前连的是哪个名」和「该怎么对齐」都写进去。
+    /// </summary>
+    /// <param name="name">实际尝试的管道名。</param>
+    /// <param name="requested">调用方显式指定的管道名（null = 用的默认名）。</param>
+    /// <param name="ex">连接异常。</param>
+    /// <returns>给人看的失败说明。</returns>
+    private static string DescribeConnectFailure(string name, string? requested, Exception ex)
+    {
+        var lines = new List<string>(3)
+        {
+            $"连不上 Host（管道 {name}）：{ex.Message}",
+        };
+
+        if (string.IsNullOrWhiteSpace(requested))
+        {
+            // 用的是默认名：最常见的原因是 Host 根本没起，或者起在了别的名字上。
+            lines.Add("先确认 Host 在跑：FileSync.Host.exe ipc serve（不加 --pipe 就是这个名字）。");
+            lines.Add($"如果 Host 用了 --pipe，UI 也要加同一个：FileSync.Ui.exe --pipe <名>。");
+        }
+        else
+        {
+            lines.Add($"UI 显式指定了 --pipe {requested}，Host 必须用**完全一样**的名字："
+                + $"FileSync.Host.exe ipc serve --pipe {requested}。");
+            lines.Add($"不加 --pipe 时两边都用默认名（{DefaultPipeName()}）。");
+        }
+
+        return string.Join(' ', lines);
+    }
+
+    /// <summary>
     /// 发一条请求并读回一行应答（**通用通道**，T4.3 的预览 / 进度 / 决策都走它）。
     ///
     /// 连接是短连接：一次调用一条连接、一条请求、一条应答，然后断开。
@@ -123,7 +162,7 @@ public static class HostBridge
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
-            return IpcCall.Failed($"连不上 Host（管道 {name}）：{ex.Message}");
+            return IpcCall.Failed(DescribeConnectFailure(name, pipeName, ex));
         }
 
         try
