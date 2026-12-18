@@ -558,35 +558,43 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
-        if (point.X < _layout.DetailLeft
-            || point.Y < _layout.DetailTop
-            || point.Y >= _layout.DetailTop + _layout.DetailHeight)
+        // 日志页：可点的都在左侧面板（标签页 + 日志文件列表），右侧正文不可点。
+        if (_screen == UiScreen.LogView)
         {
+            HandleLogClick(point.X, point.Y);
+            UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
             return;
         }
 
-        var row = (point.Y - _layout.DetailTop) / Math.Max(1, _layout.RowHeight);
+        // 列表区行命中：用绘制时的同一个区域（DetailArea，已扣掉顶部标题条），
+        // 否则点第 N 行会跑到第 N+1 行。
+        var area = ToUiRect(DetailArea());
+        var rowHeight = Math.Max(1, _layout.RowHeight);
 
         switch (_screen)
         {
             case UiScreen.TaskList:
                 {
-                    // 表头占一行：点在表头上只换焦点，不选任务；
-                    // 否则整列点击都会错位一条（表头 → 第 0 条，第 0 行 → 第 1 条）。
-                    if (_layout.HasTaskListHeader)
-                    {
-                        if (row == 0)
-                        {
-                            _region = UiRegion.Detail;
-                            break;
-                        }
+                    var headerRows = _layout.HasTaskListHeader ? 1 : 0;
 
-                        row--;
+                    // 表头占一行：点在表头上只换焦点，不选任务。
+                    if (UiRowHits.OnHeader(area, rowHeight, headerRows, point.X, point.Y))
+                    {
+                        _region = UiRegion.Detail;
+                        break;
                     }
 
-                    var index = _taskScrollTop + row;
+                    var index = UiRowHits.RowAt(
+                        area,
+                        rowHeight,
+                        headerRows,
+                        _taskScrollTop,
+                        _page.Items.Count,
+                        point.X,
+                        point.Y);
 
-                    if (index < 0 || index >= _page.Items.Count)
+                    if (index < 0)
                     {
                         return;
                     }
@@ -610,32 +618,34 @@ internal sealed partial class Win32Window : IDisposable
 
             case UiScreen.ConfigDetail:
                 {
-                    var index = _configScrollTop + row;
+                    var index = UiRowHits.RowAt(
+                        area,
+                        rowHeight,
+                        headerRows: 0,
+                        _configScrollTop,
+                        _config.Fields.Count,
+                        point.X,
+                        point.Y);
+
+                    if (index < 0)
+                    {
+                        return;
+                    }
+
                     _config.Select(index);
                     EnsureConfigSelectionVisible();
 
-                    // 双击字段 = 编辑 / 切换取值（与 Enter 同一个动作）。
+                    // 单击字段行即「选中 + 执行」：枚举 / 开关直接循环取值，
+                    // 文本与排除规则打开输入框，只读字段给提示（与 Enter 同一个动作）。
+                    // 第二下（双击消息）不再重复触发，否则枚举会被连翻两步。
                     if (doubleClick)
                     {
-                        Dispatch(0, UiAction.Confirm);
+                        break;
                     }
 
+                    Dispatch(0, UiAction.Confirm);
                     break;
                 }
-
-            case UiScreen.LogView:
-                if (_logs.Mode == UiLogMode.Logs)
-                {
-                    var index = _logFileScrollTop + row;
-
-                    if (index >= 0 && index < _logs.LogFiles.Count && _logs.SelectLogFile(index))
-                    {
-                        EnsureLogFileVisible();
-                        ReloadLogTail();
-                    }
-                }
-
-                break;
         }
 
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
@@ -806,6 +816,37 @@ internal sealed partial class Win32Window : IDisposable
             }
         }
 
+        // 日志页：两个标签页 + （日志模式下）文件列表行都可点。
+        if (_screen == UiScreen.LogView)
+        {
+            var panel = LogPanel();
+
+            if (UiLogPanel.HitTab(panel, x, y) is not null)
+            {
+                return true;
+            }
+
+            if (_logs.Mode == UiLogMode.Logs
+                && UiLogPanel.FileRowAt(panel, _logFileScrollTop, _logs.LogFiles.Count, x, y) >= 0)
+            {
+                return true;
+            }
+        }
+
+        // 配置页：字段行单击即执行（编辑 / 切换取值）。
+        if (_screen == UiScreen.ConfigDetail
+            && UiRowHits.RowAt(
+                ToUiRect(DetailArea()),
+                _layout.RowHeight,
+                headerRows: 0,
+                _configScrollTop,
+                _config.Fields.Count,
+                x,
+                y) >= 0)
+        {
+            return true;
+        }
+
         RefreshCommandBar();
 
         return UiCommandBar.Hit(_commandBar, x, y) is not null;
@@ -900,11 +941,11 @@ internal sealed partial class Win32Window : IDisposable
                 break;
 
             case UiAction.PageUp:
-                MoveSelection(-_layout.VisibleRows);
+                MoveSelection(-TaskFitRows());
                 break;
 
             case UiAction.PageDown:
-                MoveSelection(_layout.VisibleRows);
+                MoveSelection(TaskFitRows());
                 break;
 
             case UiAction.Home:
@@ -1195,9 +1236,9 @@ internal sealed partial class Win32Window : IDisposable
 
     private void EnsureTaskSelectionVisible()
     {
-        // ★ 用 TaskDataRows 而不是 VisibleRows：表头吃掉一行，
+        // ★ 用 TaskFitRows 而不是 VisibleRows：表头与顶部标题条吃掉高度，
         // 否则最后一条任务会被滚出可视区（能选中但看不见）。
-        var visible = Math.Max(1, _layout.TaskDataRows);
+        var visible = Math.Max(1, TaskFitRows());
         var count = _page.Items.Count;
         var selected = _selection.SelectedIndex;
 
@@ -1233,12 +1274,12 @@ internal sealed partial class Win32Window : IDisposable
                 break;
 
             case UiAction.PageUp:
-                _config.Page(-1, _layout.VisibleRows);
+                _config.Page(-1, DetailFitRows());
                 EnsureConfigSelectionVisible();
                 break;
 
             case UiAction.PageDown:
-                _config.Page(1, _layout.VisibleRows);
+                _config.Page(1, DetailFitRows());
                 EnsureConfigSelectionVisible();
                 break;
 
@@ -1435,7 +1476,7 @@ internal sealed partial class Win32Window : IDisposable
 
     private void EnsureConfigSelectionVisible()
     {
-        var visible = Math.Max(1, _layout.VisibleRows);
+        var visible = Math.Max(1, DetailFitRows());
         var count = _config.Fields.Count;
         var selected = _config.SelectedIndex;
 
@@ -1510,11 +1551,11 @@ internal sealed partial class Win32Window : IDisposable
             case UiAction.PageUp:
                 if (_logs.Mode == UiLogMode.Logs)
                 {
-                    _logs.ScrollLogLines(-1, _layout.VisibleRows);
+                    _logs.ScrollLogLines(-1, DetailFitRows());
                 }
                 else
                 {
-                    _logs.ScrollCompleted(-1, _layout.VisibleRows);
+                    _logs.ScrollCompleted(-1, DetailFitRows());
                 }
 
                 break;
@@ -1522,11 +1563,11 @@ internal sealed partial class Win32Window : IDisposable
             case UiAction.PageDown:
                 if (_logs.Mode == UiLogMode.Logs)
                 {
-                    _logs.ScrollLogLines(1, _layout.VisibleRows);
+                    _logs.ScrollLogLines(1, DetailFitRows());
                 }
                 else
                 {
-                    _logs.ScrollCompleted(1, _layout.VisibleRows);
+                    _logs.ScrollCompleted(1, DetailFitRows());
                 }
 
                 break;
@@ -1661,9 +1702,39 @@ internal sealed partial class Win32Window : IDisposable
         _logs.ApplyCompleted(response.Items, response.TotalCount, response.Truncated, response.Note);
     }
 
+    /// <summary>当前左侧面板几何（日志页的标签页与文件列表；画和点用同一份）。</summary>
+    private UiLogPanelLayout LogPanel() =>
+        UiLogPanel.Compute(ToUiRect(SummaryArea()), _layout.RowHeight, _dpi);
+
+    /// <summary>日志页的鼠标点击：顶部两个标签页 → 日志文件列表行。</summary>
+    private void HandleLogClick(int x, int y)
+    {
+        var panel = LogPanel();
+
+        // 点非当前标签才切换（点当前标签什么也不做）。
+        if (UiLogPanel.HitTab(panel, x, y) is { } tab && tab != _logs.Mode)
+        {
+            Dispatch(0, UiAction.ToggleCompleted);
+            return;
+        }
+
+        if (_logs.Mode != UiLogMode.Logs)
+        {
+            return;
+        }
+
+        var index = UiLogPanel.FileRowAt(panel, _logFileScrollTop, _logs.LogFiles.Count, x, y);
+
+        if (index >= 0 && _logs.SelectLogFile(index))
+        {
+            EnsureLogFileVisible();
+            ReloadLogTail();
+        }
+    }
+
     private void EnsureLogFileVisible()
     {
-        var visible = Math.Max(1, _layout.VisibleRows);
+        var visible = Math.Max(1, LogPanel().VisibleRows);
         var count = _logs.LogFiles.Count;
         var selected = _logs.LogFileIndex;
 
@@ -1751,14 +1822,14 @@ internal sealed partial class Win32Window : IDisposable
             case UiScreen.TaskList:
                 total = Math.Max(1, _page.TotalCount);
 
-                // 任务列表的可见行数要扣掉表头那一行（其余画面没有表头）。
-                page = Math.Max(1, _layout.TaskDataRows);
+                // 任务列表的可见行数要扣掉表头与标题条（其余画面没有表头）。
+                page = Math.Max(1, TaskFitRows());
                 position = Math.Clamp(_selection.PageOffset, 0, Math.Max(0, total - 1));
                 break;
 
             case UiScreen.ConfigDetail:
                 total = Math.Max(1, _config.Fields.Count);
-                page = Math.Max(1, _layout.VisibleRows);
+                page = Math.Max(1, DetailFitRows());
                 position = Math.Clamp(_configScrollTop, 0, Math.Max(0, total - 1));
                 break;
 
@@ -1766,13 +1837,13 @@ internal sealed partial class Win32Window : IDisposable
                 if (_logs.Mode == UiLogMode.Logs)
                 {
                     total = Math.Max(1, _logs.LogLines.Count);
-                    page = Math.Max(1, _layout.VisibleRows);
+                    page = Math.Max(1, DetailFitRows());
                     position = Math.Clamp(_logs.LogLineOffset, 0, Math.Max(0, total - 1));
                 }
                 else
                 {
                     total = Math.Max(1, _logs.CompletedItems.Count);
-                    page = Math.Max(1, _layout.VisibleRows);
+                    page = Math.Max(1, DetailFitRows());
                     position = Math.Clamp(_logs.CompletedOffset, 0, Math.Max(0, total - 1));
                 }
 
@@ -1993,7 +2064,7 @@ internal sealed partial class Win32Window : IDisposable
             DrawTaskListHeader(dc, area, columns, rowHeight);
         }
 
-        var visible = _layout.TaskDataRows;
+        var visible = TaskFitRows();
 
         for (var row = 0; row < visible; row++)
         {
@@ -2362,7 +2433,7 @@ internal sealed partial class Win32Window : IDisposable
         DrawPanel(dc, area, ColorBackground);
 
         var fields = _config.Fields;
-        var visible = _layout.VisibleRows;
+        var visible = DetailFitRows();
         var rowHeight = _layout.RowHeight;
         var labelWidth = Math.Min(160, Math.Max(90, area.Right - area.Left) / 3);
 
@@ -2461,24 +2532,18 @@ internal sealed partial class Win32Window : IDisposable
         var area = SummaryArea();
         DrawPanel(dc, area, ColorPanel);
 
-        var x = area.Left + 12;
-        var y = area.Top + 8;
+        var panel = LogPanel();
 
-        DrawTextBlock(
-            dc,
-            new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
-            _logs.Mode == UiLogMode.Logs ? "日志文件" : "完成项",
-            ColorText,
-            _fontHeading,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // 顶部两个可点标签页（与 C 键同一个动作）。
+        DrawLogTab(dc, panel.LogsTab, "日志文件", _logs.Mode == UiLogMode.Logs);
+        DrawLogTab(dc, panel.CompletedTab, "完成项", _logs.Mode == UiLogMode.Completed);
 
-        y += _layout.RowHeight + 4;
+        var x = panel.Content.Left + 4;
+        var y = panel.Content.Top;
 
         if (_logs.Mode == UiLogMode.Logs)
         {
-            var visible = _layout.VisibleRows;
-
-            for (var row = 0; row < visible; row++)
+            for (var row = 0; row < panel.VisibleRows; row++)
             {
                 var index = _logFileScrollTop + row;
 
@@ -2488,8 +2553,8 @@ internal sealed partial class Win32Window : IDisposable
                 }
 
                 var file = _logs.LogFiles[index];
-                var top = y + row * _layout.RowHeight;
-                var rect = new Rect { Left = area.Left + 2, Top = top, Right = area.Right - 2, Bottom = top + _layout.RowHeight };
+                var top = panel.Content.Top + row * panel.RowHeight;
+                var rect = new Rect { Left = panel.Content.Left, Top = top, Right = panel.Content.Right, Bottom = top + panel.RowHeight };
 
                 if (index == _logs.LogFileIndex)
                 {
@@ -2498,7 +2563,7 @@ internal sealed partial class Win32Window : IDisposable
 
                 DrawTextBlock(
                     dc,
-                    new Rect { Left = x, Top = top, Right = area.Right - 8, Bottom = top + _layout.RowHeight },
+                    new Rect { Left = x, Top = top, Right = panel.Content.Right, Bottom = top + panel.RowHeight },
                     file.Name,
                     index == _logs.LogFileIndex ? ColorText : ColorMuted,
                     index == _logs.LogFileIndex ? _fontBold : _fontUi,
@@ -2518,22 +2583,38 @@ internal sealed partial class Win32Window : IDisposable
 
             foreach (var line in lines)
             {
-                if (y + _layout.RowHeight > area.Bottom)
+                if (y + panel.RowHeight > panel.Content.Bottom)
                 {
                     break;
                 }
 
                 DrawTextBlock(
                     dc,
-                    new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
+                    new Rect { Left = x, Top = y, Right = panel.Content.Right, Bottom = y + panel.RowHeight },
                     line,
                     ColorMuted,
                     _fontUi,
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                y += _layout.RowHeight;
+                y += panel.RowHeight;
             }
         }
+    }
+
+    /// <summary>日志页顶部标签页（选中 = 强调色底 + 强调色边框 + 粗体）。</summary>
+    private void DrawLogTab(IntPtr dc, UiRect tab, string label, bool active)
+    {
+        var rect = ToRect(tab);
+
+        DrawPanel(dc, rect, active ? ColorAccentSoft : ColorBackground);
+        DrawFrame(dc, rect, active ? ColorAccent : ColorBorderStrong);
+        DrawTextBlock(
+            dc,
+            rect,
+            label,
+            active ? ColorAccentText : ColorMuted,
+            active ? _fontBold : _fontUi,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     private void DrawLogList(IntPtr dc)
@@ -2541,7 +2622,7 @@ internal sealed partial class Win32Window : IDisposable
         var area = DetailArea();
         DrawPanel(dc, area, ColorBackground);
 
-        var visible = _layout.VisibleRows;
+        var visible = DetailFitRows();
         var rowHeight = _layout.RowHeight;
 
         if (_logs.Mode == UiLogMode.Logs)
@@ -3126,6 +3207,24 @@ internal sealed partial class Win32Window : IDisposable
         Right = _layout.SummaryLeft + _layout.SummaryWidth,
         Bottom = _layout.SummaryTop + _layout.SummaryHeight,
     };
+
+    /// <summary>
+    /// 明细列表实际能完整画下的行数（扇掉顶部 26px 标题条）。
+    ///
+    /// ★ 绘制、翻页、滚动到位、点击命中都用它 —— 否则绘制从 <c>DetailTop + 26</c> 开始，
+    /// 而滚动 / 点击用 <c>DetailHeight / RowHeight</c> 算，末行会被画到信息区下面、点行会错位一条。
+    /// </summary>
+    private int DetailFitRows()
+    {
+        var area = DetailArea();
+
+        return Math.Max(1, Math.Max(0, area.Bottom - area.Top) / Math.Max(1, _layout.RowHeight));
+    }
+
+    /// <summary>任务列表的数据行数（再扣掉表头一行）。</summary>
+    private int TaskFitRows() => _layout.HasTaskListHeader
+        ? Math.Max(1, DetailFitRows() - 1)
+        : DetailFitRows();
 
     private Rect DetailArea() => new()
     {

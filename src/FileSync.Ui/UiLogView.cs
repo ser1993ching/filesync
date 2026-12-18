@@ -123,7 +123,7 @@ public sealed class UiLogView
         Problem = null;
         Status = files.Count == 0
             ? "这个任务还没有日志文件（先跑一次 monitor serve 或 audit）。"
-            : $"共 {files.Count} 个日志文件；↑↓ 选文件，PgUp/PgDn 滚动。";
+            : $"共 {files.Count} 个日志文件；选中文件查看尾部。";
     }
 
     /// <summary>填入选中日志文件的尾部。</summary>
