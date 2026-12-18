@@ -166,6 +166,16 @@ internal sealed partial class Win32Window : IDisposable
     // 输入 / 确认
     private readonly UiTextInput _input = new();
     private string _inputLabel = string.Empty;
+
+    /// <summary>输入框现在是给谁在用（配置页字段 / 文件双列抽屉）。</summary>
+    private InputOwner _inputOwner = InputOwner.Config;
+
+    /// <summary>抽屉输入框正在改哪一项（提交时据此分派）。</summary>
+    private DrawerInputTarget _drawerInputTarget = DrawerInputTarget.None;
+
+    /// <summary>抽屉里「编辑规则」时的规则下标。</summary>
+    private int _drawerInputRuleIndex = -1;
+
     private readonly UiConfirm _confirm = new();
     private string? _pendingDeleteTaskId;
     private string? _pendingDeleteTaskName;
@@ -902,6 +912,14 @@ internal sealed partial class Win32Window : IDisposable
             {
                 return true;
             }
+
+            // 抽屉里的控件（并发数 / 冲突策略 / 排除规则）也是可点的。
+            if (_drawerOpen
+                && UiPairHits.InDrawer(_pairLayout, _layout.ClientWidth, _layout.ActionBarTop, x, y)
+                && UiDrawerPanel.Hit(DrawerRows(), DrawerContent(), x, y) is { Control: not UiDrawerControl.None })
+            {
+                return true;
+            }
         }
 
         // 日志页：两个标签页 + （日志模式下）文件列表行都可点。
@@ -1450,6 +1468,32 @@ internal sealed partial class Win32Window : IDisposable
         }
     }
 
+    /// <summary>输入框的归属（同一个输入框被配置页与抽屉共用）。</summary>
+    private enum InputOwner
+    {
+        /// <summary>配置页字段编辑。</summary>
+        Config = 0,
+
+        /// <summary>文件双列抽屉（并发数 / 排除规则）。</summary>
+        Drawer,
+    }
+
+    /// <summary>抽屉输入框提交时的目标。</summary>
+    private enum DrawerInputTarget
+    {
+        /// <summary>不在抽屉输入态。</summary>
+        None = 0,
+
+        /// <summary>并发数（文本）。</summary>
+        Concurrency,
+
+        /// <summary>新增排除规则。</summary>
+        AddRule,
+
+        /// <summary>编辑已有排除规则（下标在 <c>_drawerInputRuleIndex</c>）。</summary>
+        EditRule,
+    }
+
     /// <summary>打开输入框。</summary>
     /// <param name="label">输入框标题（字段名）。</param>
     /// <param name="initial">初值。</param>
@@ -1460,11 +1504,23 @@ internal sealed partial class Win32Window : IDisposable
     private void OpenInput(string label, string initial, char? triggerChar = null, bool selectAll = false)
     {
         _inputLabel = label;
+        _inputOwner = InputOwner.Config;
         _input.Open(initial, triggerChar, selectAll);
     }
 
+    /// <summary>提交输入框（发给它当时的主人：配置草稿 / 抽屉）。</summary>
     private void SubmitInput()
     {
+        if (_inputOwner == InputOwner.Drawer)
+        {
+            var text = _input.Text;
+            _input.Close();
+            _inputLabel = string.Empty;
+            _inputOwner = InputOwner.Config;
+            SubmitDrawerInput(text);
+            return;
+        }
+
         _config.ApplyEditText(_input.Text);
         _input.Close();
         _inputLabel = string.Empty;
@@ -1473,9 +1529,16 @@ internal sealed partial class Win32Window : IDisposable
 
     private void CancelInput()
     {
+        if (_inputOwner == InputOwner.Drawer)
+        {
+            _drawerInputTarget = DrawerInputTarget.None;
+            _drawerInputRuleIndex = -1;
+        }
+
         _config.CancelEdit();
         _input.Close();
         _inputLabel = string.Empty;
+        _inputOwner = InputOwner.Config;
     }
 
     private void SaveConfig()

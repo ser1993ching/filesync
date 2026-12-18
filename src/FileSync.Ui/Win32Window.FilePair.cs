@@ -50,6 +50,21 @@ internal sealed partial class Win32Window
     /// <summary>详细配置抽屉是否展开。</summary>
     private bool _drawerOpen;
 
+    /// <summary>抽屉里的配置编辑状态（待办清单 #4：改动立即经 Host 校验落盘）。</summary>
+    private readonly UiDrawerSettings _drawer = new();
+
+    /// <summary>抽屉行区的滚动值（首行下标）。</summary>
+    private int _drawerScrollTop;
+
+    /// <summary>抽屉键盘焦点落在第几行（-1 = 没有）。</summary>
+    private int _drawerFocus = -1;
+
+    /// <summary>读抽屉配置的版本号（切任务 / 重新读之后丢弃过期应答）。</summary>
+    private int _drawerLoadVersion;
+
+    /// <summary>保存抽屉配置的版本号（丢弃过期应答）。</summary>
+    private int _drawerSaveVersion;
+
     // 预览异步加载：版本号丢弃过期回调；后台任务由 CTS 取消（离开画面 / F5 / 关窗）。
     private int _filePairVersion;
     private CancellationTokenSource? _filePairCts;
@@ -97,6 +112,13 @@ internal sealed partial class Win32Window
         _filePageLoading = false;
         _drawerOpen = false;
 
+        // 抽屉的配置每次打开任务都重新向 Host 读（不以任务列表里的旧值为准）。
+        _drawerLoadVersion++;
+        _drawerSaveVersion++;
+        _drawer.Reset();
+        _drawerScrollTop = 0;
+        _drawerFocus = -1;
+
         // 先把布局算成当前窗口尺寸：后台取页要按可见行数取。
         _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
 
@@ -104,6 +126,7 @@ internal sealed partial class Win32Window
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
 
         StartFilePreview(task.TaskId);
+        RequestDrawerConfig(task.TaskId);
     }
 
     /// <summary>取消当前文件双列的后台预览 / 取页任务，并让它们的回调失效。</summary>
@@ -116,6 +139,25 @@ internal sealed partial class Win32Window
         _filePairCts?.Cancel();
         _filePairCts?.Dispose();
         _filePairCts = null;
+    }
+
+    /// <summary>重新发起一次预览（F5 / 排除规则改完后自动重算）。</summary>
+    private void RestartFilePreview(string progressText)
+    {
+        if (_filesTaskId is null)
+        {
+            return;
+        }
+
+        _previewRunId = null;
+        _fileNotice = null;
+        _filePreviewFailed = false;
+        _filePreviewError = null;
+        _fileProgressText = progressText;
+        _fileScrollTop = 0;
+        _fileSelected = -1;
+        _files = FilePage.Unavailable(progressText);
+        StartFilePreview(_filesTaskId);
     }
 
     /// <summary>发起一次只读预览，并在后台轮询进度；完成后取第一页。</summary>
@@ -504,8 +546,10 @@ internal sealed partial class Win32Window
         }
 
         // 抽屉是覆盖层：点抽屉不能穿过去选中背后的行。
+        // 抽屉里的控件（并发数 −/数值/+、冲突策略、排除规则编辑/删除、新增）在这里处理。
         if (_drawerOpen && UiPairHits.InDrawer(_pairLayout, _layout.ClientWidth, _layout.ActionBarTop, x, y))
         {
+            HandleDrawerClick(DrawerRows(), x, y);
             return;
         }
 
@@ -532,6 +576,458 @@ internal sealed partial class Win32Window
 
         _fileSelected = row;
         EnsureFileSelectionVisible();
+    }
+
+    // ------------------------------------------------------------------ 抽屉交互（待办清单 #4）
+
+    /// <summary>抽屉里的鼠标点击：命中哪个控件就做那件事（与键盘走同一套方法）。</summary>
+    private void HandleDrawerClick(IReadOnlyList<UiDrawerRow> rows, int x, int y)
+    {
+        var hit = UiDrawerPanel.Hit(rows, DrawerContent(), x, y);
+
+        if (hit is null)
+        {
+            return;
+        }
+
+        _drawerFocus = hit.Value.RowIndex;
+        EnsureDrawerFocusVisible(rows.Count);
+
+        // 正在保存时不接新的改动（避免两份候选互相覆盖）；下一次点击即可。
+        if (_drawer.Busy)
+        {
+            return;
+        }
+
+        switch (hit.Value.Kind)
+        {
+            case UiDrawerRowKind.Concurrency when hit.Value.Control == UiDrawerControl.StepDown:
+                StepDrawerConcurrency(-1);
+                return;
+
+            case UiDrawerRowKind.Concurrency when hit.Value.Control == UiDrawerControl.StepUp:
+                StepDrawerConcurrency(1);
+                return;
+
+            case UiDrawerRowKind.Concurrency when hit.Value.Control == UiDrawerControl.EditValue:
+                OpenDrawerInput(
+                    "并发数",
+                    DrawerInputTarget.Concurrency,
+                    -1,
+                    _drawer.Config is { } config
+                        ? config.MaxTransferConcurrency.ToString(CultureInfo.InvariantCulture)
+                        : string.Empty);
+                return;
+
+            case UiDrawerRowKind.ConflictPolicy:
+                SubmitDrawerCandidate(_drawer.CycleConflictPolicy(1), "已保存冲突策略。");
+                return;
+
+            case UiDrawerRowKind.ExcludeRule when hit.Value.Control == UiDrawerControl.Delete:
+                SubmitDrawerCandidate(_drawer.RemoveRule(hit.Value.RuleIndex), "已删除排除规则。");
+                return;
+
+            case UiDrawerRowKind.ExcludeRule when hit.Value.Control == UiDrawerControl.EditValue:
+                if (_drawer.Config is { } rules && hit.Value.RuleIndex >= 0 && hit.Value.RuleIndex < rules.Exclude.Count)
+                {
+                    OpenDrawerInput("编辑排除规则", DrawerInputTarget.EditRule, hit.Value.RuleIndex, rules.Exclude[hit.Value.RuleIndex]);
+                }
+
+                return;
+
+            case UiDrawerRowKind.AddRule:
+                OpenDrawerInput("新增排除规则", DrawerInputTarget.AddRule, -1, string.Empty);
+                return;
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>
+    /// 抽屉展开时的键盘处理（焦点行 → 行内控件）。
+    /// 返回 true 表示已经吃掉这个动作；false 表示继续交给画面本身（Tab / Esc / F5 / F1 等）。
+    /// </summary>
+    private bool HandleDrawerKey(UiAction action)
+    {
+        var rows = DrawerRows();
+        var capacity = UiDrawerPanel.Capacity(DrawerContent(), _pairLayout.RowHeight);
+
+        switch (action)
+        {
+            case UiAction.MoveUp:
+                MoveDrawerFocus(rows, -1);
+                return true;
+
+            case UiAction.MoveDown:
+                MoveDrawerFocus(rows, 1);
+                return true;
+
+            case UiAction.PageUp:
+                MoveDrawerFocus(rows, -capacity);
+                return true;
+
+            case UiAction.PageDown:
+                MoveDrawerFocus(rows, capacity);
+                return true;
+
+            case UiAction.Home:
+                SetDrawerFocus(rows, NextInteractiveRow(rows, -1, 1));
+                return true;
+
+            case UiAction.End:
+                SetDrawerFocus(rows, NextInteractiveRow(rows, rows.Count, -1));
+                return true;
+
+            case UiAction.CategoryPrevious:
+                return AdjustDrawerRow(rows, -1);
+
+            case UiAction.CategoryNext:
+                return AdjustDrawerRow(rows, 1);
+
+            case UiAction.Confirm:
+                ConfirmDrawerRow(rows);
+                return true;
+
+            case UiAction.RemoveRule:
+                RemoveFocusedDrawerRule(rows);
+                return true;
+
+            case UiAction.AddRule:
+                if (!_drawer.Available || _drawer.Busy)
+                {
+                    return true;
+                }
+
+                OpenDrawerInput("新增排除规则", DrawerInputTarget.AddRule, -1, string.Empty);
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>抽屉里的一行是否可交互（键盘焦点只停在可交互行上）。</summary>
+    private static bool IsInteractiveDrawerRow(UiDrawerRow row) =>
+        row.Kind is UiDrawerRowKind.Concurrency
+            or UiDrawerRowKind.ConflictPolicy
+            or UiDrawerRowKind.ExcludeRule
+            or UiDrawerRowKind.AddRule;
+
+    /// <summary>从 <paramref name="from"/> 出发（不含）找下一个 / 上一个可交互行；找不到返回 -1。</summary>
+    private static int NextInteractiveRow(IReadOnlyList<UiDrawerRow> rows, int from, int direction)
+    {
+        if (rows.Count == 0 || direction == 0)
+        {
+            return -1;
+        }
+
+        var index = from < 0 || from >= rows.Count ? (direction > 0 ? -1 : rows.Count) : from;
+
+        while (true)
+        {
+            index += direction;
+
+            if (index < 0 || index >= rows.Count)
+            {
+                return -1;
+            }
+
+            if (IsInteractiveDrawerRow(rows[index]))
+            {
+                return index;
+            }
+        }
+    }
+
+    private void MoveDrawerFocus(IReadOnlyList<UiDrawerRow> rows, int delta)
+    {
+        var steps = Math.Max(1, Math.Abs(delta));
+        var direction = delta >= 0 ? 1 : -1;
+        var index = _drawerFocus;
+
+        for (var i = 0; i < steps; i++)
+        {
+            var next = NextInteractiveRow(rows, index, direction);
+
+            if (next < 0)
+            {
+                break;
+            }
+
+            index = next;
+        }
+
+        if (index >= 0)
+        {
+            _drawerFocus = index;
+        }
+
+        EnsureDrawerFocusVisible(rows.Count);
+    }
+
+    private void SetDrawerFocus(IReadOnlyList<UiDrawerRow> rows, int index)
+    {
+        if (index >= 0)
+        {
+            _drawerFocus = index;
+        }
+
+        EnsureDrawerFocusVisible(rows.Count);
+    }
+
+    /// <summary>把焦点行滚进可视区（与列表同一口径：用可见行数夹住）。</summary>
+    private void EnsureDrawerFocusVisible(int rowCount)
+    {
+        var capacity = UiDrawerPanel.Capacity(DrawerContent(), _pairLayout.RowHeight);
+
+        if (_drawerFocus >= rowCount)
+        {
+            _drawerFocus = rowCount - 1;
+        }
+
+        if (_drawerFocus >= 0)
+        {
+            if (_drawerFocus < _drawerScrollTop)
+            {
+                _drawerScrollTop = _drawerFocus;
+            }
+            else if (_drawerFocus >= _drawerScrollTop + capacity)
+            {
+                _drawerScrollTop = _drawerFocus - capacity + 1;
+            }
+        }
+
+        _drawerScrollTop = UiDrawerPanel.ClampScroll(_drawerScrollTop, rowCount, capacity);
+    }
+
+    /// <summary>→ / ← ：并发数 −/+，冲突策略循环（其余行吃掉，不去切背后的筛选类别）。</summary>
+    private bool AdjustDrawerRow(IReadOnlyList<UiDrawerRow> rows, int step)
+    {
+        if (_drawerFocus < 0 || _drawerFocus >= rows.Count)
+        {
+            SetDrawerFocus(rows, NextInteractiveRow(rows, -1, 1));
+            return true;
+        }
+
+        switch (rows[_drawerFocus].Kind)
+        {
+            case UiDrawerRowKind.Concurrency:
+                StepDrawerConcurrency(step);
+                break;
+
+            case UiDrawerRowKind.ConflictPolicy:
+                if (!_drawer.Busy)
+                {
+                    SubmitDrawerCandidate(_drawer.CycleConflictPolicy(step), "已保存冲突策略。");
+                }
+
+                break;
+
+            default:
+                break;
+        }
+
+        return true;
+    }
+
+    /// <summary>Enter：并发数 → 输入框；冲突策略 → 循环；规则 → 编辑；新增 → 新增。</summary>
+    private void ConfirmDrawerRow(IReadOnlyList<UiDrawerRow> rows)
+    {
+        if (_drawerFocus < 0 || _drawerFocus >= rows.Count)
+        {
+            SetDrawerFocus(rows, NextInteractiveRow(rows, -1, 1));
+            return;
+        }
+
+        if (_drawer.Busy)
+        {
+            return;
+        }
+
+        var row = rows[_drawerFocus];
+
+        switch (row.Kind)
+        {
+            case UiDrawerRowKind.Concurrency:
+                OpenDrawerInput(
+                    "并发数",
+                    DrawerInputTarget.Concurrency,
+                    -1,
+                    _drawer.Config is { } config
+                        ? config.MaxTransferConcurrency.ToString(CultureInfo.InvariantCulture)
+                        : string.Empty);
+                break;
+
+            case UiDrawerRowKind.ConflictPolicy:
+                SubmitDrawerCandidate(_drawer.CycleConflictPolicy(1), "已保存冲突策略。");
+                break;
+
+            case UiDrawerRowKind.ExcludeRule:
+                OpenDrawerInput("编辑排除规则", DrawerInputTarget.EditRule, row.RuleIndex, row.Label);
+                break;
+
+            case UiDrawerRowKind.AddRule:
+                OpenDrawerInput("新增排除规则", DrawerInputTarget.AddRule, -1, string.Empty);
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    /// <summary>Delete：删掉焦点所在的那条排除规则。</summary>
+    private void RemoveFocusedDrawerRule(IReadOnlyList<UiDrawerRow> rows)
+    {
+        if (_drawer.Busy || _drawerFocus < 0 || _drawerFocus >= rows.Count)
+        {
+            return;
+        }
+
+        var row = rows[_drawerFocus];
+
+        if (row.Kind != UiDrawerRowKind.ExcludeRule)
+        {
+            return;
+        }
+
+        SubmitDrawerCandidate(_drawer.RemoveRule(row.RuleIndex), "已删除排除规则。");
+    }
+
+    /// <summary>并发数步进（−/+）；已经到 1 时只提示，不发保存请求。</summary>
+    private void StepDrawerConcurrency(int delta)
+    {
+        if (_drawer.Busy)
+        {
+            return;
+        }
+
+        var candidate = _drawer.StepConcurrency(delta);
+
+        if (candidate is null)
+        {
+            _drawer.SetStatus("并发数已是最小值 1。");
+            return;
+        }
+
+        SaveDrawerConfig(candidate, "已保存并发数。");
+    }
+
+    /// <summary>提交一份抽屉候选配置；候选为 null（没有实际变化）时什么也不做。</summary>
+    private void SubmitDrawerCandidate(TaskConfig? candidate, string message)
+    {
+        if (candidate is null)
+        {
+            return;
+        }
+
+        SaveDrawerConfig(candidate, message);
+    }
+
+    /// <summary>打开抽屉的输入框（并发数 / 排除规则）。</summary>
+    private void OpenDrawerInput(string label, DrawerInputTarget target, int ruleIndex, string initial)
+    {
+        if (!_drawer.Available)
+        {
+            return;
+        }
+
+        _inputLabel = label;
+        _inputOwner = InputOwner.Drawer;
+        _drawerInputTarget = target;
+        _drawerInputRuleIndex = ruleIndex;
+        _input.Open(initial, triggerChar: null, selectAll: initial.Length > 0);
+    }
+
+    /// <summary>抽屉输入框提交（UI 只做数字格式转换；规则写法由 Host 校验）。</summary>
+    private void SubmitDrawerInput(string text)
+    {
+        var target = _drawerInputTarget;
+        var ruleIndex = _drawerInputRuleIndex;
+        _drawerInputTarget = DrawerInputTarget.None;
+        _drawerInputRuleIndex = -1;
+
+        if (!_drawer.Available || _drawer.Busy)
+        {
+            return;
+        }
+
+        switch (target)
+        {
+            case DrawerInputTarget.Concurrency:
+                {
+                    if (!int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value < 1)
+                    {
+                        _drawer.SetProblem($"传输并发上限必须是 ≥ 1 的整数（当前输入「{text}」）。");
+                        return;
+                    }
+
+                    if (value == _drawer.Config!.MaxTransferConcurrency)
+                    {
+                        _drawer.SetStatus("并发数没有变化。");
+                        return;
+                    }
+
+                    SaveDrawerConfig(_drawer.Config with { MaxTransferConcurrency = value }, "已保存并发数。");
+                    return;
+                }
+
+            case DrawerInputTarget.AddRule:
+                {
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        _drawer.SetProblem("排除规则不能为空。");
+                        return;
+                    }
+
+                    if (_drawer.AddRule(text) is { } candidate)
+                    {
+                        SaveDrawerConfig(candidate, "已添加排除规则。");
+                    }
+
+                    return;
+                }
+
+            case DrawerInputTarget.EditRule:
+                {
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        _drawer.SetProblem("排除规则不能为空。");
+                        return;
+                    }
+
+                    if (_drawer.ReplaceRule(ruleIndex, text) is { } candidate)
+                    {
+                        SaveDrawerConfig(candidate, "已修改排除规则。");
+                    }
+
+                    return;
+                }
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>展开 / 收起抽屉（Tab / Shift+Tab / 工具条「详细」）。</summary>
+    private void ToggleDrawer()
+    {
+        _drawerOpen = !_drawerOpen;
+
+        if (!_drawerOpen)
+        {
+            _drawerFocus = -1;
+            return;
+        }
+
+        _drawerScrollTop = 0;
+        _drawerFocus = -1;
+
+        // 打开抽屉时若还没读到配置（没请求成功过），补读一次。
+        if (!_drawer.Available && !_drawer.Busy && _filesTaskId is { } taskId)
+        {
+            RequestDrawerConfig(taskId);
+        }
     }
 
     /// <summary>双列表头：A 侧 / → / B 侧。</summary>
@@ -795,19 +1291,17 @@ internal sealed partial class Win32Window
             _fontUi);
     }
 
-    /// <summary>右侧详细配置抽屉（覆盖层，不占常驻宽度）。</summary>
+    /// <summary>
+    /// 右侧「任务配置」抽屉（覆盖层，不占常驻宽度）。
+    ///
+    /// 待办清单 #4：抽屉不再只是只读卡片 —— 并发数（−/数值/+）、冲突策略（点击循环）、
+    /// 排除规则（逐条编辑 / 删除 / 新增）都能改，改动**立即经 Host 校验保存**
+    /// （<c>SaveTaskConfig</c>）。几何与命中共用 <see cref="UiDrawerPanel.Place"/> 的一份结果。
+    /// </summary>
     private void DrawFileDrawer(IntPtr dc)
     {
-        var left = _pairLayout.DrawerLeft(_layout.ClientWidth);
-        var right = _layout.ClientWidth;
-
-        var area = new Rect
-        {
-            Left = left,
-            Top = _pairLayout.ToolbarTop + _pairLayout.ToolbarHeight,
-            Right = right,
-            Bottom = _layout.ActionBarTop,
-        };
+        var areaRect = UiDrawerPanel.Area(_pairLayout, _layout.ClientWidth, _layout.ActionBarTop);
+        var area = ToRect(areaRect);
 
         if (area.Right <= area.Left || area.Bottom <= area.Top)
         {
@@ -819,63 +1313,274 @@ internal sealed partial class Win32Window
         // 左边框：抽屉是覆盖层，没有边界会与双列糊在一起。
         DrawPanel(dc, new Rect { Left = area.Left, Top = area.Top, Right = area.Left + 1, Bottom = area.Bottom }, ColorBorderStrong);
 
-        var padding = ScaleForDpi(10);
-        var y = area.Top + padding;
+        var padding = ScaleForDpi(UiDrawerPanel.PaddingPx);
+        var rowHeight = _pairLayout.RowHeight;
 
+        // 标题
         DrawTextBlock(
             dc,
-            new Rect { Left = area.Left + padding, Top = y, Right = area.Right - padding, Bottom = y + _pairLayout.RowHeight },
+            new Rect { Left = area.Left + padding, Top = area.Top + padding, Right = area.Right - padding, Bottom = area.Top + padding + rowHeight },
             "任务配置",
             ColorText,
             _fontBold,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-        y += _pairLayout.RowHeight + padding;
+        var content = ToRect(DrawerContent());
+        var rows = DrawerRows();
 
-        // 配置项以「标签  值」两行一组列出（只读展示；编辑仍在配置页里做）。
-        var lines = new (string Label, string Value)[]
+        for (var i = 0; i < rows.Count; i++)
         {
-            ("同步方向", DirectionLabel(_filesDirection)),
-            ("上次同步", _filesLastScan is null ? "从未" : UiFilePair.TimeText(_filesLastScan)),
-            ("差异总数", _files.TotalCount.ToString(CultureInfo.InvariantCulture)),
-            ("当前筛选", _fileFilter.Category ?? UiFilePair.AllStates),
-            ("隐藏已排除", _fileFilter.HideExcluded ? "是" : "否"),
-        };
+            var row = rows[i];
 
-        foreach (var (label, value) in lines)
+            // 只画「整行都在行区里」的行 —— 与命中同一条件（看得见的才点得动、反之亦然）。
+            if (row.Row.Top < content.Top || row.Row.Bottom > content.Bottom)
+            {
+                continue;
+            }
+
+            DrawDrawerRow(dc, row, i == _drawerFocus);
+        }
+
+        // 抽屉底部：问题 / 状态 / 默认提示（最多两行，超出部分截掉）。
+        var message = _drawer.Problem ?? _drawer.Status;
+        var color = _drawer.Problem is not null
+            ? ColorDanger
+            : _drawer.Status is not null ? ColorSuccess : ColorFaint;
+        var text = message ?? "改动立即经 Host 校验保存；完整编辑在配置详情页。";
+        var scale = Math.Max(96, _dpi) / 96.0;
+        var columns = Math.Max(8, (int)((content.Right - content.Left) / (UiCommandBar.UnitWidthPx * 2 * scale)));
+        var line = 0;
+        var messageTop = content.Bottom + Math.Max(1, ScaleForDpi(2));
+
+        foreach (var part in UiShortcuts.Wrap(text, columns))
         {
-            if (y + _pairLayout.RowHeight > area.Bottom - padding)
+            if (line >= UiDrawerPanel.MessageLines)
             {
                 break;
             }
 
             DrawTextBlock(
                 dc,
-                new Rect { Left = area.Left + padding, Top = y, Right = area.Left + padding + ScaleForDpi(90), Bottom = y + _pairLayout.RowHeight },
-                label,
-                ColorMuted,
+                new Rect
+                {
+                    Left = content.Left,
+                    Top = messageTop + (line * rowHeight),
+                    Right = content.Right,
+                    Bottom = messageTop + ((line + 1) * rowHeight),
+                },
+                part,
+                color,
                 _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-            DrawTextBlock(
-                dc,
-                new Rect { Left = area.Left + padding + ScaleForDpi(90), Top = y, Right = area.Right - padding, Bottom = y + _pairLayout.RowHeight },
-                value,
-                ColorText,
-                _fontUi,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            line++;
+        }
+    }
 
-            y += _pairLayout.RowHeight;
+    /// <summary>画抽屉里的一行（按种类分派；焦点行套一圈强调色内框）。</summary>
+    private void DrawDrawerRow(IntPtr dc, UiDrawerRow row, bool focused)
+    {
+        var rect = ToRect(row.Row);
+
+        switch (row.Kind)
+        {
+            case UiDrawerRowKind.Heading:
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = rect.Left, Top = rect.Top + ScaleForDpi(4), Right = rect.Right, Bottom = rect.Bottom },
+                    row.Label,
+                    ColorMuted,
+                    _fontCaption,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                return;
+
+            case UiDrawerRowKind.Info:
+                DrawInfoRow(dc, rect, row.Label, row.Value);
+                return;
         }
 
-        // 底部提示：详细配置的完整编辑在配置页。
+        // 其余行都有可点部件。焦点行先套一圈内框（不看颜色也认得出当前在哪一行）。
+        if (focused)
+        {
+            DrawFrame(
+                dc,
+                new Rect
+                {
+                    Left = rect.Left,
+                    Top = rect.Top + 1,
+                    Right = rect.Right,
+                    Bottom = rect.Bottom - 1,
+                },
+                ColorAccent);
+        }
+
+        switch (row.Kind)
+        {
+            case UiDrawerRowKind.Concurrency:
+                {
+                    // 标签在左，控件（− / 数值 / +）的矩形来自行内 placement。
+                    var first = row.Controls.Count > 0 ? ToRect(row.Controls[0].Rect) : rect;
+                    DrawTextBlock(
+                        dc,
+                        new Rect { Left = rect.Left + 2, Top = rect.Top, Right = Math.Max(rect.Left + 2, first.Left - ScaleForDpi(4)), Bottom = rect.Bottom },
+                        row.Label,
+                        ColorText,
+                        _fontUi,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+                    foreach (var control in row.Controls)
+                    {
+                        var label = control.Control switch
+                        {
+                            UiDrawerControl.StepDown => "−",
+                            UiDrawerControl.StepUp => "＋",
+                            _ => row.Value,
+                        };
+
+                        DrawDrawerButton(dc, ToRect(control.Rect), label, focused && control.Control == UiDrawerControl.EditValue);
+                    }
+
+                    return;
+                }
+
+            case UiDrawerRowKind.ConflictPolicy:
+                {
+                    var valueLeft = rect.Left + ((rect.Right - rect.Left) * 45 / 100);
+                    DrawTextBlock(
+                        dc,
+                        new Rect { Left = rect.Left + 2, Top = rect.Top, Right = Math.Max(rect.Left + 2, valueLeft - ScaleForDpi(4)), Bottom = rect.Bottom },
+                        row.Label,
+                        ColorText,
+                        _fontUi,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+                    if (row.Controls.Count > 0)
+                    {
+                        DrawDrawerButton(dc, ToRect(row.Controls[0].Rect), row.Value, focused);
+                    }
+
+                    return;
+                }
+
+            case UiDrawerRowKind.ExcludeRule:
+                {
+                    UiDrawerControlPlacement? text = null;
+                    UiDrawerControlPlacement? delete = null;
+
+                    foreach (var control in row.Controls)
+                    {
+                        if (control.Control == UiDrawerControl.EditValue)
+                        {
+                            text = control;
+                        }
+                        else if (control.Control == UiDrawerControl.Delete)
+                        {
+                            delete = control;
+                        }
+                    }
+
+                    if (text is { } textBox)
+                    {
+                        DrawDrawerButton(dc, ToRect(textBox.Rect), row.Label, focused);
+                    }
+
+                    if (delete is { } deleteBox)
+                    {
+                        DrawDrawerButton(dc, ToRect(deleteBox.Rect), "删除", focused, danger: true);
+                    }
+
+                    return;
+                }
+
+            case UiDrawerRowKind.AddRule:
+                {
+                    if (row.Controls.Count > 0)
+                    {
+                        DrawDrawerButton(dc, ToRect(row.Controls[0].Rect), row.Label, focused, accent: true);
+                    }
+
+                    return;
+                }
+
+            default:
+                return;
+        }
+    }
+
+    /// <summary>只读信息行：左标签、右值。</summary>
+    private void DrawInfoRow(IntPtr dc, Rect rect, string label, string value)
+    {
+        var labelWidth = Math.Max(0, (rect.Right - rect.Left) * 40 / 100);
+
         DrawTextBlock(
             dc,
-            new Rect { Left = area.Left + padding, Top = area.Bottom - _pairLayout.RowHeight - padding, Right = area.Right - padding, Bottom = area.Bottom - padding },
-            "完整编辑在配置详情页。",
-            ColorFaint,
+            new Rect { Left = rect.Left, Top = rect.Top, Right = rect.Left + labelWidth, Bottom = rect.Bottom },
+            label,
+            ColorMuted,
             _fontUi,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = rect.Left + labelWidth + ScaleForDpi(4), Top = rect.Top, Right = rect.Right, Bottom = rect.Bottom },
+            value,
+            ColorText,
+            _fontUi,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// <summary>抽屉里的小按钮 / 文本框（与底栏按钮同一套配色语义）。</summary>
+    private void DrawDrawerButton(IntPtr dc, Rect rect, string label, bool focused, bool danger = false, bool accent = false)
+    {
+        if (rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+        {
+            return;
+        }
+
+        DrawPanel(dc, rect, focused ? ColorAccentSoft : ColorBackground);
+        DrawFrame(dc, rect, focused ? ColorAccent : ColorBorderStrong);
+
+        var color = danger
+            ? ColorDanger
+            : accent || focused ? ColorAccentText : ColorText;
+
+        // 删除 / 新增按钮文字居中，规则文本与冲突策略值靠左。
+        var format = danger || accent ? DT_CENTER : DT_LEFT;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = rect.Left + ScaleForDpi(4), Top = rect.Top, Right = rect.Right - ScaleForDpi(4), Bottom = rect.Bottom },
+            label,
+            color,
+            _fontUi,
+            format | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// <summary>抽屉里「信息」段的只读事实（标签 + 值）。</summary>
+    private IReadOnlyList<(string Label, string Value)> DrawerFacts()
+    {
+        var direction = _drawer.Config?.Direction ?? _filesDirection;
+
+        return
+        [
+            ("同步方向", DirectionLabel(direction)),
+            ("上次同步", _filesLastScan is null ? "从未" : UiFilePair.TimeText(_filesLastScan)),
+            ("差异总数", _files.TotalCount.ToString(CultureInfo.InvariantCulture)),
+            ("当前筛选", _fileFilter.Category ?? UiFilePair.AllStates),
+            ("隐藏已排除", _fileFilter.HideExcluded ? "是" : "否"),
+        ];
+    }
+
+    /// <summary>抽屉里摆好的全部行（画与点共用同一份几何）。</summary>
+    private IReadOnlyList<UiDrawerRow> DrawerRows() =>
+        UiDrawerPanel.Place(DrawerContent(), _pairLayout.RowHeight, _dpi, _drawer.Config, DrawerFacts(), _drawerScrollTop);
+
+    /// <summary>抽屉里「可滚动行区」的矩形。</summary>
+    private UiRect DrawerContent()
+    {
+        var area = UiDrawerPanel.Area(_pairLayout, _layout.ClientWidth, _layout.ActionBarTop);
+
+        return UiDrawerPanel.Content(area, _pairLayout.RowHeight, _dpi);
     }
 
     /// <summary>底栏：状态 + 快捷键。</summary>
@@ -954,6 +1659,14 @@ internal sealed partial class Win32Window
             return;
         }
 
+        // 抽屉展开时键盘焦点在抽屉上：与鼠标共用同一套行 / 控件模型。
+        if (_drawerOpen && HandleDrawerKey(action))
+        {
+            UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            return;
+        }
+
         switch (action)
         {
             case UiAction.MoveUp:
@@ -1009,21 +1722,16 @@ internal sealed partial class Win32Window
             case UiAction.FocusNext:
             case UiAction.FocusPrevious:
                 // Tab = 开关右侧详细配置抽屉（用户要的「其他设置通过抽屉显示」）。
-                _drawerOpen = !_drawerOpen;
+                ToggleDrawer();
                 break;
 
             case UiAction.Refresh:
                 if (_filesTaskId is not null)
                 {
-                    _previewRunId = null;
-                    _fileNotice = null;
-                    _filePreviewFailed = false;
-                    _filePreviewError = null;
-                    _fileProgressText = "正在重新分析差异…";
-                    _fileScrollTop = 0;
-                    _fileSelected = -1;
-                    _files = FilePage.Unavailable("正在重新分析差异…");
-                    StartFilePreview(_filesTaskId);
+                    RestartFilePreview("正在重新分析差异…");
+
+                    // 抽屉里的配置也从 Host 重新读（别的地方可能改过它）。
+                    RequestDrawerConfig(_filesTaskId);
                 }
 
                 break;
@@ -1032,11 +1740,14 @@ internal sealed partial class Win32Window
                 // 抽屉开着时 Esc 先收抽屉；否则回任务列表。
                 if (_drawerOpen)
                 {
-                    _drawerOpen = false;
+                    ToggleDrawer();
                     break;
                 }
 
                 CancelFilePairWork();
+                _drawerLoadVersion++;
+                _drawerSaveVersion++;
+                _drawer.Reset();
                 _screen = UiScreen.TaskList;
                 RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 break;

@@ -267,6 +267,114 @@ internal sealed partial class Win32Window
         });
     }
 
+    // ------------------------------------------------------------------ 文件双列抽屉的配置读写
+
+    /// <summary>
+    /// 异步读取抽屉里的任务配置（打开任务 / F5）。
+    ///
+    /// 抽屉里的写入一律基于 Host 认可的配置（<see cref="UiDrawerSettings.Config"/>），
+    /// 所以进画面前必须先从 Host 读一份，不能拿任务列表里的旧值凑。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    private void RequestDrawerConfig(string taskId)
+    {
+        var version = ++_drawerLoadVersion;
+        var pipeName = _pipeName;
+        var hwnd = _windowHandle;
+
+        // 正在飞的保存结果已经不可信（配置要被新读到的一份覆盖）：作废它。
+        _drawerSaveVersion++;
+
+        _ = Task.Run(() =>
+        {
+            var result = SafeSend<GetTaskConfigResponse>(
+                new GetTaskConfigRequest { TaskId = taskId },
+                pipeName);
+
+            PostToUi(hwnd, () =>
+            {
+                if (version != _drawerLoadVersion
+                    || _screen != UiScreen.FilePair
+                    || !string.Equals(_filesTaskId, taskId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                if (result.Error is not null || result.Response?.Config is null)
+                {
+                    _drawer.SetProblem(result.Error ?? "Host 没有返回任务配置。");
+                }
+                else
+                {
+                    _drawer.Open(result.Response.Config);
+                    _drawerScrollTop = 0;
+                    _drawerFocus = -1;
+                }
+
+                InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            });
+        });
+    }
+
+    /// <summary>
+    /// 异步保存抽屉里的配置（<c>SaveTaskConfig</c>）：**改动立即保存**。
+    ///
+    /// 成功：用 Host 应答里的配置覆盖本地（不保留本地猜测）；
+    /// 失败：只把 Host 的原话显示出来（本地仍显示 Host 上次认可的那份）。
+    /// </summary>
+    /// <param name="candidate">要保存的完整配置。</param>
+    /// <param name="message">成功提示。</param>
+    private void SaveDrawerConfig(TaskConfig candidate, string message)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+
+        if (_drawer.Busy)
+        {
+            return;
+        }
+
+        // 排除规则变了要重新分析差异（否则列表上的「已排除」标记与筛选还是旧的）。
+        var previous = _drawer.Config?.Exclude ?? [];
+        var excludesChanged = !candidate.Exclude.SequenceEqual(previous, StringComparer.Ordinal);
+
+        _drawer.BeginSave();
+
+        var version = ++_drawerSaveVersion;
+        var pipeName = _pipeName;
+        var hwnd = _windowHandle;
+
+        _ = Task.Run(() =>
+        {
+            var result = SafeSend<SaveTaskConfigResponse>(
+                new SaveTaskConfigRequest { Config = candidate },
+                pipeName);
+
+            PostToUi(hwnd, () =>
+            {
+                if (version != _drawerSaveVersion)
+                {
+                    return;
+                }
+
+                if (result.Error is not null || result.Response?.Config is null)
+                {
+                    _drawer.SetProblem(result.Error ?? "Host 没有返回保存后的配置。");
+                }
+                else
+                {
+                    _drawer.ApplySaved(result.Response.Config, message);
+
+                    if (excludesChanged && _filesTaskId is not null)
+                    {
+                        RestartFilePreview("排除规则已更新，正在重新分析差异…");
+                    }
+                }
+
+                InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            });
+        });
+    }
+
     // ------------------------------------------------------------------ 日志 / 完成项
 
     /// <summary>异步读取日志文件列表 + 首个日志尾部（打开日志 / F5 / 焦点重连）。</summary>
