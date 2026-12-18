@@ -389,6 +389,107 @@ public sealed class UiCommandBarTests
         }
     }
 
+    // ---------------------------------------------------------------- 禁用态 / 焦点态
+
+    [Fact]
+    public void 点禁用按钮_命中含禁用的能拿到命令_普通命中跳过它()
+    {
+        var state = new UiCommandState(HasSelection: false);
+        var commands = UiCommandBar.For(UiScreen.TaskList, state);
+        var bar = new UiRect(0, 648, 1100, 720);
+        var placed = UiCommandBar.Place(commands, bar, 22, 96);
+        var open = placed.Single(p => p.Command.Action == UiAction.Confirm);
+        var refresh = placed.Single(p => p.Command.Action == UiAction.Refresh);
+
+        var openX = open.Rect.Left + (open.Rect.Width / 2);
+        var openY = open.Rect.Top + (open.Rect.Height / 2);
+
+        // 无选中时「打开」禁用：普通命中返回 null（不执行），HitAny 仍能认出按钮（只显示说明）。
+        Assert.False(open.Command.Enabled);
+        Assert.Null(UiCommandBar.Hit(placed, openX, openY));
+        Assert.Equal(UiAction.Confirm, UiCommandBar.HitAny(placed, openX, openY)?.Action);
+
+        // 可用按钮两者都命中。
+        var refreshX = refresh.Rect.Left + (refresh.Rect.Width / 2);
+        var refreshY = refresh.Rect.Top + (refresh.Rect.Height / 2);
+
+        Assert.Equal(UiAction.Refresh, UiCommandBar.Hit(placed, refreshX, refreshY)?.Action);
+        Assert.Equal(UiAction.Refresh, UiCommandBar.HitAny(placed, refreshX, refreshY)?.Action);
+
+        // 按钮外：两个都返回 null。
+        Assert.Null(UiCommandBar.HitAny(placed, bar.Left + 1, bar.Bottom - 1));
+    }
+
+    [Fact]
+    public void 焦点高亮_要求同一画面同一动作同一标签()
+    {
+        var last = new UiCommand(UiAction.Escape, "返回", "返回上一层。", "Esc");
+
+        Assert.True(UiCommandBar.IsCurrent(UiScreen.TaskList, last, UiScreen.TaskList, last));
+
+        // 从未操作过
+        Assert.False(UiCommandBar.IsCurrent(UiScreen.TaskList, last, null, null));
+
+        // 跨画面：两个画面都有 Esc，但一个是「退出程序」、一个是「返回」，不能串。
+        Assert.False(UiCommandBar.IsCurrent(UiScreen.TaskList, last, UiScreen.ConfigDetail, last));
+
+        // 动态标签变了（「日志」↔「完成项」、抽屉展开 / 收起）：不再亮
+        var relabeled = last with { Label = "退出程序" };
+
+        Assert.False(UiCommandBar.IsCurrent(UiScreen.TaskList, relabeled, UiScreen.TaskList, last));
+
+        // 不同动作
+        var other = new UiCommand(UiAction.Refresh, "返回", "返回上一层。", "Esc");
+
+        Assert.False(UiCommandBar.IsCurrent(UiScreen.TaskList, other, UiScreen.TaskList, last));
+    }
+
+    [Fact]
+    public void 动态标签切换后_同一个命令不再算当前操作()
+    {
+        var logs = UiCommandBar.For(UiScreen.LogView, new UiCommandState(LogsShowCompleted: false))
+            .Single(c => c.Action == UiAction.ToggleCompleted);
+        var completed = UiCommandBar.For(UiScreen.LogView, new UiCommandState(LogsShowCompleted: true))
+            .Single(c => c.Action == UiAction.ToggleCompleted);
+
+        Assert.Equal("查看完成项", logs.Label);
+        Assert.Equal("查看日志", completed.Label);
+        Assert.True(UiCommandBar.IsCurrent(UiScreen.LogView, logs, UiScreen.LogView, logs));
+        Assert.False(UiCommandBar.IsCurrent(UiScreen.LogView, completed, UiScreen.LogView, logs));
+    }
+
+    // ---------------------------------------------------------------- 说明换行 / 帮助浮层几何
+
+    [Fact]
+    public void 说明换行_不丢字_每行不超列数()
+    {
+        const string text = "保存当前配置：由 Host 校验后写入，并把回读结果覆盖草稿。";
+        var lines = UiShortcuts.Wrap(text, 16).ToList();
+
+        Assert.Equal(text, string.Concat(lines));
+        Assert.All(lines, line => Assert.True(line.Length <= 16));
+        Assert.True(lines.Count > 1);
+        Assert.Empty(UiShortcuts.Wrap(string.Empty, 16));
+    }
+
+    [Fact]
+    public void 说明换行_列数过小时夹到最少4列()
+    {
+        var lines = UiShortcuts.Wrap("abcdefghij", 1).ToList();
+
+        Assert.Equal(["abcd", "efgh", "ij"], lines);
+    }
+
+    [Fact]
+    public void 帮助浮层在常见窗口下能放下两列与当前操作()
+    {
+        var area = UiOverlays.HelpArea(1100, 720);
+
+        // 两列布局需要宽度，标题 + 当前操作 + 两列目录需要高度。
+        Assert.True(area.Width >= 700, $"帮助浮层宽 {area.Width} 放不下两列");
+        Assert.True(area.Height >= 420, $"帮助浮层高 {area.Height} 放不下当前操作 + 目录");
+    }
+
     // ---------------------------------------------------------------- 键位表补充
 
     [Theory]

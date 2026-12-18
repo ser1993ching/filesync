@@ -260,17 +260,52 @@ public static class UiCommandBar
     /// <param name="y">客户区 y。</param>
     public static UiCommand? Hit(IReadOnlyList<UiCommandPlacement> placements, int x, int y)
     {
+        var command = HitAny(placements, x, y);
+
+        return command is { Enabled: true } ? command : null;
+    }
+
+    /// <summary>
+    /// 命中测试（含禁用按钮）：点灰掉的按钮也知道点的是哪一个 ——
+    /// 不执行动作，只把说明显示到右侧板块（否则「点不动又不知道为什么」）。
+    /// </summary>
+    /// <param name="placements"><see cref="Place"/> 的结果。</param>
+    /// <param name="x">客户区 x。</param>
+    /// <param name="y">客户区 y。</param>
+    public static UiCommand? HitAny(IReadOnlyList<UiCommandPlacement> placements, int x, int y)
+    {
         ArgumentNullException.ThrowIfNull(placements);
 
         foreach (var placement in placements)
         {
-            if (placement.Command.Enabled && placement.Rect.Contains(x, y))
+            if (placement.Rect.Contains(x, y))
             {
                 return placement.Command;
             }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 这个按钮是不是「当前操作」（焦点环高亮 / 说明板块）。
+    ///
+    /// 要求同一画面 + 同一动作 + 同一标签：
+    /// 动态标签（「日志」↔「完成项」）或收起抽屉后标签一变就不应再亮；
+    /// 两个画面都有 Esc（返回 / 退出）也不能串到别的画面。
+    /// </summary>
+    /// <param name="screen">当前画面。</param>
+    /// <param name="command">待判断的按钮。</param>
+    /// <param name="lastScreen">最近一次操作发生于哪个画面（未操作过则为 null）。</param>
+    /// <param name="last">最近一次操作的命令。</param>
+    public static bool IsCurrent(UiScreen screen, UiCommand command, UiScreen? lastScreen, UiCommand? last)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+
+        return last is not null
+            && lastScreen == screen
+            && command.Action == last.Action
+            && string.Equals(command.Label, last.Label, StringComparison.Ordinal);
     }
 
     private static bool IsPinned(UiCommand command) =>
@@ -377,6 +412,24 @@ public static class UiShortcuts
     };
 
     /// <summary>
+    /// 按列数把说明切成多行（纯函数，右侧说明板块与帮助浮层共用，
+    /// 免得两个地方对同一段说明换行位置不一致）。
+    /// </summary>
+    /// <param name="text">说明文本。</param>
+    /// <param name="columns">每行最多几个字符（至少 4）。</param>
+    public static IEnumerable<string> Wrap(string text, int columns)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
+        var size = Math.Max(4, columns);
+
+        for (var i = 0; i < text.Length; i += size)
+        {
+            yield return text.Substring(i, Math.Min(size, text.Length - i));
+        }
+    }
+
+    /// <summary>
     /// 文字宽度估算：全角 / CJK 记 2 个单位，其余记 1 个单位。
     /// 只用于按钮宽度估算（绘制时仍用 <c>DT_END_ELLIPSIS</c> 兜底）。
     /// </summary>
@@ -415,11 +468,16 @@ public static class UiOverlays
     /// <summary>输入浮层的最大高（DPI 96）。</summary>
     public const int InputMaxHeightPx = 170;
 
-    /// <summary>帮助浮层的最大宽（DPI 96）。</summary>
-    public const int HelpMaxWidthPx = 520;
+    /// <summary>
+    /// 帮助浮层的最大宽（DPI 96）。
+    ///
+    /// ★ 足够宽以放下两列（本画面快捷键 + 浮层快捷键）：帮助浮层与右侧说明板块
+    /// 用同一份 <see cref="UiShortcuts"/> 内容源，浮层要把两段都显示全。
+    /// </summary>
+    public const int HelpMaxWidthPx = 760;
 
-    /// <summary>帮助浮层的最大高（DPI 96）。</summary>
-    public const int HelpMaxHeightPx = 320;
+    /// <summary>帮助浮层的最大高（DPI 96）：标题 + 当前操作 + 两列快捷键目录。</summary>
+    public const int HelpMaxHeightPx = 440;
 
     /// <summary>确认层矩形（居中偏上）。</summary>
     /// <param name="clientWidth">客户区宽。</param>

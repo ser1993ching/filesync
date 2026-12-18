@@ -174,6 +174,9 @@ internal sealed partial class Win32Window : IDisposable
     /// <summary>最近一次执行的操作（右侧说明板块展示它的说明）。</summary>
     private UiCommand? _lastCommand;
 
+    /// <summary>最近一次操作发生在哪个画面（<see cref="UiCommandBar.IsCurrent"/> 用来防跨画面串高亮）。</summary>
+    private UiScreen? _lastCommandScreen;
+
     /// <summary>最近一次算出的按钮落位（画和点用同一份）。</summary>
     private IReadOnlyList<UiCommandPlacement> _commandBar = [];
 
@@ -540,6 +543,15 @@ internal sealed partial class Win32Window : IDisposable
         {
             Dispatch(0, command.Action);
             UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            return;
+        }
+
+        // 点到禁用按钮：不执行，但把它的说明显示到右侧板块 ——
+        // 否则灰按钮「点不动又不知道为什么」。
+        if (UiCommandBar.HitAny(_commandBar, point.X, point.Y) is { } disabled)
+        {
+            RecordCommand(disabled.Action);
             InvalidateRect(_windowHandle, IntPtr.Zero, false);
             return;
         }
@@ -1961,6 +1973,13 @@ internal sealed partial class Win32Window : IDisposable
         var area = SummaryArea();
         DrawPanel(dc, area, ColorPanel);
 
+        // 焦点区（Tab 切到左侧概览时）：整个抽屉套一圈强调色框，
+        // 与标题里的「▶」双保险（不看颜色也看得出来）。
+        if (_region == UiRegion.Summary)
+        {
+            DrawFrame(dc, area, ColorAccent);
+        }
+
         var x = area.Left + 12;
         var y = area.Top + 8;
         var lineHeight = _layout.RowHeight + 4;
@@ -2506,7 +2525,7 @@ internal sealed partial class Win32Window : IDisposable
 
         y += _layout.RowHeight;
 
-        foreach (var line in Wrap(UiConfigView.FieldHint(field), 42))
+        foreach (var line in UiShortcuts.Wrap(UiConfigView.FieldHint(field), 42))
         {
             if (y + _layout.RowHeight > area.Bottom)
             {
@@ -2817,20 +2836,30 @@ internal sealed partial class Win32Window : IDisposable
     {
         var rect = ToRect(placement.Rect);
         var command = placement.Command;
-        var focused = _lastCommand is not null && _lastCommand.Action == command.Action;
+        var focused = UiCommandBar.IsCurrent(_screen, command, _lastCommandScreen, _lastCommand);
 
         var fill = !command.Enabled
             ? ColorPanel
-            : command.Primary ? ColorAccentSoft : ColorBackground;
+            : focused || command.Primary ? ColorAccentSoft : ColorBackground;
         var border = !command.Enabled
             ? ColorBorder
             : focused || command.Primary ? ColorAccent : ColorBorderStrong;
         var text = !command.Enabled
             ? ColorFaint
-            : command.Destructive ? ColorDanger : command.Primary ? ColorAccentText : ColorText;
+            : command.Destructive ? ColorDanger : focused || command.Primary ? ColorAccentText : ColorText;
 
         DrawPanel(dc, rect, fill);
         DrawFrame(dc, rect, border);
+
+        // 焦点环：最近一次操作的按钮再套一圈内框。
+        // 不只靠底色 / 字色深淡 —— 不看颜色也能看出「现在是哪个操作」。
+        if (focused && command.Enabled)
+        {
+            DrawFrame(
+                dc,
+                new Rect { Left = rect.Left + 2, Top = rect.Top + 2, Right = rect.Right - 2, Bottom = rect.Bottom - 2 },
+                ColorAccent);
+        }
         DrawTextBlock(
             dc,
             new Rect { Left = rect.Left + 4, Top = rect.Top, Right = rect.Right - 4, Bottom = rect.Bottom },
@@ -2907,7 +2936,7 @@ internal sealed partial class Win32Window : IDisposable
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += rowHeight;
 
-            foreach (var line in Wrap(command.Description, 16))
+            foreach (var line in UiShortcuts.Wrap(command.Description, 16))
             {
                 if (y + rowHeight > area.Bottom - rowHeight)
                 {
@@ -3029,6 +3058,7 @@ internal sealed partial class Win32Window : IDisposable
         if (command is not null)
         {
             _lastCommand = command;
+            _lastCommandScreen = _screen;
         }
     }
 
@@ -3102,7 +3132,7 @@ internal sealed partial class Win32Window : IDisposable
             string.Empty,
         };
 
-        foreach (var part in Wrap(_confirm.Text, 44))
+        foreach (var part in UiShortcuts.Wrap(_confirm.Text, 44))
         {
             lines.Add(part);
         }
@@ -3133,6 +3163,11 @@ internal sealed partial class Win32Window : IDisposable
         DrawOverlayButton(dc, cancel, "取消", primary: true);
     }
 
+    /// <summary>
+    /// 帮助浮层：与右侧「快捷键与操作说明」板块**同一份内容源**（<see cref="UiShortcuts"/>、
+    /// 同一个换行）—— 上方是最近一次操作的说明，下面左列是本画面快捷键、右列是浮层 / 通用快捷键。
+    /// 靠近底部「关闭」按钮时停止画行（小窗口不溢出、不遮按钮）。
+    /// </summary>
     private void DrawHelpOverlay(IntPtr dc)
     {
         var areaRect = UiOverlays.HelpArea(_layout.ClientWidth, _layout.ClientHeight);
@@ -3142,27 +3177,129 @@ internal sealed partial class Win32Window : IDisposable
         DrawFrame(dc, area, ColorAccent);
 
         var close = UiOverlays.HelpCloseButton(areaRect, _dpi);
+        var rowHeight = _layout.RowHeight;
+        var left = area.Left + 14;
+        var right = area.Right - 14;
+        var limit = close.Top - 4;
         var y = area.Top + 10;
 
         DrawTextBlock(
             dc,
-            new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
+            new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
             $"帮助 · {UiShortcuts.ScreenName(_screen)}",
             ColorText,
             _fontBold,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        y += _layout.RowHeight + 2;
+        y += rowHeight + 2;
 
-        foreach (var shortcut in UiShortcuts.For(_screen))
+        // ① 当前操作（与右侧板块同一段说明）。
+        if (y + rowHeight <= limit)
         {
-            if (y + _layout.RowHeight > close.Top - 4)
+            DrawTextBlock(
+                dc,
+                new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
+                "当前操作",
+                ColorMuted,
+                _fontCaption,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += rowHeight;
+        }
+
+        if (_lastCommand is { } command && y + rowHeight <= limit)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
+                command.Label,
+                ColorAccentText,
+                _fontBold,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += rowHeight;
+
+            foreach (var line in UiShortcuts.Wrap(command.Description, 46))
+            {
+                if (y + rowHeight > limit)
+                {
+                    break;
+                }
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
+                    line,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += rowHeight;
+            }
+        }
+        else if (y + rowHeight <= limit)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
+                "点击下方按钮或按任意快捷键后，这里显示该操作的说明。",
+                ColorFaint,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += rowHeight;
+        }
+
+        y += 2;
+        DrawPanel(dc, new Rect { Left = left, Top = y, Right = right, Bottom = y + 1 }, ColorBorder);
+        y += 8;
+
+        // ② 两列快捷键：左 = 本画面，右 = 浮层 / 输入。
+        const int columnGap = 20;
+        var columnWidth = Math.Max(1, ((right - left) - columnGap) / 2);
+        var rightLeft = left + columnWidth + columnGap;
+
+        DrawShortcutColumn(dc, left, columnWidth, y, limit, rowHeight, "本画面快捷键", UiShortcuts.For(_screen));
+        DrawShortcutColumn(dc, rightLeft, columnWidth, y, limit, rowHeight, "浮层与通用", UiShortcuts.Overlay);
+
+        DrawOverlayButton(dc, close, "关闭", primary: true);
+    }
+
+    /// <summary>画一列快捷键（标题 + 「键名 | 说明」行），到 <paramref name="limit"/> 就停。</summary>
+    private void DrawShortcutColumn(
+        IntPtr dc,
+        int left,
+        int width,
+        int top,
+        int limit,
+        int rowHeight,
+        string title,
+        IReadOnlyList<UiShortcut> shortcuts)
+    {
+        var right = left + width;
+        var y = top;
+
+        if (y + rowHeight > limit)
+        {
+            return;
+        }
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
+            title,
+            ColorMuted,
+            _fontCaption,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += rowHeight;
+
+        var keyWidth = Math.Min(110, Math.Max(56, width * 34 / 100));
+
+        foreach (var shortcut in shortcuts)
+        {
+            if (y + rowHeight > limit)
             {
                 break;
             }
 
             DrawTextBlock(
                 dc,
-                new Rect { Left = area.Left + 14, Top = y, Right = area.Left + 130, Bottom = y + _layout.RowHeight },
+                new Rect { Left = left, Top = y, Right = left + keyWidth, Bottom = y + rowHeight },
                 shortcut.Key,
                 ColorAccentText,
                 _fontUi,
@@ -3170,16 +3307,14 @@ internal sealed partial class Win32Window : IDisposable
 
             DrawTextBlock(
                 dc,
-                new Rect { Left = area.Left + 130, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
+                new Rect { Left = left + keyWidth, Top = y, Right = right, Bottom = y + rowHeight },
                 shortcut.Description,
                 ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-            y += _layout.RowHeight;
+            y += rowHeight;
         }
-
-        DrawOverlayButton(dc, close, "关闭", primary: true);
     }
 
     /// <summary>画浮层上的按钮（颜色语义与底栏按钮一致）。</summary>
@@ -3350,16 +3485,6 @@ internal sealed partial class Win32Window : IDisposable
             X = (short)(value & 0xFFFF),
             Y = (short)((value >> 16) & 0xFFFF),
         };
-    }
-
-    private static IEnumerable<string> Wrap(string text, int chunk)
-    {
-        var size = Math.Max(4, chunk);
-
-        for (var i = 0; i < text.Length; i += size)
-        {
-            yield return text.Substring(i, Math.Min(size, text.Length - i));
-        }
     }
 
     /// <summary>
