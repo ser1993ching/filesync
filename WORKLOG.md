@@ -34,7 +34,11 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-18，§96 打包发布与升级路径 = T5.4）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-18，§97 用户文档 / 已知限制 / 恢复手册 = T5.5）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
+  新增 `docs/恢复手册.md`（按症状查的处置步骤：三条红线 + 12 类场景 + 诊断三连），
+  发布包里 `docs\` 四份文档齐全；T5.4/T5.5 与待办清单 #1–#4、#6 均已收口。
+- 上一轮门禁（2026-12-18，§96 打包发布与升级路径 = T5.4）：Build 12 项目 0 警告 / 0 错误；
   Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
   新增：`publish-local.ps1` 发布时拷用户文档 + 写 `VERSION.txt` + `-Package` 压 zip（自包含 38 MB / 框架依赖 1.2 MB）；
   启动器可直接跑 `FileSync.exe version / doctor / task …`（不用先敲 host）；
@@ -118,9 +122,10 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 失败只显示 Host 原话；抽屉展开时键盘焦点在抽屉上（↑↓ 选行、←→ 调整、Enter 编辑/切换、Delete 删规则、A 新增）；
 测试 `tests/FileSync.Tests/UiDrawerTests.cs`（24 项）。
 
-**下一批（不依赖外部环境，按 `docs/任务计划.md` §9；用户 2026-12-18 拍板 #5 同步历史台账暂不做）**：
-① T5.5 用户文档（含恢复手册）。
+**下一批**：无可排的编码任务（用户 2026-12-18 拍板 #5 同步历史台账暂不做）；阶段 5 剩下的 T5.1/T5.2/T5.3
+（内存、长稳、兼容矩阵）是测量/长稳类，需单独排期。
 
+**T5.5 已落（§97）**：`docs/恢复手册.md`（症状 → 处置步骤），三份用户文档互链并进发布包；
 **T5.4 已落（§96）**：发布包（zip：自包含 38 MB / 框架依赖 1.2 MB，含 docs\ 与 VERSION.txt）；
 `FileSync.exe version / doctor / task …` 可直接跑；升级路径与 .NET 8 生命周期决策见
 `docs/experiments/23-发布打包与升级路径.md`；**没做** MSI/Inno 安装程序、代码签名、自动更新。
@@ -2672,3 +2677,49 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - 没有代码签名 / SmartScreen 信誉 / 自动更新器；
 - 自包含包没做裁剪（单文件 / R2R / trimming）；
 - `.NET 8 EOL` 的后续升级评估（下一次 TFM 升级）单独立项，不在本刀。
+
+---
+
+## 97. 用户文档 / 已知限制 / 恢复手册（T5.5）（2026-12-18）
+
+> 背景：T5.4 把「可分发的包」做出来了，但文档层面一直缺一份**出事时照着做**的东西：
+> `使用手册.md` 讲的是日常用法，`已知限制.md` 讲的是边界，**没人告诉你「退出码 5 了怎么办」**。
+> 本刀补 `docs/恢复手册.md`（按症状查的 runbook），并把三份用户文档互链 + 塞进发布包。
+
+### 97.1 做了什么
+
+| 落点 | 改法 |
+|---|---|
+| `docs/恢复手册.md`（新） | 0 三条红线（别手编 journal/snapshots/manifest、别删状态目录、熔断没有 CLI 放行入口）；1 症状 → 节号对照表；2–13 逐场景：`recover` 退出码 5（需人工恢复）、删除熔断（退出码 5，**确认真实意图**而不是绕过）、远端「完整但为空」保护（`--confirm-empty-side`）、扫描不完整 / 失败项（退出码 4）、端点不可用（退出码 6，按消息对号入座）、永久失败台账（`failures.json`，人工清账 = 删条目/整文件）、回收区手工回捞（仅空目录可回收、只存原名、`10 GB/30 天/1000 条`清理）、冲突副本（`.filesync-conflict-A/B` 与 `…-2`）、版本不匹配（升级 / 回滚 / 别改 `schemaVersion`）、journal 压缩（`journal --compact [--if-larger-than 64MB] [--side a]`）、UI 连不上 Host（焦点重连 / 托盘 / `doctor`）、诊断三连（`version` / `doctor [--probe]` / `status [--json]`） |
+| `docs/使用手册.md` | 抬头指向恢复手册；§0.1 发布包与升级；§0.2 `FileSync.exe <命令>` 可直跑 |
+| `docs/已知限制.md` | 抬头互链恢复手册；§3.2/§11 改成事实：zip 包已有、没有的是 MSI / Inno / 签名 / 自动更新 |
+| `README.md` | 文档索引加第 12 条「恢复手册」 |
+| `tools/release/publish-local.ps1` | 发布包里拷的文档加上 `恢复手册.md`（`docs\` 四份），`VERSION.txt` 文档行同步 |
+| `docs/任务计划.md` | T5.4/T5.5 状态与证据；§1 数字；§9 断点（本批全部收口） |
+
+### 97.2 事实核对（写到手册里的每条都回对了源码）
+
+| 手册说法 | 取证 |
+|---|---|
+| 冲突副本名 `<原名>.filesync-conflict-A/B`，代数后缀 `…-2`，上限 64 | `ReservedPaths.ConflictSuffixFormat` / `ConflictFileName`、`Executor.MaxConflictCopyOrdinal` |
+| 连续永久失败 3 次降级为需人工处理；台账是 `failures.json`（旁路，坏了自己降级成空） | `PermanentFailureLedger.DefaultMaxConsecutiveFailures`、`StateLayout.FailureLedgerPath` |
+| journal 路径 `<state>/journal/state.log`；`--compact` 必须显式给；阈值单位 `512KB / 64MB / 1GB` | `JournalCommand`、`SizeOptions.UnitsHint`、`StatusCommand` |
+| 回收区落点 `recycle/<yyyyMMdd>/<OperationId>/<原名>`；清理 10 GB / 30 天 / 1000 条 | `RecycleLayout`、`RecycleCleanupPolicy`（使用手册 §6.1） |
+| 审计报告保留 30 份 / 90 天 | `AuditReportWriter.Purge`（已知限制 §4.1） |
+| 删除熔断**没有** CLI 放行入口 | 全仓 `DeleteFuseConfirmed` 只在引擎内部；已知限制 §11 |
+| 升级后旧版本打不开（`schemaVersion` 不匹配拒绝加载） | 已知限制 §8.2；`docs/experiments/23` |
+
+### 97.3 门禁
+
+| 项 | 结果 |
+|---|---|
+| Build | 12 项目 **0 错误 0 警告** |
+| Test | **1661 项 = 1629 通过 / 32 跳过 / 0 失败**（本刀无代码改动，数字未变） |
+| Format | 干净 |
+| 发布脚本复跑 | `publish-local.ps1 -OutputDir <scratch>` 后 `docs\` 下四份文档齐（README / 使用手册 / 已知限制 / 恢复手册） |
+
+### 97.4 没做的事
+
+- 没有截图教程 / 界面分步图解（界面本身右侧有「快捷键与操作说明」板块 + F1 帮助）；
+- 恢复手册里的「找人」没有具体联系方式（仓库没有维护者信息可写）；
+- §97 之后：待办清单 #5（同步历史台账）用户明确暂不做；阶段 5 的 T5.1/T5.2/T5.3（内存、长稳、兼容矩阵）是测量/长稳类，需单独排期。

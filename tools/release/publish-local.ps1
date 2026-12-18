@@ -75,7 +75,7 @@ Get-ChildItem -Path $OutputDir -Filter '*.exe' | ForEach-Object { Write-Host (" 
 
 # ------------------------------------------------------------------ 用户文档
 
-$userDocs = @('README.md', 'docs\使用手册.md', 'docs\已知限制.md')
+$userDocs = @('README.md', 'docs\使用手册.md', 'docs\已知限制.md', 'docs\恢复手册.md')
 $docsOut = Join-Path $OutputDir 'docs'
 New-Item -ItemType Directory -Force -Path $docsOut | Out-Null
 
@@ -127,7 +127,7 @@ $versionLines = @(
     "",
     "运行：双击 FileSync.exe（后台服务没在跑会自动拉起，带托盘图标；界面已开着会把老窗口叫到前台）。",
     "命令行：FileSync.exe version / doctor / task add …（直接转交后台服务，不用先敲 host）。",
-    "文档：docs\使用手册.md、docs\已知限制.md、README.md。",
+    "文档：docs\使用手册.md、docs\已知限制.md、docs\恢复手册.md、README.md。",
     "升级：托盘右键「退出 FileSync 后台服务」→ 覆盖本目录文件 → 重新双击 FileSync.exe；任务配置与状态数据不在本目录，不受影响。"
 )
 

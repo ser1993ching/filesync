@@ -394,6 +394,7 @@ dotnet run --project tools/FileSync.Experiments -c Release -- endpoint --unc-ser
 9. **[各项目 README 索引](docs/项目README索引.md)**：每个项目做什么、依赖方向与术语速查。
 10. **[使用手册](docs/使用手册.md)**：命令与操作的详细说明。
 11. **[已知限制](docs/已知限制.md)**：当前明确没做或有限制的地方。
+12. **[恢复手册](docs/恢复手册.md)**：出事了照着做 —— 按症状查的处置步骤（退出码 4/5/6、回收区、冲突、journal 等）。
 
 ### 产品与 UI 文档
 
