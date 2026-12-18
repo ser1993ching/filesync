@@ -453,6 +453,18 @@ public static class UiKeyMap
     /// <summary>字符 'D'</summary>
     public const int VkD = 0x44;
 
+    /// <summary>字符 'F' —— 文件双列画面里进入筛选输入态（WORKLOG §85）。</summary>
+    public const int VkF = 0x46;
+
+    /// <summary>VK_SPACE —— 文件双列画面里切换「隐藏已排除」。</summary>
+    public const int VkSpace = 0x20;
+
+    /// <summary>VK_LEFT —— 文件双列画面里筛选下拉框向前循环。</summary>
+    public const int VkLeft = 0x25;
+
+    /// <summary>VK_RIGHT —— 文件双列画面里筛选下拉框向后循环。</summary>
+    public const int VkRight = 0x27;
+
     /// <summary>VK_DELETE</summary>
     public const int VkDelete = 0x2E;
 

@@ -21,4 +21,11 @@ public enum UiScreen
 
     /// <summary>日志与完成项（配置的日志文件 + 已完成操作记录）。</summary>
     LogView,
+
+    /// <summary>
+    /// 主界面：A / B 双列「同一文件左右对齐」+ 右侧详细配置抽屉（WORKLOG §85）。
+    ///
+    /// 这是用户要的「主界面显示主要信息」那一屏：任务列表里按 Enter 进入。
+    /// </summary>
+    FilePair,
 }

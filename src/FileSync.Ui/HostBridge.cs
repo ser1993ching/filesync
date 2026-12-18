@@ -328,6 +328,97 @@ public sealed record IpcCall
 }
 
 /// <summary>
+/// 主界面双列所需的「预览 + 分页」桥（WORKLOG §85）。
+///
+/// ### 为什么必须分两步
+///
+/// IPC 的分页接口是 <c>GetPreviewPage(RunId, Offset, Limit)</c> ——
+/// **必须先有一次运行**才有 <c>RunId</c>。Host 侧没有任何「查某任务最近一次预览」的接口
+/// （核查过 `IpcRunContracts` / `SessionHost`），所以 UI 想显示文件，只能自己发起一次预览。
+///
+/// 这不是能靠改 UI 绕开的：真的去 Host 里加「记住上次预览」是另一件事（涉及状态持久化
+/// 与清理策略），不在布局这一刀的范围里。
+///
+/// ### 预览是只读的
+///
+/// <c>StartPreview</c> 只读不写（`IpcRunKind.Preview`），所以按 F5 重复发起不会改动任何文件。
+/// </summary>
+public static class HostPreview
+{
+    /// <summary>
+    /// 为任务发起一次只读预览，返回运行号；失败返回 null 并给出原因。
+    ///
+    /// 注意这是**异步开始**的：返回成功只代表「已受理」，差异要等
+    /// <see cref="LoadPage"/> 能取到数据时才有。
+    /// </summary>
+    public static (string? RunId, string? Error) Start(
+        string taskId,
+        string? pipeName = null,
+        int timeoutMs = HostBridge.DefaultConnectTimeoutMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        var call = HostBridge.Call(new StartPreviewRequest { TaskId = taskId }, pipeName, timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return (null, call.Error ?? "Host 没有应答（连接被关闭）。");
+        }
+
+        var response = JsonSerializer.Deserialize<StartPreviewResponse>(call.Line, HostBridge.Json);
+
+        if (response is null || !response.Ok)
+        {
+            return (null, response?.Error ?? "Host 拒绝了预览请求。");
+        }
+
+        return (response.RunId, null);
+    }
+
+    /// <summary>取预览差异的一页。运行不存在 / 还没算完时返回不可用的页。</summary>
+    public static FilePage LoadPage(
+        string? runId,
+        string? pipeName,
+        int offset,
+        int limit,
+        int timeoutMs = HostBridge.DefaultConnectTimeoutMs)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return FilePage.Unavailable("还没有预览结果。");
+        }
+
+        var call = HostBridge.Call(
+            new GetPreviewPageRequest { RunId = runId, Offset = offset, Limit = limit },
+            pipeName,
+            timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return FilePage.Unavailable(call.Error ?? "Host 没有应答（连接被关闭）。");
+        }
+
+        var response = JsonSerializer.Deserialize<GetPreviewPageResponse>(call.Line, HostBridge.Json);
+
+        if (response is null || !response.Ok)
+        {
+            // 「还没算完」在这里是很正常的状态（预览是异步的），所以文案不要写成故障。
+            return FilePage.Unavailable(response?.Error ?? "预览结果还取不到。");
+        }
+
+        return new FilePage
+        {
+            Available = true,
+            Items = response.Page.Items,
+            TotalCount = response.Page.TotalCount,
+            Offset = response.Page.Offset,
+            Limit = response.Page.Limit,
+            Summary = response.Summary,
+        };
+    }
+}
+
+/// <summary>
 /// 一页任务（**当前页**，不是全量清单）。
 ///
 /// 这个类型就是「UI 永不持有全量清单」这条约束的落点：
@@ -369,6 +460,59 @@ public sealed record TaskPage
             if (TotalCount == 0 || Items.Count == 0)
             {
                 return "共 0 项";
+            }
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"第 {Offset + 1}–{Offset + Items.Count} 项 / 共 {TotalCount} 项");
+        }
+    }
+}
+
+/// <summary>
+/// 一页**文件差异**（主界面双列的数据源，WORKLOG §85）。
+///
+/// 与 <see cref="TaskPage"/> 同一个道理：只有当前页，不持有全量。
+/// 10 万条差异不可能都拿回来（`docs/UI方案-自绘低内存.md` §3）。
+/// </summary>
+public sealed record FilePage
+{
+    /// <summary>是否真的拿到了数据（false = 连不上 Host / 还没预览 / Host 报错）。</summary>
+    public required bool Available { get; init; }
+
+    /// <summary>本页条目（两侧路径、大小、时间、分类）。</summary>
+    public IReadOnlyList<PreviewEntry> Items { get; init; } = [];
+
+    /// <summary>Host 侧的差异总数（数字，不是清单）。</summary>
+    public int TotalCount { get; init; }
+
+    /// <summary>本页起始行。</summary>
+    public int Offset { get; init; }
+
+    /// <summary>本页容量。</summary>
+    public int Limit { get; init; }
+
+    /// <summary>不可用时的原因（人话）。</summary>
+    public string? Problem { get; init; }
+
+    /// <summary>预览摘要（统计数字）。</summary>
+    public PreviewSummary? Summary { get; init; }
+
+    /// <summary>空页（连不上 / 还没预览）。</summary>
+    public static FilePage Unavailable(string problem) => new()
+    {
+        Available = false,
+        Problem = problem,
+    };
+
+    /// <summary>「第 1–3 项 / 共 3 项」这种范围描述。</summary>
+    public string RangeText
+    {
+        get
+        {
+            if (Items.Count == 0)
+            {
+                return TotalCount == 0 ? "没有差异" : "本页为空";
             }
 
             return string.Create(

@@ -38,7 +38,10 @@ namespace FileSync.Ui;
 /// <item>绘制路径上不拼大字符串，超宽靠 <c>DrawTextW</c> 的 <c>DT_END_ELLIPSIS</c> 截断。</item>
 /// </list>
 /// </summary>
-internal sealed class Win32Window : IDisposable
+// partial：主界面「A/B 双列」的绘制与数据在 Win32Window.FilePair.cs。
+// 拆文件的理由不是好看，是这个类已经 3000+ 行，再往里塞一整个画面
+// 会让「某次改动到底碰了哪儿」在 review 时看不出来。
+internal sealed partial class Win32Window : IDisposable
 {
     private const string WindowClassName = "FileSyncUiWindow";
 
@@ -465,6 +468,10 @@ internal sealed class Win32Window : IDisposable
             case UiScreen.LogView:
                 HandleLogKey(action);
                 break;
+
+            case UiScreen.FilePair:
+                HandleFilePairKey(virtualKey, action);
+                break;
         }
 
         UpdateScrollBar();
@@ -723,6 +730,15 @@ internal sealed class Win32Window : IDisposable
                 break;
 
             case UiAction.Confirm:
+                // Enter = 进入「主界面」：A/B 双列看文件（WORKLOG §85）。
+                // 配置编辑仍然在 E —— 两件事分开，默认动作给最常看的那一屏。
+                if (TryGetSelectedTask(out var pairTask))
+                {
+                    OpenFilePair(pairTask);
+                }
+
+                break;
+
             case UiAction.OpenConfig:
                 OpenConfigForSelected();
                 break;
@@ -931,6 +947,31 @@ internal sealed class Win32Window : IDisposable
                 }
 
                 ReloadConfig();
+                break;
+
+            case UiScreen.FilePair:
+                // 已经有运行号时**只补取一页**，不重新发起预览 ——
+                // 重发会让正在算的那一轮白算，而且用户切个窗口就换一次 RunId。
+                if (_previewRunId is not null)
+                {
+                    if (!_files.Available)
+                    {
+                        ReloadFiles(_fileScrollTop);
+                    }
+                }
+                else if (_filesTaskId is not null)
+                {
+                    // 压根没拿到运行号（上次发起就失败了）：重新发起。
+                    var (runId, error) = HostPreview.Start(_filesTaskId, _pipeName);
+                    _previewRunId = runId;
+                    _fileNotice = error;
+
+                    if (runId is not null)
+                    {
+                        ReloadFiles(0);
+                    }
+                }
+
                 break;
 
             case UiScreen.LogView:
@@ -1588,6 +1629,10 @@ internal sealed class Win32Window : IDisposable
                         dc,
                         _config.Problem ?? _config.Status,
                         "Enter 编辑/切换   A 新增排除规则   Delete 删除规则   S 保存   L 日志   Esc 返回   F1 帮助");
+                    break;
+
+                case UiScreen.FilePair:
+                    DrawFilePair(dc);
                     break;
 
                 case UiScreen.LogView:
