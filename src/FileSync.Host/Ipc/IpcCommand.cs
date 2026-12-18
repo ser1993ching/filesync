@@ -54,6 +54,33 @@ public static class IpcCommand
 
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
+        // ★ 本机只允许一个后台 Host（WORKLOG §83）。
+        //
+        // 抢不到就说明已经有一个在跑：这不是错误，是用户双击了两次图标。
+        // 直接退 0 并告诉他怎么把已有窗口叫出来 / 怎么停掉它 ——
+        // 比让其跑到建管道那一步再报「名字被占」干净得多，也不会多占一份内存。
+        using var single = SingleInstanceGuard.TryAcquire();
+        if (single is null)
+        {
+            if (context.Json)
+            {
+                context.Output.WriteLine(JsonEnvelope.Success(
+                    "ipc",
+                    new JsonObject
+                    {
+                        ["subcommand"] = "serve",
+                        ["alreadyRunning"] = true,
+                    },
+                    new JsonObject { ["dataRoot"] = context.DataRoot }));
+            }
+            else
+            {
+                context.Output.WriteLine(SingleInstanceGuard.AlreadyRunningMessage("FileSync.Host.exe"));
+            }
+
+            return ExitCodes.Success;
+        }
+
         var query = PagedTaskQuery.ForDataRoot(context.DataRoot);
 
         // 运行管理（首次同步三段式）：预览 / 决策 / 执行都在 Host 侧跑，
