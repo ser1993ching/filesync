@@ -75,6 +75,8 @@ internal sealed class Win32Window : IDisposable
     private const uint SB_THUMBTRACK = 5;
 
     private const uint DT_LEFT = 0x0000;
+    private const uint DT_CENTER = 0x0001;
+    private const uint DT_RIGHT = 0x0002;
     private const uint DT_VCENTER = 0x0004;
     private const uint DT_SINGLELINE = 0x0020;
     private const uint DT_END_ELLIPSIS = 0x8000;
@@ -102,6 +104,8 @@ internal sealed class Win32Window : IDisposable
     private static readonly uint ColorAccentSoft = UiTheme.AccentSoft;
     private static readonly uint ColorAccentText = UiTheme.AccentText;
     private static readonly uint ColorBorder = UiTheme.Border;
+    private static readonly uint ColorBorderStrong = UiTheme.BorderStrong;
+    private static readonly uint ColorFaint = UiTheme.Faint;
     private static readonly uint ColorDanger = UiTheme.Danger;
     private static readonly uint ColorSuccess = UiTheme.Success;
     private static readonly uint ColorWarning = UiTheme.Warning;
@@ -502,6 +506,19 @@ internal sealed class Win32Window : IDisposable
         {
             case UiScreen.TaskList:
                 {
+                    // 表头占一行：点在表头上只换焦点，不选任务；
+                    // 否则整列点击都会错位一条（表头 → 第 0 条，第 0 行 → 第 1 条）。
+                    if (_layout.HasTaskListHeader)
+                    {
+                        if (row == 0)
+                        {
+                            _region = UiRegion.Detail;
+                            break;
+                        }
+
+                        row--;
+                    }
+
                     var index = _taskScrollTop + row;
 
                     if (index < 0 || index >= _page.Items.Count)
@@ -860,7 +877,9 @@ internal sealed class Win32Window : IDisposable
 
     private void EnsureTaskSelectionVisible()
     {
-        var visible = Math.Max(1, _layout.VisibleRows);
+        // ★ 用 TaskDataRows 而不是 VisibleRows：表头吃掉一行，
+        // 否则最后一条任务会被滚出可视区（能选中但看不见）。
+        var visible = Math.Max(1, _layout.TaskDataRows);
         var count = _page.Items.Count;
         var selected = _selection.SelectedIndex;
 
@@ -1413,7 +1432,9 @@ internal sealed class Win32Window : IDisposable
         {
             case UiScreen.TaskList:
                 total = Math.Max(1, _page.TotalCount);
-                page = Math.Max(1, _layout.PageSize);
+
+                // 任务列表的可见行数要扣掉表头那一行（其余画面没有表头）。
+                page = Math.Max(1, _layout.TaskDataRows);
                 position = Math.Clamp(_selection.PageOffset, 0, Math.Max(0, total - 1));
                 break;
 
@@ -1624,7 +1645,6 @@ internal sealed class Win32Window : IDisposable
         var area = DetailArea();
         DrawPanel(dc, area, ColorBackground);
 
-        var visible = _layout.VisibleRows;
         var rowHeight = _layout.RowHeight;
 
         if (!_page.Available)
@@ -1633,7 +1653,7 @@ internal sealed class Win32Window : IDisposable
                 dc,
                 new Rect { Left = area.Left + 12, Top = area.Top + 8, Right = area.Right - 12, Bottom = area.Top + 8 + rowHeight },
                 _page.Problem ?? "连不上 Host。",
-                ColorWarning,
+                ColorDanger,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             return;
@@ -1641,15 +1661,21 @@ internal sealed class Win32Window : IDisposable
 
         if (_page.Items.Count == 0)
         {
-            DrawTextBlock(
-                dc,
-                new Rect { Left = area.Left + 12, Top = area.Top + 8, Right = area.Right - 12, Bottom = area.Top + 8 + rowHeight },
-                "还没有任务配置。按 N 新建第一条同步任务。",
-                ColorMuted,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawEmptyTaskList(dc, area, rowHeight);
             return;
         }
+
+        // 表头占掉一行（窄到放不下两行时就不画表头）。
+        var hasHeader = _layout.HasTaskListHeader;
+        var columns = UiTaskColumns.Compute(area.Right - area.Left, DpiToScalePercent(_dpi));
+        var rowsTop = hasHeader ? area.Top + rowHeight : area.Top;
+
+        if (hasHeader)
+        {
+            DrawTaskListHeader(dc, area, columns, rowHeight);
+        }
+
+        var visible = _layout.TaskDataRows;
 
         for (var row = 0; row < visible; row++)
         {
@@ -1661,26 +1687,240 @@ internal sealed class Win32Window : IDisposable
             }
 
             var item = _page.Items[index];
-            var top = area.Top + row * rowHeight;
-            var rect = new Rect { Left = area.Left + 2, Top = top, Right = area.Right - 2, Bottom = top + rowHeight };
+            var top = rowsTop + row * rowHeight;
+            var selected = index == _selection.SelectedIndex;
 
-            if (index == _selection.SelectedIndex)
+            if (selected)
             {
-                DrawPanel(dc, rect, ColorAccentSoft);
+                DrawPanel(
+                    dc,
+                    new Rect { Left = area.Left + 2, Top = top, Right = area.Right - 2, Bottom = top + rowHeight },
+                    ColorAccentSoft);
+
+                // 选中行左侧一条强调条：颜色之外再加一个非颜色线索
+                // （色觉障碍用户也要能看出选中的是哪一行）。
+                var barLeft = area.Left + 2;
+                var barWidth = ScaleForDpi(UiTaskColumns.SelectionBarWidthPx);
+
+                DrawPanel(
+                    dc,
+                    new Rect { Left = barLeft, Top = top, Right = barLeft + barWidth, Bottom = top + rowHeight },
+                    ColorAccent);
             }
 
-            var line = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{item.Name}   [{DirectionText(item.Direction)}]   {StateText(item.State)}   冲突 {item.PendingConflicts}   恢复 {item.PendingRecoveryItems}");
+            DrawTaskRow(dc, item, columns, top, rowHeight, selected);
+        }
+    }
+
+    /// <summary>按 DPI 缩放一个 96 DPI 基准的像素值。</summary>
+    private int ScaleForDpi(int px96) => Math.Max(1, (int)Math.Round(px96 * Math.Max(96, _dpi) / 96.0));
+
+    /// <summary>
+    /// DPI → 缩放百分比（96 DPI 对应 100）。
+    ///
+    /// ★ 两者差一个因子 96：把 <c>_dpi</c>（96/120/144）直接当百分比传进
+    /// <see cref="UiTaskColumns.Compute"/> 会在 96 DPI 下抛 <see cref="ArgumentOutOfRangeException"/>，
+    /// 而异常从 WM_PAINT 里逸出会让窗口永远不完成一次绘制 —— **整面全黑**。
+    /// 真机验收时就是这样发现的（截图全 (0,0,0)）。所以换算只在这里写一次。
+    /// </summary>
+    private static int DpiToScalePercent(int dpi) => Math.Max(100, (int)Math.Round(Math.Max(96, dpi) * 100 / 96.0));
+
+    /// <summary>
+    /// 画任务列表表头：固定在列表区顶部，不随内容滚动。
+    ///
+    /// 表头用 <c>_fontCaption</c> + <see cref="ColorFaint"/>，
+    /// 比数据行弱一档 —— 它是标签，不是内容。
+    /// </summary>
+    private void DrawTaskListHeader(IntPtr dc, Rect area, UiTaskColumns columns, int rowHeight)
+    {
+        var top = area.Top;
+
+        // 表头区浅底 + 下边一道线，和数据行分开。
+        DrawPanel(
+            dc,
+            new Rect { Left = area.Left, Top = top, Right = area.Right, Bottom = top + rowHeight },
+            ColorPanel);
+
+        var lineTop = top + rowHeight - 1;
+
+        DrawPanel(
+            dc,
+            new Rect { Left = area.Left, Top = lineTop, Right = area.Right, Bottom = lineTop + 1 },
+            ColorBorderStrong);
+
+        foreach (var spec in columns.Specs)
+        {
+            var format = spec.RightAligned
+                ? DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
+                : DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 
             DrawTextBlock(
                 dc,
-                new Rect { Left = area.Left + 10, Top = top, Right = area.Right - 10, Bottom = top + rowHeight },
-                line,
-                index == _selection.SelectedIndex ? ColorText : ColorMuted,
-                index == _selection.SelectedIndex ? _fontBold : _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                new Rect { Left = spec.Left, Top = top, Right = spec.Right, Bottom = top + rowHeight },
+                UiTaskColumns.HeaderOf(spec.Column),
+                ColorFaint,
+                _fontCaption,
+                format);
         }
+    }
+
+    /// <summary>
+    /// 画一条任务数据行：每列落在自己的列边界里，数字列右对齐，状态列是「色点 + 文字」。
+    /// </summary>
+    private void DrawTaskRow(
+        IntPtr dc,
+        TaskSummary item,
+        UiTaskColumns columns,
+        int top,
+        int rowHeight,
+        bool selected)
+    {
+        // 选中行是白字压在橙系浅底上，仍然用正文色（浅底够亮，不需要反色）。
+        var textColor = selected ? ColorText : ColorText;
+        var font = selected ? _fontBold : _fontUi;
+
+        foreach (var spec in columns.Specs)
+        {
+            if (spec.Column == UiTaskColumn.State)
+            {
+                DrawTaskStateCell(dc, item, spec, top, rowHeight, textColor, font);
+                continue;
+            }
+
+            // 名称列右侧多留一点：它紧跟着方向列，贴太近会误读成同一个词。
+            var right = spec.Column == UiTaskColumn.Name ? spec.Right - ScaleForDpi(6) : spec.Right;
+
+            var format = spec.RightAligned
+                ? DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
+                : DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = spec.Left, Top = top, Right = Math.Max(spec.Left + 1, right), Bottom = top + rowHeight },
+                UiTaskColumns.CellText(spec.Column, item),
+                textColor,
+                font,
+                format);
+        }
+    }
+
+    /// <summary>
+    /// 画状态列：先一个色点，再状态文字。
+    ///
+    /// 色点占固定宽度的一小段，文字从它右边开始 —— 这样同一列里
+    /// 所有状态文字左边界对齐，扫读时眼睛不用重新找位置。
+    /// </summary>
+    private void DrawTaskStateCell(
+        IntPtr dc,
+        TaskSummary item,
+        UiTaskColumnSpec spec,
+        int top,
+        int rowHeight,
+        uint textColor,
+        IntPtr font)
+    {
+        var badge = UiTaskColumns.StateBadge(item.State);
+        var textLeft = spec.Left;
+
+        if (badge is { } value)
+        {
+            // 色点用「点」那一列的固定子宽度（约 14px @96DPI），文字紧接其后。
+            var badgeWidth = ScaleForDpi(14);
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = spec.Left, Top = top, Right = spec.Left + badgeWidth, Bottom = top + rowHeight },
+                value.Glyph.ToString(),
+                value.Color,
+                font,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+            textLeft = spec.Left + badgeWidth;
+        }
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = textLeft, Top = top, Right = spec.Right, Bottom = top + rowHeight },
+            UiTaskColumns.StateText(item.State),
+            textColor,
+            font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// <summary>
+    /// 空状态：不是一行灰字，而是「图标 + 主标题 + 副标题 + 操作提示」居中一块。
+    ///
+    /// 图标用 GDI 方框和箭头画（不依赖 emoji 字体 —— 那在本机某字体缺字时会变回豆腐块），
+    /// 也不引任何外部图片资源。
+    /// </summary>
+    private void DrawEmptyTaskList(IntPtr dc, Rect area, int rowHeight)
+    {
+        // 主标题 + 一行说明 + 一行提示 = 3 行，再加图标块；整块在列表区垂直居中。
+        var iconSize = ScaleForDpi(36);
+        var gap = ScaleForDpi(10);
+        var hints = new[]
+        {
+            "还没有同步任务",
+            "创建第一个任务，把两个目录配成对等的两端",
+            "按 N 新建任务",
+        };
+
+        var blockHeight = iconSize + gap + (rowHeight * hints.Length);
+        var top = area.Top + Math.Max(0, ((area.Bottom - area.Top) - blockHeight) / 2);
+
+        // 图标：一个圆角方框 + 里面一个箭头（「两条目录互相同步」的隐喻）。
+        var iconLeft = area.Left + ((area.Right - area.Left) - iconSize) / 2;
+        var iconRect = new Rect { Left = iconLeft, Top = top, Right = iconLeft + iconSize, Bottom = top + iconSize };
+
+        DrawFrame(dc, iconRect, ColorBorderStrong);
+
+        // 箭头：一条横线 + 两端短撇（用 3 个小矩形拼，不用字符，避免字体依赖）。
+        var stroke = Math.Max(1, ScaleForDpi(2));
+        var midY = top + (iconSize / 2);
+        var pad = ScaleForDpi(8);
+        var head = ScaleForDpi(6);
+
+        DrawPanel(
+            dc,
+            new Rect { Left = iconLeft + pad, Top = midY, Right = iconLeft + iconSize - pad, Bottom = midY + stroke },
+            ColorAccent);
+
+        DrawPanel(
+            dc,
+            new Rect { Left = iconLeft + iconSize - pad - head, Top = midY - head, Right = iconLeft + iconSize - pad, Bottom = midY },
+            ColorAccent);
+
+        DrawPanel(
+            dc,
+            new Rect { Left = iconLeft + iconSize - pad - head, Top = midY + stroke, Right = iconLeft + iconSize - pad, Bottom = midY + stroke + head },
+            ColorAccent);
+
+        var y = top + iconSize + gap;
+
+        // 第 1 行：主标题（粗、正文色）。
+        DrawCenteredLine(dc, area, y, rowHeight, hints[0], ColorText, _fontBold);
+        y += rowHeight;
+
+        // 第 2 行：说明（弱）。
+        DrawCenteredLine(dc, area, y, rowHeight, hints[1], ColorMuted, _fontUi);
+        y += rowHeight;
+
+        // 第 3 行：操作提示（强调文字色，但不抢主标题）。
+        DrawCenteredLine(dc, area, y, rowHeight, hints[2], ColorAccentText, _fontUi);
+    }
+
+    /// <summary>在列表区里水平居中画一行文字（左右各留 12px 边距）。</summary>
+    private void DrawCenteredLine(IntPtr dc, Rect area, int top, int rowHeight, string text, uint color, IntPtr font)
+    {
+        var inset = ScaleForDpi(12);
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = area.Left + inset, Top = top, Right = area.Right - inset, Bottom = top + rowHeight },
+            text,
+            color,
+            font,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     private void DrawTaskDetail(IntPtr dc)
@@ -2441,25 +2681,15 @@ internal sealed class Win32Window : IDisposable
         }
     }
 
-    private static string DirectionText(SyncDirection direction) => direction switch
-    {
-        SyncDirection.OneWayToB => "A → B",
-        SyncDirection.OneWayToA => "B → A",
-        _ => "双向",
-    };
+    /// <summary>
+    /// 方向/状态的人话走 <see cref="UiTaskColumns"/> 的**单一实现**。
+    ///
+    /// 之前这里和列表行各有一份，且宽度不一致（详情区「A → B」带空格、列表行「A → B」），
+    /// 现在只有一份 —— 否则改措辞时总会漏一处。
+    /// </summary>
+    private static string DirectionText(SyncDirection direction) => UiTaskColumns.DirectionText(direction);
 
-    private static string StateText(TaskRunState state) => state switch
-    {
-        TaskRunState.Idle => "空闲",
-        TaskRunState.Starting => "启动中",
-        TaskRunState.Scanning => "扫描中",
-        TaskRunState.Planning => "计划中",
-        TaskRunState.Executing => "执行中",
-        TaskRunState.Recovering => "恢复中",
-        TaskRunState.Paused => "已暂停",
-        TaskRunState.Failed => "失败",
-        _ => "未知",
-    };
+    private static string StateText(TaskRunState state) => UiTaskColumns.StateText(state);
 
     private static int DetectDpi(IntPtr hwnd)
     {

@@ -159,6 +159,19 @@ public readonly record struct UiLayout(
     /// <summary>可见行数（列表区高度 / 行高，至少 1）。</summary>
     public int VisibleRows => Math.Max(1, DetailHeight / Math.Max(1, RowHeight));
 
+    /// <summary>
+    /// 任务列表的**数据行**数：算上表头占的一行。
+    ///
+    /// ★ 表头固定在列表区顶部，不随内容滚动，所以它真的吃掉了一行的高度。
+    /// 列表区窄到只放得下一行时不画表头（否则一条任务都看不见，
+    /// 那种情况下任务更重要），此时与 <see cref="VisibleRows"/> 相等。
+    /// 调用方必须先问 <see cref="HasTaskListHeader"/> 再决定用哪个。
+    /// </summary>
+    public int TaskDataRows => HasTaskListHeader ? Math.Max(1, VisibleRows - 1) : VisibleRows;
+
+    /// <summary>任务列表要不要画表头（至少两行高度才画）。</summary>
+    public bool HasTaskListHeader => VisibleRows >= 2;
+
     /// <summary>一页取多少条：可见行数（虚拟滚动只取能看见的行）。</summary>
     public int PageSize => VisibleRows;
 
