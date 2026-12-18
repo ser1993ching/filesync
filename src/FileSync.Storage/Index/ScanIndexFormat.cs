@@ -19,7 +19,7 @@ namespace FileSync.Storage.Index;
 ///   int32  pathByteCount
 ///   bytes  path          (UTF-8)
 ///   byte   kind
-///   byte   flags         (bit0 = 墓碑)
+///   byte   flags         (bit0 = 墓碑, bit1 = 被排除规则排除)
 ///   int64  length
 ///   int64  lastWriteUtcTicks
 ///   int32  attributes
@@ -103,6 +103,14 @@ public static class ScanIndexFormat
     /// <summary>记录标志位：墓碑（已确认删除的基线记录）。</summary>
     public const byte TombstoneFlag = 1;
 
+    /// <summary>
+    /// 记录标志位：被排除规则排除（T4.5 扫描层生效）。
+    ///
+    /// 与墓碑旗标**互不干涉**（各自占一个 bit）：墓碑是「确认删了」，排除是「用户不看它」。
+    /// 老版本读取器会忽略本 bit（它只看墓碑位），因此格式仍然向后兼容。
+    /// </summary>
+    public const byte ExcludedFlag = 2;
+
     /// <summary>把一条记录编码进缓冲区，返回写入的字节数。</summary>
     public static int Encode(ScanEntry entry, Span<byte> buffer)
     {
@@ -139,7 +147,7 @@ public static class ScanIndexFormat
         position += pathBytes;
 
         buffer[position++] = (byte)entry.Kind;
-        buffer[position++] = entry.IsTombstone ? (byte)TombstoneFlag : (byte)0;
+        buffer[position++] = (byte)((entry.IsTombstone ? TombstoneFlag : 0) | (entry.IsExcluded ? ExcludedFlag : 0));
 
         BinaryPrimitives.WriteInt64LittleEndian(buffer[position..], entry.Length);
         position += sizeof(long);
@@ -276,6 +284,7 @@ public static class ScanIndexFormat
             FileId = fileId,
             FullHash = hash,
             IsTombstone = (flags & TombstoneFlag) != 0,
+            IsExcluded = (flags & ExcludedFlag) != 0,
             LastOperationId = operationId,
         };
 

@@ -291,6 +291,13 @@ public sealed class Scanner
             return null;
         }
 
+        // 排除规则变了就不能续扫：旧观察里被剪掉的子树，在新规则下可能不再被剪掉，
+        // 拿旧观察续扫会把「本轮没观察到」当成「它不存在了」→ 删除结论。
+        if (!string.Equals(data.ExcludeSignature, _options.Excludes.Signature(), StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         var storedComparison = ScanIndexFormat.FromWireName(data.NameComparison);
         if (storedComparison != _options.NameComparison)
         {
@@ -921,6 +928,16 @@ public sealed class Scanner
                         continue;
                     }
 
+                    // ★ 被排除且**规则覆盖整棵子树**的目录：不再枚举它。
+                    //
+                    // 只有目录前缀规则才能剪枝（普通规则只匹配那一个路径，
+                    // 它下面的子项并不在排除范围内 —— 剪掉它们会让子项「凭空消失」，
+                    // 而消失会被判定成「另一侧删了它」→ 删除结论）。
+                    if (entry.IsExcluded && _scanner._options.Excludes.CoversSubtree(entry.Path))
+                    {
+                        continue;
+                    }
+
                     // 旧 epoch 已完成子树不重新枚举（T1.8 的 DoD「已完成子树不重复枚举」）：
                     // 目录项本身仍然写入（父目录的观察必须完整，计数也才对得上），
                     // 但不再枚举它的子树 —— 那些子项已经在旧段的索引里。
@@ -1113,6 +1130,7 @@ public sealed class Scanner
                 RootIdentity = _state.RootIdentity,
                 NameComparison = ScanIndexFormat.ToWireName(_scanner._options.NameComparison),
                 ScannerVersion = _scanner._options.ScannerVersion,
+                ExcludeSignature = _scanner._options.Excludes.Signature(),
                 PartialIndexFileName = Path.GetFileName(_indexPath),
                 ObservedEntryCount = _state.ObservedEntryCount,
                 LastCompletedDirectory = _lastCompletedDirectory,
@@ -1303,6 +1321,19 @@ public sealed class Scanner
                     }
 
                     var entry = ScanEntry.FromDirectoryEntry(raw);
+
+                    // ★ 排除规则在**扫描层**生效（T4.5 补齐）：
+                    //   · 不算摘要（省掉整棵子树的读盘与哈希）；
+                    //   · 目录被前缀规则覆盖时，下面就不再枚举它（连枚举都省了）。
+                    //
+                    // 但它**仍然要写进索引**：排除项必须被如实报出来（预览里的「排除项」），
+                    // 而且索引里必须有它 —— 否则判定层会以为「这个路径不存在了」，
+                    // 而「不存在」在三方判定里就是**删除结论**（排除绝不能变成删除）。
+                    if (_scanner._options.Excludes.Matches(raw.Path))
+                    {
+                        await sorter.AddAsync(entry with { IsExcluded = true }, ct).ConfigureAwait(false);
+                        continue;
+                    }
 
                     if (_scanner._options.ComputeDigests && entry.Kind == EntryKind.File)
                     {

@@ -21,7 +21,7 @@ namespace FileSync.Engine.Scan;
 ///
 /// 指纹**只由观察内容决定**，与运行时刻、epoch、扫描器版本、计划内容都无关：
 /// <list type="number">
-/// <item>参与计算：相对路径、条目类型、长度、最后修改时间、内容摘要；</item>
+/// <item>参与计算：相对路径、条目类型、长度、最后修改时间、内容摘要、排除标记；</item>
 /// <item>不参与：扫描 epoch（每轮都变）、索引文件头（含创建时间与 epoch）、
 /// 文件 id（不同机器/不同挂载方式下不保证一致）、属性位（复制会改它）。</item>
 /// </list>
@@ -88,6 +88,10 @@ public static class ObservationFingerprint
             position = AppendInt64(buffer, position, entry.Length);
             position = AppendInt64(buffer, position, entry.LastWriteTimeUtc.UtcTicks);
             position = AppendString(buffer, position, entry.FullHash);
+
+            // 排除标记也参与：规则一变（某个路径从「排除」变成「不排除」），
+            // 指纹必须跟着变，否则预览会拿旧决策去执行新观察。
+            buffer[position++] = entry.IsExcluded ? (byte)1 : (byte)0;
 
             hasher.AppendData(buffer.AsSpan(0, position));
         }

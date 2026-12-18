@@ -45,6 +45,16 @@ public sealed record ScanEntry
     /// </summary>
     public bool IsTombstone { get; init; }
 
+    /// <summary>
+    /// 该路径是否**被排除规则排除**（扫描层生效）。
+    ///
+    /// 它的含义是「这个路径用户主动不看」：
+    /// 目录条目被排除时，它下面的内容**没有被枚举**（没有观察就没有摘要）。
+    /// 但它仍然要写进索引 —— 否则判定层会以为「这个路径不存在了」，
+    /// 而「不存在」会变成删除结论（排除绝不能变成删除）。
+    /// </summary>
+    public bool IsExcluded { get; init; }
+
     /// <summary>最近一次成功提交该路径的 OperationId（只可能出现在 Base 索引里）。</summary>
     public string? LastOperationId { get; init; }
 

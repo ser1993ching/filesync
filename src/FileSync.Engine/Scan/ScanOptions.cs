@@ -1,4 +1,5 @@
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
 
 namespace FileSync.Engine.Scan;
 
@@ -37,6 +38,17 @@ public sealed record ScanOptions
 
     /// <summary>是否在扫描时计算完整内容摘要。</summary>
     public bool ComputeDigests { get; init; }
+
+    /// <summary>
+    /// 任务的排除规则（T4.5）。
+    ///
+    /// 扫描层生效：命中的路径**不算摘要**，被目录前缀规则覆盖的目录**不再枚举子树**。
+    /// 被排除的路径仍会写进索引（带排除标记）——
+    /// 否则判定层会以为「它不存在了」，而「不存在」会变成删除结论。
+    ///
+    /// 空规则集（默认）= 行为与以前完全一致。
+    /// </summary>
+    public ExcludeRuleSet Excludes { get; init; } = ExcludeRuleSet.Empty;
 
     /// <summary>扫描器版本，写入 ScanEpoch 以便追溯。</summary>
     public string ScannerVersion { get; init; } = "1.0";

@@ -52,6 +52,15 @@ public sealed record ScanCheckpointData
     /// <summary>扫描器版本；变化时旧 checkpoint 一律作废。</summary>
     public string ScannerVersion { get; init; } = string.Empty;
 
+    /// <summary>
+    /// 排除规则的**稳定签名**（<see cref="Abstractions.Paths.ExcludeRuleSet.Signature"/>）。
+    ///
+    /// 规则变了，旧观察就不能拿来续扫：旧观察里被剪掉的子树在新规则下可能不再被剪掉，
+    /// 拿它续扫会把「没观察到」当成「不存在」→ 删除结论。
+    /// 空签名（老版本写的 checkpoint）一律视为不匹配 → 整轮重扫。
+    /// </summary>
+    public string ExcludeSignature { get; init; } = string.Empty;
+
     /// <summary>部分索引文件路径（与 checkpoint 同目录，记录文件名而非绝对路径便于迁移）。</summary>
     public string PartialIndexFileName { get; init; } = string.Empty;
 

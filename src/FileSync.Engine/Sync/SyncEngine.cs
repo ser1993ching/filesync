@@ -1025,9 +1025,12 @@ public sealed class SyncEngine
     {
         var options = _options.Scan;
 
-        // 补偿对账窗口内强制全量扫描：上一轮断过线，checkpoint 里的「已完成子树」
-        // 来自一个不可信的时刻，不能拿它当「这些子树没变」的证据。
-        var effective = forceFullScan ? options with { ResumeEnabled = false } : options;
+        // ★ 排除规则在扫描层生效（T4.5）：扫描时就跳过被排除的路径（不算摘要、不枚举子树）。
+        // 规则从**任务**取（与判定层同一份），两侧扫描用同一套规则。
+        var effective = (forceFullScan ? options with { ResumeEnabled = false } : options) with
+        {
+            Excludes = task.Excludes,
+        };
 
         var scannerA = new Scanner(effective with
         {

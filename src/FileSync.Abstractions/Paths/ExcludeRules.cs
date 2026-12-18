@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace FileSync.Abstractions.Paths;
 
 /// <summary>
@@ -163,6 +166,59 @@ public sealed class ExcludeRuleSet
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 该路径是否被某条**目录前缀规则**覆盖 —— 即它的**整棵子树**都在排除范围内。
+    ///
+    /// ### 为什么需要这个判断（扫描层剪枝的前提）
+    ///
+    /// 扫描层要「不枚举被排除的目录」，前提是**被排除的目录下面每个路径也都被排除**。
+    /// 只有目录前缀规则（写法以 <c>/</c> 结尾）才有这个性质；
+    /// 普通规则（例如 <c>node_modules</c>）只匹配**那一个路径**，
+    /// 它下面的子项并不在排除范围内 —— 对这种目录剪枝，就会让子项「凭空消失」，
+    /// 而消失会被判定成「另一侧删了它」→ 删除结论。
+    /// 所以：<b>只有 <see cref="CoversSubtree"/> 为 true 的目录才能剪枝。</b>
+    /// </summary>
+    /// <param name="path">相对路径。</param>
+    public bool CoversSubtree(RelativePath path)
+    {
+        if (_rules.Length == 0 || path.IsRoot)
+        {
+            return false;
+        }
+
+        var segments = path.Segments;
+
+        foreach (var rule in _rules)
+        {
+            if (rule.IsDirectoryPrefix && MatchPrefix(rule.Segments, segments, Comparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 规则集的**稳定签名**（十六进制）。
+    ///
+    /// 用途：扫描 checkpoint 续扫时必须确认「规则没变」——
+    /// 规则变了，旧观察里被剪掉的子树就不再被剪掉（或反之），
+    /// 拿旧观察续扫会得出错误的删除结论。签名不一致就不许续扫。
+    ///
+    /// 口径：规则写法**排序后**拼接 + 比较规则 —— 书写顺序不影响语义，签名也就不该变。
+    /// </summary>
+    public string Signature()
+    {
+        var text = string.Join('\n', _rules.Select(rule => rule.Pattern).OrderBy(pattern => pattern, StringComparer.Ordinal))
+            + "\n#"
+            + Comparison.ToString();
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+
+        return Convert.ToHexString(hash).ToLowerInvariant()[..16];
     }
 
     /// <summary>
