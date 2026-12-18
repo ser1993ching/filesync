@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace FileSync.Tests;
 
@@ -126,6 +127,11 @@ public sealed class UiWindowStartupTests
     /// <summary>UI 窗口的类名（与 <c>Win32Window.WindowClassName</c> 同值）。</summary>
     private const string WindowClassName = "FileSyncUiWindow";
 
+    /// <summary>
+    /// 期望的原生窗口标题（与 <c>Program.cs</c> 传给 <c>Win32Window</c> 的第一个参数同值）。
+    /// </summary>
+    private const string ExpectedTitle = "FileSync — 任务配置";
+
     private const int GCL_STYLE = -26;
     private const uint CS_VREDRAW = 0x0001;
     private const uint CS_HREDRAW = 0x0002;
@@ -145,6 +151,10 @@ public sealed class UiWindowStartupTests
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    // 显式绑 W 变体：默认的 CharSet.Ansi 会探测到 GetWindowTextA（同样会把标题读成 ANSI 字节）。
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW", ExactSpelling = true)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
 
     /// <summary>
     /// 起一个真实的 <c>FileSync.Ui.exe</c>。
@@ -309,6 +319,46 @@ public sealed class UiWindowStartupTests
 
             Assert.True(ui.WaitForExit(10_000), "投递 WM_CLOSE 后进程 10 秒内没退出。");
             Assert.Equal(0, ui.ExitCode);
+        }
+        finally
+        {
+            KillQuietly(ui);
+        }
+    }
+
+    [UiDesktopFact]
+    public void 原生窗口标题是完整标题而不是首字母()
+    {
+        // ★ 回归用例（真机踩到的真 bug）：
+        // 原生标题栏只显示首字母「F」，而不是完整的「FileSync — 任务配置」。
+        //
+        // 根因不是标题串、也不是创建窗口的入口，而是 **DefWindowProc 被绑到了 A 版本**：
+        // `[DllImport("user32.dll")] extern IntPtr DefWindowProc(...)` 没写 CharSet，
+        // DllImportAttribute 默认 CharSet.Ansi ⇒ CLR 探测到 DefWindowProcA 就绑上了。
+        // Unicode 窗口的默认消息处理因此走 ANSI 路径，UTF-16 标题在第一个零字节处截断。
+        //
+        // 这条断言直接从**另一个进程**读回标题 —— 也就是用户真正看到的那一行。
+        using var ui = StartUi();
+
+        try
+        {
+            var hwnd = WaitForWindow(15_000);
+            AssertWindowAppeared(ui, hwnd);
+
+            var title = new StringBuilder(512);
+            var length = GetWindowText(hwnd, title, title.Capacity);
+
+            Assert.True(
+                length > 0,
+                "读不到原生窗口标题。");
+
+            var actual = title.ToString();
+
+            Assert.True(
+                string.Equals(ExpectedTitle, actual, StringComparison.Ordinal),
+                $"原生窗口标题不对：实际「{actual}」（长度 {actual.Length}），期望「{ExpectedTitle}」。"
+                + "只显示首字母说明 DefWindowProc 绑到了 ANSI 版本（Unicode 字符串被按字节截断），"
+                + "见 WORKLOG §77。");
         }
         finally
         {

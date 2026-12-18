@@ -93,6 +93,17 @@ public sealed class UiConfigView
     /// <summary>当前字段列表（主字段 + 排除规则逐条）。</summary>
     public IReadOnlyList<UiConfigField> Fields => BuildFields();
 
+    /// <summary>
+    /// 当前草稿里的排除规则条数。
+    ///
+    /// ★ **不要读 <see cref="Draft"/> 的 <c>Exclude</c>**：那份草稿的排除规则列表
+    /// 是**保存那一刻才拼出来的**（<see cref="BuildSavePayload"/> 里 <c>Exclude = [.. _excludes]</c>），
+    /// 平时一直是空数组。而真正编辑中的规则存在 <c>_excludes</c> 里。
+    /// 读错的话，配置概要会永远显示「排除规则 0 条」——
+    /// 真机截图复核时发现的（右侧明明显示「排除规则 1」，左侧概要却说 0 条）。
+    /// </summary>
+    public int ExcludeCount => _excludes.Count;
+
     /// <summary>当前选中的字段（没有则 null）。</summary>
     public UiConfigField? SelectedField
     {
@@ -619,7 +630,10 @@ public sealed class UiConfigView
         _auditMaxRunsText = config.AuditMaxRuns?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
     }
 
-    private int MainFieldCount => 17;
+    /// <summary>主字段数（不含排除规则）。</summary>
+    private const int MainFieldCountValue = 17;
+
+    private int MainFieldCount => MainFieldCountValue;
 
     private List<UiConfigField> BuildFields()
     {

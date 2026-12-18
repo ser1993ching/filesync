@@ -892,7 +892,9 @@ internal sealed class Win32Window : IDisposable
                 break;
 
             case UiAction.AddRule:
-                OpenInput("新增排除规则", _config.BeginAddRule());
+                // 按下 A 的那一下，Windows 随后还会送来同一个字符的 WM_CHAR；
+                // 不丢弃它，规则就会变成 "a*.tmp" 而不是 "*.tmp"（真机实测踩到过）。
+                OpenInput("新增排除规则", _config.BeginAddRule(), triggerChar: 'A');
                 break;
 
             case UiAction.RemoveRule:
@@ -972,14 +974,23 @@ internal sealed class Win32Window : IDisposable
 
         if (initial is not null)
         {
-            OpenInput(field.Label, initial);
+            // 编辑已有值：初值处于「全选中」，用户敲的第一个字符直接替换它
+            // （否则并发数 "1" 会变成 "12" 这种静默跑偏）。
+            OpenInput(field.Label, initial, selectAll: true);
         }
     }
 
-    private void OpenInput(string label, string initial)
+    /// <summary>打开输入框。</summary>
+    /// <param name="label">输入框标题（字段名）。</param>
+    /// <param name="initial">初值。</param>
+    /// <param name="triggerChar">
+    /// 触发本次打开的按键所产生的字符（丢弃它）；没有则 null。
+    /// </param>
+    /// <param name="selectAll">初值是否全选中（第一次输入即替换）。</param>
+    private void OpenInput(string label, string initial, char? triggerChar = null, bool selectAll = false)
     {
         _inputLabel = label;
-        _input.Open(initial);
+        _input.Open(initial, triggerChar, selectAll);
     }
 
     private void SubmitInput()
@@ -1715,7 +1726,9 @@ internal sealed class Win32Window : IDisposable
         {
             _config.IsNew ? "状态：新建（未保存）" : "状态：已保存",
             _config.Dirty ? "有未保存修改" : "没有未保存修改",
-            $"字段：{fields.Count - _config.Draft.Exclude.Count} 项 + 排除规则 {_config.Draft.Exclude.Count} 条",
+            // 排除规则条数要用 UiConfigView.ExcludeCount（不能读 Draft.Exclude ——
+            // 那份草稿的排除规则是保存那一刻才拼出来的，平时恒为空）。
+            $"字段：{fields.Count - _config.ExcludeCount} 项 + 排除规则 {_config.ExcludeCount} 条",
             string.Empty,
             $"任务名：{(_config.TaskName.Length == 0 ? "（未填）" : _config.TaskName)}",
             $"任务 ID：{(_config.TaskId.Length == 0 ? "（保存时生成）" : _config.TaskId)}",
@@ -2491,13 +2504,38 @@ internal sealed class Win32Window : IDisposable
         public IntPtr IconSmall;
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    // ★ 下面每个带 A/W 双版本（GetModuleHandleW / RegisterClassExW / CreateWindowExW /
+    //   GetMessageW / DispatchMessageW / DefWindowProcW /
+    //   DrawTextW / CreateFontW / MessageBoxW / LoadIconW / LoadCursorW）的声明，
+    //   都**显式写死 W 入口**（EntryPoint + ExactSpelling = true）。
+    //
+    //   原因（真实踩过）：**不写 CharSet 时，默认是 CharSet.Ansi**。
+    //   CLR 的探测顺序是「先找 <名字>A，找不到再找 <名字>（无后缀）」——
+    //   user32.dll 里 `DefWindowProcA` 存在、`DefWindowProc`（无后缀）**不存在**，
+    //   所以它就绑上了 A 版本。
+    //
+    //   于是：窗口是 Unicode 创建的，默认消息处理却走 ANSI 路径，
+    //   UTF-16 标题按 ANSI 字节读，在第一个零字节处截断 ——
+    //   症状是「原生标题栏只显示第一个字母 F」。
+    //   （实测反证：把 DefWindowProcW 改回 DefWindowProcA，标题立刻退回 1 个字符；
+    //   改成 DefWindowProcW 就恢复完整 15 个字符。）
+    //   详见 WORKLOG §77 与 docs/experiments/20-UI真机验收-Win32互操作与排除规则.md。
+    //
+    // ★ 反例（同样实测踩过）：**TranslateMessage 没有 A/W 双版本**。
+    //   user32.dll 只导出无后缀的 TranslateMessage；
+    //   GetProcAddress("TranslateMessageW") 与 ("TranslateMessageA") 都返回 0。
+    //   写成 TranslateMessageW 会在运行时抛 EntryPointNotFoundException
+    //   （进程以 0xE0434352 退出，窗口一闪就没）。
+    //   所以「有 A/W 双版本」这个前提必须**实测**过，不能想当然 ——
+    //   下面每条都用 GetProcAddress 当场验（见 tests/FileSync.Tests/Win32UnicodeInteropTests.cs）。
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetModuleHandleW", ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr GetModuleHandle(string? moduleName);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegisterClassExW", ExactSpelling = true, SetLastError = true)]
     private static extern ushort RegisterClassEx(ref WindowClassEx windowClass);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateWindowExW", ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr CreateWindowEx(
         int extendedStyle,
         string className,
@@ -2512,80 +2550,86 @@ internal sealed class Win32Window : IDisposable
         IntPtr instance,
         IntPtr parameter);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "DestroyWindow", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "ShowWindow", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShowWindow(IntPtr hwnd, int command);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "UpdateWindow", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UpdateWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
+    // ★ 下面这几个必须**显式指向 W 变体**（见类注释「A/W 变体陷阱」）。
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMessageW", ExactSpelling = true)]
     private static extern int GetMessage(ref NativeMessage message, IntPtr hwnd, int minFilter, int maxFilter);
 
-    [DllImport("user32.dll")]
+    // ★ TranslateMessage **没有 A/W 双版本**：user32.dll 里只导出无后缀的 TranslateMessage
+    //   （实测 GetProcAddress("TranslateMessageW") 与 ("TranslateMessageA") 都查不到）。
+    //   所以这里必须写无后缀名；写成 TranslateMessageW 会在运行时抛
+    //   EntryPointNotFoundException（实测踩过：窗口一闪就没、进程以 0xE0434352 退出）。
+    [DllImport("user32.dll", EntryPoint = "TranslateMessage", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TranslateMessage(ref NativeMessage message);
 
     // DispatchMessageW 返回 LRESULT（IntPtr），**不是 BOOL**。
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "DispatchMessageW", ExactSpelling = true)]
     private static extern IntPtr DispatchMessage(ref NativeMessage message);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "PostQuitMessage", ExactSpelling = true)]
     private static extern void PostQuitMessage(int exitCode);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "DefWindowProcW", ExactSpelling = true)]
     private static extern IntPtr DefWindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "BeginPaint", ExactSpelling = true)]
     private static extern IntPtr BeginPaint(IntPtr hwnd, ref PaintStruct paint);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "EndPaint", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EndPaint(IntPtr hwnd, ref PaintStruct paint);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "InvalidateRect", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "GetClientRect", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetClientRect(IntPtr hwnd, ref Rect rect);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "SetScrollRange", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetScrollRange(IntPtr hwnd, int bar, int min, int max, bool redraw);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "SetScrollPos", ExactSpelling = true, SetLastError = true)]
     private static extern int SetScrollPos(IntPtr hwnd, int bar, int position, bool redraw);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "GetKeyState", ExactSpelling = true)]
     private static extern short GetKeyState(int virtualKey);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "DrawTextW", ExactSpelling = true)]
     private static extern int DrawTextW(IntPtr deviceContext, string text, int length, ref Rect rect, uint format);
 
-    [DllImport("user32.dll", EntryPoint = "FrameRect", SetLastError = true)]
+    // FrameRect / FillRect 等没有 A/W 双版本，直接写死入口名（不靠 CLR 探测）。
+    [DllImport("user32.dll", EntryPoint = "FrameRect", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FrameRectNative(IntPtr deviceContext, ref Rect rect, IntPtr brush);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "FillRect", ExactSpelling = true)]
     private static extern int FillRect(IntPtr deviceContext, ref Rect rect, IntPtr brush);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "GetDpiForWindow", ExactSpelling = true)]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", EntryPoint = "SetBkMode", ExactSpelling = true)]
     private static extern int SetBkMode(IntPtr deviceContext, int mode);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", EntryPoint = "SetTextColor", ExactSpelling = true)]
     private static extern uint SetTextColor(IntPtr deviceContext, uint color);
 
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateFontW", ExactSpelling = true)]
     private static extern IntPtr CreateFontW(
         int height,
         int width,
@@ -2602,22 +2646,22 @@ internal sealed class Win32Window : IDisposable
         uint pitchAndFamily,
         string faceName);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", EntryPoint = "CreateSolidBrush", ExactSpelling = true)]
     private static extern IntPtr CreateSolidBrush(uint color);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", EntryPoint = "DeleteObject", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeleteObject(IntPtr @object);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", EntryPoint = "SelectObject", ExactSpelling = true)]
     private static extern IntPtr SelectObject(IntPtr deviceContext, IntPtr @object);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadIconW", ExactSpelling = true)]
     private static extern IntPtr LoadIcon(IntPtr instance, int iconId);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadCursorW", ExactSpelling = true)]
     private static extern IntPtr LoadCursor(IntPtr instance, int cursorId);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW", ExactSpelling = true)]
     private static extern int MessageBox(IntPtr hwnd, string text, string caption, uint type);
 }

@@ -34,9 +34,11 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- 最新本地门禁：Build 0 warning / 0 error；Test **1312 项**（不设 SMB 时 **1280 通过 / 32 跳过 / 0 失败**；
+- 最新本地门禁：Build 0 warning / 0 error；Test **1322 项**（不设 SMB 时 **1289 通过 / 32 跳过 / 0 失败**；
   设上真机 SMB 则 1 跳过 = 权限撤销待管理员配合）；Architecture Gate 全通过。
-  （§74 精简 UI 后旧画面用例移除、新配置/日志/完成项用例补齐；此前 1318 项 = 1284/32/2 的 flake 记录见 §73.8。）
+  （§74 精简 UI 后旧画面用例移除、新配置/日志/完成项用例补齐；§77 真机验收补 10 项
+  UI 互操作与排除规则计数用例；此前 1318 项 = 1284/32/2 的 flake 记录见 §73.8，
+  §77.8 记了另一条已确认在基线复现的 flake。）
   （基线 779 = 767/12/0；阶段 3 五刀 +79；T2.6 空闲审计、T2.2 凭据、T2.5 首刀、T4.1 IPC +28 另计；
   T3.3 SMB CN +22；T2.7 验收矩阵 +5；X2 断联标定 +2；T2.2 凭据 CLI +28；T2.2 凭据端到端与过期诊断 +17；
   T2.4 Host 开关与心跳 +10。§64 量具零扰动不改用例数，只是让它不再偶发红；T2.6 后台定时 +18（§65）；
@@ -46,9 +48,12 @@
   **回收区查看/定位/还原界面 +43（§72）**；
   **UI 互操作四刀 +9（§73）**；**排除规则回显 +13（§73.7）**；
   §66.6 把「采样器按间隔采到样本」从时间假设改成等够为止，断言未放松。）
-- **真实 NAS 当前不在本机网段**（2026-12-16）：本机已换到 `10.63.201.0/24`，到 `192.168.1.0/24` 无路由
-  （ping 100% 丢包、445 不可达）⇒ 依赖 fnOS NAS 的用例暂时只能等网络恢复。
-  凭据那一刀改用**两个真 SMB 服务端**做了等价验证（本机 `\\localhost\C$` 真 1326 + WSL Samba 端到端成功，见 §62）。
+- **真实 NAS 状态**：2026-12-17 本轮曾连上（`\\192.168.1.101\filesync`，飞牛 fnOS），
+  跑出 **1312 项 = 1311 通过 / 1 跳过** 的 NAS 验收结果（§77.7 之前的 §74.4 基线）。
+  **2026-12-18 收尾时 NAS 又离线了**（ping 100% 丢包、445 不可达、Win32 错误 67）
+  ⇒ 本轮的 SMB 用例跑不了，§77 的新改动（UI 层）不触及 NAS 路径，
+  NAS 结论仍以 §59 / §62 / §63 的记录为准。
+  凭据那一刀另有**两个真 SMB 服务端**的等价验证（本机 `\\localhost\C$` 真 1326 + WSL Samba 端到端成功，见 §62）。
   坑：在 Git Bash 里设这个环境变量必须写**四个**反斜杠，否则被折成单反斜杠、路径变 `E:\192...`，
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
@@ -58,6 +63,15 @@
 画面只剩 `TaskList` / `ConfigDetail` / `LogView`；预览/决策/进度、冲突中心、恢复中心、回收区界面已从 UI 移除
 （能力仍在 CLI / Host IPC）。配置读写新增 `GetTaskConfig` / `SaveTaskConfig` / `DeleteTask`，
 完成项新增 `ListCompletedItems`（IPC SchemaVersion 4，只加不改）。方案见 `docs/experiments/19-UI精简重构方案.md`。
+
+**精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
+挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
+（根因：`DefWindowProc` 的 P/Invoke 漏写 `CharSet`，被 CLR 绑成 `DefWindowProcA`）、
+按 A 新增排除规则变成 `a*.tmp`（触发键的 `WM_CHAR` 混进输入框）、
+配置概要「排除规则 0 条」永远是 0（读了保存时才拼的 `Draft.Exclude`）。
+新增 5 项互操作门禁 + 1 项真机标题门禁 + 1 项排除规则计数门禁。
+**注意 `TranslateMessage` 没有 A/W 双版本**（user32.dll 只导出无后缀的那个）——
+写错入口名编译期发现不了，已用 `GetProcAddress` 做成 7 ms 的门禁。
 
 一句话：**阶段 1 已出闸；阶段 2/3 剩下的真机项现在都能做了**（**fnOS NAS 当前不在本机网段**，
 本轮改用本机 `\\localhost\C$` 与仓库自带 WSL Samba 做等价真机验证，§62.5）。
@@ -878,3 +892,141 @@ Format 干净）。
 
 仅 `README.md` 文档改动，未改代码：沿用 §74.4 门禁结果（Build 0 错 0 警；Test 1312 = 1280 通过 /
 32 跳过 / 0 失败；Format 干净）。
+
+## 77. UI 真机验收：三个真实缺陷（原生标题截断 / 触发键字符 / 排除规则计数）（2026-12-18）
+
+### 77.1 背景
+
+精简版 UI（§74）落地后做**真机**验收：起真实 `FileSync.Ui.exe`、连真实 Host、
+用键盘消息驱动走一遍「新建 → 编辑 → 保存 → 排除规则 → 确认层 → 删除」的完整流程，
+每步截图人工复核。纯状态层测试（`UiConfigView` / `UiLogView` / `UiTextInput`）
+**测不出 Win32 层的问题** —— 这一节记的就是三个只有真机能暴露的缺陷。
+
+### 77.2 缺陷一：原生标题栏只显示首字母「F」
+
+**症状**：应用自绘的标题行正常显示「FileSync — 配置详情 ui-check-task」，
+但 Windows 原生标题栏只有首字母 `F`。
+
+**排查过程**（每一步都排除了一个猜测）：
+
+1. 进程内诊断：`_title` 字符串本身**完全正确** —— 长度 15，码点
+   `0046,0069,006C,0065,0053,0079,006E,0063,0020,2014,0020,4EFB,52A1,914D,7F6E`；
+2. `GetWindowTextLengthW` 返回 **1**，原始字节是 `46-00` ——
+   说明字符串在**原生窗口层**被截断，且恰好断在 `F` 后面那个 UTF-16 高位零字节处；
+3. `IsWindowUnicode` = True（窗口本身是 Unicode 的）；
+4. 改成 ASCII 标题后仍只显示 `Z` ⇒ **不是编码问题，是「按字节读 UTF-16」**；
+5. 显式把 `CreateWindowEx` 绑到 `CreateWindowExW` 仍只显示 `F`
+   ⇒ **不是创建窗口那一步的问题**；
+6. 独立复现程序（`work-title-probe/repro`）逐步收窄：
+   裸委托 / 手工 UTF-16 指针 / 多种 `CreateWindowExW` 调用都保留完整标题；
+   只有「托管委托 → `DefWindowProc`**A**」这一条会截断成 1 个字符；
+   换成 `DefWindowProcW` 后同样保留完整标题。
+
+**根因**：`[DllImport("user32.dll")] extern IntPtr DefWindowProc(...)` **没写 `CharSet`**，
+而 `DllImportAttribute.CharSet` 的默认值是 `CharSet.Ansi` ——
+CLR 的探测顺序是「先找 `<名字>A`，找不到再找 `<名字>`（无后缀）」，
+而 `user32.dll` 里 `DefWindowProcA` **存在**、`DefWindowProc`（无后缀）**不存在**
+⇒ 它就绑上了 **`DefWindowProcA`**。窗口是 Unicode 创建的，
+默认消息处理却走 ANSI 路径，UTF-16 标题按 ANSI 字节读，在第一个零字节处截断。
+
+> **关键教训：「不写 `CharSet`」≠「不指定编码」—— 它等于主动选了 ANSI。**
+
+**修复**：所有 P/Invoke **写死 `EntryPoint` + `ExactSpelling = true`**；
+凡有 A/W 双版本的**一律绑 W 变体**（`DefWindowProcW` / `GetMessageW` / `DispatchMessageW` /
+`CreateWindowExW` / `RegisterClassExW` / `GetModuleHandleW` / `DrawTextW` / `CreateFontW` /
+`MessageBoxW` / `LoadIconW` / `LoadCursorW`）。
+
+### 77.3 坑：`TranslateMessage` 没有 A/W 双版本
+
+修 §77.2 时顺手把 `TranslateMessage` 也绑成 `TranslateMessageW` —— **编译通过、构建通过，
+但运行时抛 `EntryPointNotFoundException`**，进程以 `0xE0434352` 退出、窗口一闪就没。
+
+实测 `GetProcAddress`：
+
+```
+user32  TranslateMessageW   no
+user32  TranslateMessageA   no
+user32  TranslateMessage    YES
+```
+
+`user32.dll` **只导出无后缀的 `TranslateMessage`**。写错入口名这种错，
+编译期与纯逻辑测试都发现不了 —— 只有真机能炸。
+
+**因此补了第三道门禁**（见 §77.6）：用 `GetProcAddress` 把每个写死的入口点**当场验一遍**，
+7 ms 就红。
+
+### 77.4 缺陷二：按 A 新增排除规则，规则变成 `a*.tmp`
+
+按 `A` 打开排除规则输入框后，Windows 紧接着送来**同一个 `A` 的 `WM_CHAR`**，
+落进刚打开的输入框，于是 `*.tmp` 变成 `a*.tmp`。
+
+**修复**（`UiTextInput`，纯状态层可离线断言）：
+
+- `Open(string initial = "", char? triggerChar = null, bool selectAll = false)`；
+- `_pendingSwallow`：吞掉「触发打开输入框的那个按键」产生的**那一个**字符
+  （只吞一个，不误吞用户随后真正敲的同字母）；
+- `_selectAll`：编辑既有值时初值全选，用户第一次输入**替换**整段
+  （否则并发数 `1` 会被打成 `12`）；手动挪光标后退出全选态。
+
+`Win32Window` 侧：`UiAction.AddRule` 传 `triggerChar: 'A'`；
+编辑既有字段传 `selectAll: true`。
+
+### 77.5 缺陷三：配置概要里「排除规则 0 条」永远是 0
+
+截图复核时发现：右侧字段列表明明显示「排除规则 1」，左侧概要却写「排除规则 0 条」。
+
+**根因**：`Win32Window.DrawConfigSummary` 读的是 `_config.Draft.Exclude.Count`，
+而 `Draft` 的排除规则列表是**保存那一刻才拼出来的**（`TryBuildConfig` 里 `Exclude = [.. _excludes]`），
+平时**恒为空数组**；真正编辑中的规则在 `UiConfigView._excludes` 里。
+
+**修复**：`UiConfigView` 新增 `ExcludeCount`（读 `_excludes.Count`），概要改用它。
+
+### 77.6 新增门禁
+
+| 用例 | 抓什么 | 需不需要桌面 |
+|---|---|---|
+| `Win32UnicodeInteropTests.有AW双版本的API必须显式绑定W版本` | 又写回不写 `CharSet` 的 A/W 陷阱 | 否 |
+| `Win32UnicodeInteropTests.所有互操作声明都要写死入口名` | 又写回「靠 CLR 自己探测」 | 否 |
+| `Win32UnicodeInteropTests.DefWindowProc必须绑W版本` | §77.2 的直接根因单独钉一条 | 否 |
+| `Win32UnicodeInteropTests.写死的入口点必须在DLL里真实存在` | §77.3 的「入口名根本不存在」 | 否（7 ms） |
+| `UiWindowStartupTests.原生窗口标题是完整标题而不是首字母` | §77.2 端到端（从**另一个进程**读回用户真正看到的那一行） | 是 |
+| `UiConfigViewTests.排除规则条数不能从草稿的Exclude里读` | §77.5 | 否 |
+| `UiTextInputTests`（4 条新增） | §77.4 | 否 |
+
+**反向验证**（确认门禁真的能红）：
+
+- 把 `DefWindowProcW` 改回 `DefWindowProcA` ⇒ 标题用例红，
+  报错「实际「F」（长度 1），期望「FileSync — 任务配置」」；
+- 把 `TranslateMessage` 改回 `TranslateMessageW` ⇒ 入口点存在性用例红，
+  报错「user32.dll 里没有导出「TranslateMessageW」」。
+
+### 77.7 门禁
+
+- Build：`dotnet build FileSync.sln --nologo` **11 项目 0 错误 0 警告**
+- Test：**1322 项 = 1289 通过 / 32 跳过 / 0 失败**（不设 SMB；排除 1 项已知 flake，见下）
+- Format：`dotnet format FileSync.sln --verify-no-changes --no-restore` 干净
+- 分层门禁：`ArchitectureTests` 继续通过（UI 引用集精确等于 `FileSync.Abstractions`）
+- 真机 UI 脚本（`work-ui-check-20261217/run.ps1`）全绿：空配置被 Host 拒绝且不落盘、
+  名称/A/B 路径/默认方向/默认冲突策略/默认删除模式/排除规则/Host 生成 TaskId 全部正确保存、
+  重开配置后并发数改 2、方向枚举循环为 `OneWayToB`、新增第二条规则、
+  Esc 放弃确认按 N 取消后仍可保存、Delete 删除规则、删除任务先取消再确认、Esc 退出码 0
+- 真机截图复核：原生标题栏显示完整「FileSync — 任务配置」；
+  排除规则字段显示 `规则 *.tmp`；配置概要显示「字段：17 项 + 排除规则 1 条」
+
+### 77.8 已知 flake（与本次改动无关，已在基线上复现）
+
+`HostCliMonitorTests.变化提示会触发一轮同步_把新文件同步过去`
+在全量并行跑时偶发红（单独跑必绿）。已 `git stash` 到基线复跑确认：
+**基线同样红**，属既有 flake（60 s 内 FSW 事件没被收到），不是本次改动引入。
+另有 `AtomicFileReplaceTests.目标一直被占用_在预算内抛出有类型异常`
+偶发红（重试预算 310 ms × 2 + 500 ms 的时间断言，机器负载高时超时），单独跑必绿。
+
+### 77.9 明确没做的事
+
+- 本轮**没有**重测 NAS：NAS（`192.168.1.101`）在本轮收尾时**已离线**
+  （ping 100% 丢包、445 不可达、Win32 错误 67），`FILESYNC_PROBE_SMB_ROOT`
+  指向它时 27 项 SMB 用例红（全是「端点不可达」，不是功能失败）。
+  **NAS 相关的真机结论仍以 §59 / §62 / §63 / §74.4 记录的为准**，
+  本轮的新改动（UI 层 P/Invoke + 排除规则计数）不触及 NAS 路径。
+- `docs/` 下的规范文档仍只读；本轮的 UI 行为调整只改了 `src/**` 与 `tests/**`。
+- T4.6 精简 UI 内存与隔离验收仍未重测。

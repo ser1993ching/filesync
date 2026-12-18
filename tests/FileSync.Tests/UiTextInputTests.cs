@@ -101,4 +101,65 @@ public sealed class UiTextInputTests
         Assert.True(confirm.Confirm());
         Assert.False(confirm.Active);
     }
+
+    /// <summary>
+    /// 回归用例：按 A 新增排除规则时，Windows 会紧接着送来同一个键的字符消息
+    /// （真机实测：规则被存成 "a*.tmp" 而不是 "*.tmp"）。
+    /// 触发键的字符必须被丢弃，且只丢弃那一个。
+    /// </summary>
+    [Fact]
+    public void 输入_触发键的字符被丢弃_只丢那一个()
+    {
+        var input = new UiTextInput();
+
+        input.Open(string.Empty, 'A');
+
+        input.Append('a');
+
+        Assert.Equal(string.Empty, input.Text);
+
+        input.Append('*');
+        input.Append('.');
+
+        Assert.Equal("*.", input.Text);
+    }
+
+    [Fact]
+    public void 输入_触发键字符先到_用户后敲的同字母不被误丢()
+    {
+        var input = new UiTextInput();
+
+        input.Open(string.Empty, 'A');
+
+        // 触发键的字符没来（先来了别的字符）：那就把 pending 清掉，
+        // 用户真正敲的 'A' 不能被吃掉。
+        input.Append('x');
+        input.Append('A');
+
+        Assert.Equal("xA", input.Text);
+    }
+
+    [Fact]
+    public void 输入_编辑已有值时_第一次输入替换初值()
+    {
+        var input = new UiTextInput();
+
+        input.Open("1", null, selectAll: true);
+
+        Assert.Equal("1", input.Text);
+
+        input.Append('2');
+
+        Assert.Equal("2", input.Text);
+    }
+
+    [Fact]
+    public void 输入_编辑已有值时_不动就保持原值()
+    {
+        var input = new UiTextInput();
+
+        input.Open("keep", null, selectAll: true);
+
+        Assert.Equal("keep", input.Text);
+    }
 }

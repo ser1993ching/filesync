@@ -169,6 +169,37 @@ public sealed class UiConfigViewTests
     }
 
     [Fact]
+    public void 排除规则条数不能从草稿的Exclude里读()
+    {
+        // ★ 回归用例（真机截图复核时发现的显示 bug）：
+        // 配置概要那行写的是「字段：N 项 + 排除规则 M 条」，
+        // 当时 M 读的是 <c>view.Draft.Exclude.Count</c> ——
+        // 而 <c>Draft</c> 的排除规则列表是**保存那一刻才拼出来的**，
+        // 平时恒为空数组。于是右侧明明显示「排除规则 1」，左侧概要却一直显示「0 条」。
+        //
+        // 正确的读法是 <see cref="UiConfigView.ExcludeCount"/>（编辑中的那一份）。
+        var view = new UiConfigView();
+        view.OpenExisting(SampleConfig());
+
+        // SampleConfig 自带两条规则（*.tmp、build/）。
+        Assert.Equal(2, view.ExcludeCount);
+
+        view.BeginAddRule();
+        Assert.True(view.ApplyEditText("node_modules/"));
+
+        Assert.Equal(3, view.ExcludeCount);
+        Assert.Equal(view.Fields.Count - 3, view.Fields.Count - view.ExcludeCount);
+
+        // 草稿的 Exclude 仍然是空的 —— 这正是必须走 ExcludeCount 的原因。
+        Assert.Empty(view.Draft.Exclude ?? []);
+
+        // 删掉刚加的那条（新增后光标停在最后一条）。
+        Assert.Equal("node_modules/", view.RemoveSelectedRule());
+
+        Assert.Equal(2, view.ExcludeCount);
+    }
+
+    [Fact]
     public void 保存成功用Host应答覆盖草稿并清掉未保存标记()
     {
         var view = new UiConfigView();

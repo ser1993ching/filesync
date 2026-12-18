@@ -61,7 +61,8 @@ internal static class Program
         }
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
+    // 写死入口名：不靠 CLR 自己探测（见 WORKLOG §77 的 A/W 绑定坑）。
+    [DllImport("user32.dll", EntryPoint = "SetProcessDpiAwarenessContext", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 }
