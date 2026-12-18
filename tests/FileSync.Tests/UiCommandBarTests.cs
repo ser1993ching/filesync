@@ -481,6 +481,40 @@ public sealed class UiCommandBarTests
     }
 
     [Fact]
+    public void 说明换行_不把收尾标点甩到下一行行首()
+    {
+        var lines = UiShortcuts.Wrap("删除任务配置「文档同步」？只删配置，不删同步目录与任务状态数据。", 16).ToList();
+
+        Assert.Equal("删除任务配置「文档同步」？只删配置，不删同步目录与任务状态数据。", string.Concat(lines));
+        Assert.All(lines, line => Assert.True(line.Length <= 16));
+
+        for (var i = 1; i < lines.Count; i++)
+        {
+            Assert.False(lines[i].StartsWith('。') || lines[i].StartsWith('，') || lines[i].StartsWith('」'), $"第 {i} 行以收尾标点开头：{lines[i]}");
+        }
+    }
+
+    [Fact]
+    public void 按宽度单位换行_确认框长文案不丢字且每行不超宽()
+    {
+        const string text = "删除任务配置「文档同步」？只删配置，不删同步目录与任务状态数据。点「确认」执行，点「取消」返回。";
+
+        var lines = UiShortcuts.WrapByUnits(text, 70).ToList();
+
+        Assert.Equal(text, string.Concat(lines));
+        Assert.All(lines, line => Assert.True(UiShortcuts.EstimateUnits(line) <= 70, $"超宽：{line}"));
+        Assert.True(lines.Count >= 2);
+        Assert.Empty(UiShortcuts.WrapByUnits(string.Empty, 70));
+    }
+
+    [Fact]
+    public void 箭头按全角宽度估算()
+    {
+        Assert.Equal(2, UiShortcuts.EstimateUnits("↑"));
+        Assert.Equal(7, UiShortcuts.EstimateUnits("↑ / ↓"));
+    }
+
+    [Fact]
     public void 帮助浮层在常见窗口下能放下两列与当前操作()
     {
         var area = UiOverlays.HelpArea(1100, 720);

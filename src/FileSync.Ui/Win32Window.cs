@@ -208,6 +208,7 @@ internal sealed partial class Win32Window : IDisposable
 
     public void Dispose()
     {
+        CancelFilePairWork();
         _windowProc = null!;
         ReleaseFonts();
     }
@@ -273,13 +274,16 @@ internal sealed partial class Win32Window : IDisposable
 
         _dpi = DetectDpi(_windowHandle);
         CreateFonts(_dpi);
+        _layout = UiLayout.Compute(ClientWidth(_windowHandle), ClientHeight(_windowHandle), _dpi);
 
-        // 打开窗口就把「当前页」取回来：一次分页请求，不握全量。
-        ReloadPage(0);
-        UpdateScrollBar();
-
+        // ★ 先把窗口显示出来，再异步取第一页。
+        //   之前在这里同步 ReloadPage(0)：Host 不在时窗口要等 3 秒连接超时，
+        //   再叠加 WM_SIZE 里的同步取页，真机实测 6 秒才可见、12 秒才响应。
         ShowWindow(_windowHandle, SW_SHOW);
         UpdateWindow(_windowHandle);
+
+        UpdateScrollBar();
+        RequestTaskPageReload(0);
 
         var message = default(NativeMessage);
         while (GetMessage(ref message, IntPtr.Zero, 0, 0) > 0)
@@ -307,6 +311,10 @@ internal sealed partial class Win32Window : IDisposable
             case WM_ERASEBKGND:
                 // 返回 1 = 已处理。自绘窗口自己擦背景，避免系统刷一遍再被盖掉。
                 return 1;
+
+            case WM_APP_UI:
+                DrainUiQueue();
+                return IntPtr.Zero;
 
             case WM_SIZE:
                 OnSize(hwnd);
@@ -364,6 +372,7 @@ internal sealed partial class Win32Window : IDisposable
                 return IntPtr.Zero;
 
             case WM_DESTROY:
+                CancelFilePairWork();
                 ReleaseFonts();
                 PostQuitMessage(0);
                 return IntPtr.Zero;
@@ -380,10 +389,17 @@ internal sealed partial class Win32Window : IDisposable
             ClientHeight(hwnd),
             _dpi);
 
-        if (_screen == UiScreen.TaskList)
+        if (_screen == UiScreen.TaskList && _page.Available && _windowHandle == hwnd)
         {
-            // 可见行数变了 → 重新按同样起点取一页（不预取、不缓存旧页）。
-            ReloadPage(_selection.PageOffset);
+            // 可见行数变了 → 异步按同样起点取一页（不预取、不缓存旧页）。
+            // Host 不可达时页面本来就不是 Available：这里不再触发 IPC，拖窗口不会再每次卡 3 秒。
+            // 选中项用绝对下标保留，窗口缩放不会跳回第一行。
+            RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
+        }
+
+        if (_screen == UiScreen.FilePair)
+        {
+            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
         }
 
         EnsureTaskSelectionVisible();
@@ -401,6 +417,17 @@ internal sealed partial class Win32Window : IDisposable
 
         // 窗口缩放/换屏后重算布局，125%/150% 下不模糊。
         _layout = UiLayout.Compute(ClientWidth(hwnd), ClientHeight(hwnd), _dpi);
+
+        if (_screen == UiScreen.FilePair)
+        {
+            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+        }
+
+        if (_screen == UiScreen.TaskList && _page.Available && _windowHandle == hwnd)
+        {
+            RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
+        }
+
         EnsureConfigSelectionVisible();
         UpdateScrollBar();
         InvalidateRect(hwnd, IntPtr.Zero, false);
@@ -419,9 +446,11 @@ internal sealed partial class Win32Window : IDisposable
     {
         var virtualKey = (int)wParam;
 
-        // 输入框最优先：Enter 提交、Esc 取消、左右移光标；其余键不落到下面。
+        // 输入框最优先：Enter 提交、Esc 取消、左右/Home/End 移光标、Delete 删后字符、Ctrl+V 粘贴。
         if (_input.Active)
         {
+            var ctrl = (GetKeyState(0x11) & 0x8000) != 0;
+
             switch (virtualKey)
             {
                 case UiKeyMap.VkReturn:
@@ -438,6 +467,26 @@ internal sealed partial class Win32Window : IDisposable
 
                 case 0x27:
                     _input.MoveCursor(1);
+                    break;
+
+                case UiKeyMap.VkHome:
+                    _input.Home();
+                    break;
+
+                case UiKeyMap.VkEnd:
+                    _input.End();
+                    break;
+
+                case UiKeyMap.VkDelete:
+                    _input.DeleteForward();
+                    break;
+
+                case 0x56 when ctrl:
+                    if (TryReadClipboardText() is { } pasted)
+                    {
+                        _input.Insert(pasted);
+                    }
+
                     break;
 
                 default:
@@ -889,6 +938,10 @@ internal sealed partial class Win32Window : IDisposable
                     EnsureConfigSelectionVisible();
                     break;
 
+                case UiScreen.FilePair:
+                    ScrollFileRows(position, absolute: true);
+                    break;
+
                 case UiScreen.LogView:
                     if (_logs.Mode == UiLogMode.Logs)
                     {
@@ -920,6 +973,10 @@ internal sealed partial class Win32Window : IDisposable
             case UiScreen.ConfigDetail:
                 _config.Move(delta);
                 EnsureConfigSelectionVisible();
+                break;
+
+            case UiScreen.FilePair:
+                ScrollFileRows(delta, absolute: false);
                 break;
 
             case UiScreen.LogView:
@@ -977,7 +1034,7 @@ internal sealed partial class Win32Window : IDisposable
                 break;
 
             case UiAction.Refresh:
-                ReloadPage(_selection.PageOffset);
+                RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 break;
 
             case UiAction.Help:
@@ -1089,7 +1146,7 @@ internal sealed partial class Win32Window : IDisposable
         _logReturnScreen = returnScreen;
         _screen = UiScreen.LogView;
         _logFileScrollTop = 0;
-        ReloadLogs();
+        RequestLogsReload();
     }
 
     private void MoveSelection(int delta)
@@ -1108,7 +1165,7 @@ internal sealed partial class Win32Window : IDisposable
                 ? Math.Max(0, _selection.PageOffset - _layout.PageSize)
                 : _selection.PageOffset + _layout.PageSize;
 
-            ReloadPage(nextOffset, followDirection: direction);
+            RequestTaskPageReload(nextOffset, followDirection: direction);
             return;
         }
 
@@ -1124,34 +1181,7 @@ internal sealed partial class Win32Window : IDisposable
 
         var pageStart = (target / Math.Max(1, _layout.PageSize)) * Math.Max(1, _layout.PageSize);
 
-        ReloadPage(pageStart, keepAbsolute: target);
-    }
-
-    /// <summary>
-    /// 取一页（替换掉内存里那一页 —— 这是「永不持有全量清单」的实现点）。
-    /// </summary>
-    private void ReloadPage(int offset, int keepAbsolute = -1, int followDirection = 0)
-    {
-        var safeOffset = Math.Max(0, offset);
-        var limit = Math.Max(1, _layout.PageSize);
-
-        _page = HostBridge.LoadFirstPage(_pipeName, safeOffset, limit);
-
-        if (!_page.Available)
-        {
-            _selection = new UiSelection();
-            _taskScrollTop = 0;
-            return;
-        }
-
-        _selection.Load(_page.Offset, _page.Items.Count, _page.TotalCount, keepAbsolute);
-
-        if (keepAbsolute < 0 && followDirection != 0)
-        {
-            _selection.LoadFollowing();
-        }
-
-        EnsureTaskSelectionVisible();
+        RequestTaskPageReload(pageStart, keepAbsolute: target);
     }
 
     /// <summary>
@@ -1185,7 +1215,7 @@ internal sealed partial class Win32Window : IDisposable
                     return;
                 }
 
-                ReloadPage(_selection.PageOffset);
+                RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 break;
 
             case UiScreen.ConfigDetail:
@@ -1201,42 +1231,37 @@ internal sealed partial class Win32Window : IDisposable
                     return;
                 }
 
-                ReloadConfig();
+                RequestConfigReload();
                 break;
 
             case UiScreen.FilePair:
-                // 已经有运行号时**只补取一页**，不重新发起预览 ——
-                // 重发会让正在算的那一轮白算，而且用户切个窗口就换一次 RunId。
-                if (_previewRunId is not null)
+                // 已经有运行号且只是缺页时只补取一页；预览失败 / 没拿到运行号才重新发起。
+                // 全部走后台线程，焦点切换不会卡在 3 秒连接超时上。
+                if (_filesTaskId is not null && (_previewRunId is null || _filePreviewFailed))
                 {
-                    if (!_files.Available)
-                    {
-                        ReloadFiles(_fileScrollTop);
-                    }
+                    StartFilePreview(_filesTaskId);
                 }
-                else if (_filesTaskId is not null)
+                else if (_previewRunId is not null && !_files.Available)
                 {
-                    // 压根没拿到运行号（上次发起就失败了）：重新发起。
-                    var (runId, error) = HostPreview.Start(_filesTaskId, _pipeName);
-                    _previewRunId = runId;
-                    _fileNotice = error;
-
-                    if (runId is not null)
-                    {
-                        ReloadFiles(0);
-                    }
+                    RequestFilePage(_files.Offset, FilePageSelect.Keep);
                 }
 
                 break;
 
             case UiScreen.LogView:
+                // 只有真的出过错才重读（连上了就不该每次切窗口都多一轮 IPC）。
+                if (_logs.Problem is null)
+                {
+                    return;
+                }
+
                 if (_logs.Mode == UiLogMode.Logs)
                 {
-                    ReloadLogs();
+                    RequestLogsReload();
                 }
                 else
                 {
-                    ReloadCompleted();
+                    RequestCompletedReload();
                 }
 
                 break;
@@ -1341,7 +1366,7 @@ internal sealed partial class Win32Window : IDisposable
                 break;
 
             case UiAction.Refresh:
-                ReloadConfig();
+                RequestConfigReload();
                 break;
 
             case UiAction.Help:
@@ -1448,41 +1473,13 @@ internal sealed partial class Win32Window : IDisposable
         EnsureConfigSelectionVisible();
     }
 
-    private void ReloadConfig()
-    {
-        if (_config.IsNew || string.IsNullOrEmpty(_config.TaskId))
-        {
-            _config.SetStatus("新建配置尚未保存，没有可刷新的内容。");
-            return;
-        }
-
-        if (_config.Dirty)
-        {
-            _config.SetStatus("有未保存的修改：先保存或放弃，再刷新。");
-            return;
-        }
-
-        var (response, error) = HostBridge.Send<GetTaskConfigResponse>(
-            new GetTaskConfigRequest { TaskId = _config.TaskId },
-            _pipeName);
-
-        if (error is not null || response?.Config is null)
-        {
-            _config.SetProblem(error ?? "Host 没有返回任务配置。");
-            return;
-        }
-
-        _config.OpenExisting(response.Config);
-        _config.SetStatus("已从 Host 重新读取配置。");
-        _configScrollTop = 0;
-        EnsureConfigSelectionVisible();
-    }
+    private void ReloadConfig() => RequestConfigReload();
 
     private void CloseConfig()
     {
         _config.Close();
         _screen = UiScreen.TaskList;
-        ReloadPage(_selection.PageOffset);
+        RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
         UpdateScrollBar();
     }
 
@@ -1519,11 +1516,11 @@ internal sealed partial class Win32Window : IDisposable
 
                 if (_logs.Mode == UiLogMode.Completed)
                 {
-                    ReloadCompleted();
+                    RequestCompletedReload();
                 }
                 else if (_logs.LogFiles.Count == 0)
                 {
-                    ReloadLogs();
+                    RequestLogsReload();
                 }
 
                 break;
@@ -1611,11 +1608,11 @@ internal sealed partial class Win32Window : IDisposable
             case UiAction.Refresh:
                 if (_logs.Mode == UiLogMode.Logs)
                 {
-                    ReloadLogs();
+                    RequestLogsReload();
                 }
                 else
                 {
-                    ReloadCompleted();
+                    RequestCompletedReload();
                 }
 
                 break;
@@ -1629,7 +1626,7 @@ internal sealed partial class Win32Window : IDisposable
                 _screen = _logReturnScreen;
                 if (_screen == UiScreen.TaskList)
                 {
-                    ReloadPage(_selection.PageOffset);
+                    RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 }
 
                 break;
@@ -1639,80 +1636,19 @@ internal sealed partial class Win32Window : IDisposable
         }
     }
 
-    private void ReloadLogs()
-    {
-        if (_logs.TaskId is not { } taskId)
-        {
-            return;
-        }
-
-        var (response, error) = HostBridge.Send<ListLogsResponse>(
-            new ListLogsRequest { TaskId = taskId },
-            _pipeName);
-
-        if (error is not null || response is null)
-        {
-            _logs.SetProblem(error ?? "Host 没有返回日志文件列表。");
-            return;
-        }
-
-        _logs.ApplyLogFiles(response.Files);
-        _logFileScrollTop = 0;
-        EnsureLogFileVisible();
-
-        if (_logs.SelectedLogFile is { } file)
-        {
-            LoadLogTail(file.Name);
-        }
-    }
+    private void ReloadLogs() => RequestLogsReload();
 
     private void ReloadLogTail()
     {
         if (_logs.SelectedLogFile is { } file)
         {
-            LoadLogTail(file.Name);
+            RequestLogTail(file.Name);
         }
     }
 
-    private void LoadLogTail(string fileName)
-    {
-        if (_logs.TaskId is not { } taskId)
-        {
-            return;
-        }
+    private void LoadLogTail(string fileName) => RequestLogTail(fileName);
 
-        var (response, error) = HostBridge.Send<GetLogTailResponse>(
-            new GetLogTailRequest { TaskId = taskId, FileName = fileName, Lines = 200 },
-            _pipeName);
-
-        if (error is not null || response is null)
-        {
-            _logs.SetProblem(error ?? "Host 没有返回日志内容。");
-            return;
-        }
-
-        _logs.ApplyLogTail(fileName, response.Lines, response.Truncated, response.TotalLines);
-    }
-
-    private void ReloadCompleted()
-    {
-        if (_logs.TaskId is not { } taskId)
-        {
-            return;
-        }
-
-        var (response, error) = HostBridge.Send<ListCompletedItemsResponse>(
-            new ListCompletedItemsRequest { TaskId = taskId, Limit = 200 },
-            _pipeName);
-
-        if (error is not null || response is null)
-        {
-            _logs.SetProblem(error ?? "Host 没有返回完成项。");
-            return;
-        }
-
-        _logs.ApplyCompleted(response.Items, response.TotalCount, response.Truncated, response.Note);
-    }
+    private void ReloadCompleted() => RequestCompletedReload();
 
     /// <summary>当前左侧面板几何（日志页的标签页与文件列表；画和点用同一份）。</summary>
     private UiLogPanelLayout LogPanel() =>
@@ -1812,7 +1748,7 @@ internal sealed partial class Win32Window : IDisposable
 
         _taskNotice = response.Message ?? $"已删除任务配置「{taskId}」。";
         _taskProblem = null;
-        ReloadPage(_selection.PageOffset);
+        RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
         UpdateScrollBar();
     }
 
@@ -1845,7 +1781,15 @@ internal sealed partial class Win32Window : IDisposable
                 position = Math.Clamp(_configScrollTop, 0, Math.Max(0, total - 1));
                 break;
 
-            default:
+            case UiScreen.FilePair:
+                // 文件双列以前落进 default，滚动条接的是日志行数、OnScroll 也没有分支 ——
+                // 现在接当前页筛选后的行数（翻页用 PgUp/PgDn/Home/End，由 Host 分页）。
+                total = Math.Max(1, VisibleFileRows().Count);
+                page = Math.Max(1, _pairLayout.VisibleRows);
+                position = Math.Clamp(_fileScrollTop, 0, Math.Max(0, total - page));
+                break;
+
+            case UiScreen.LogView:
                 if (_logs.Mode == UiLogMode.Logs)
                 {
                     total = Math.Max(1, _logs.LogLines.Count);
@@ -1860,11 +1804,22 @@ internal sealed partial class Win32Window : IDisposable
                 }
 
                 break;
+
+            default:
+                total = 1;
+                page = 1;
+                position = 0;
+                break;
         }
 
-        SetScrollRange(_windowHandle, SB_VERT, 0, Math.Max(0, total - 1), true);
-        SetScrollPos(_windowHandle, SB_VERT, position, true);
-        GC.KeepAlive(page);
+        var maxPosition = _screen == UiScreen.FilePair
+            ? Math.Max(0, total - page)
+            : Math.Max(0, total - 1);
+
+        // 内容不足一页时隐藏滚动条（之前 3 条任务也常驻一条滚动条）。
+        ShowScrollBar(_windowHandle, SB_VERT, total > page);
+        SetScrollRange(_windowHandle, SB_VERT, 0, maxPosition, true);
+        SetScrollPos(_windowHandle, SB_VERT, Math.Clamp(position, 0, maxPosition), true);
     }
 
     // ------------------------------------------------------------------ 绘制
@@ -1929,6 +1884,12 @@ internal sealed partial class Win32Window : IDisposable
             }
 
             DrawHelpPanel(dc);
+
+            // 抽屉是覆盖层：必须画在常驻说明板块之后，否则会被说明板块盖住（只剩一列标签可见）。
+            if (_screen == UiScreen.FilePair && _drawerOpen)
+            {
+                DrawFileDrawer(dc);
+            }
 
             if (_input.Active)
             {
@@ -2018,9 +1979,14 @@ internal sealed partial class Win32Window : IDisposable
             lines.Add("选中一条任务查看详情");
         }
 
+        // 底部提示固定占一行；正文必须给它让出空间，否则小窗口下最后一行会与提示重叠。
+        var contentBottom = _page.Available
+            ? area.Bottom - _layout.RowHeight - 8
+            : area.Bottom;
+
         foreach (var line in lines)
         {
-            if (y + _layout.RowHeight > area.Bottom)
+            if (y + _layout.RowHeight > contentBottom)
             {
                 break;
             }
@@ -2029,7 +1995,7 @@ internal sealed partial class Win32Window : IDisposable
                 dc,
                 new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
                 line,
-                line.Length == 0 ? ColorMuted : ColorMuted,
+                ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -2057,13 +2023,30 @@ internal sealed partial class Win32Window : IDisposable
 
         if (!_page.Available)
         {
-            DrawTextBlock(
-                dc,
-                new Rect { Left = area.Left + 12, Top = area.Top + 8, Right = area.Right - 12, Bottom = area.Top + 8 + rowHeight },
-                _page.Problem ?? "连不上 Host。",
-                ColorDanger,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            var problem = _page.Problem ?? "连不上 Host。";
+            var loading = problem.StartsWith("正在", StringComparison.Ordinal);
+            var unitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+            var maxUnits = Math.Max(8, (int)((area.Right - area.Left - 24) / Math.Max(1, unitPx)));
+            var lineTop = area.Top + 8;
+
+            foreach (var line in UiShortcuts.WrapByUnits(problem, maxUnits))
+            {
+                if (lineTop + rowHeight > area.Bottom - 4)
+                {
+                    break;
+                }
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = area.Left + 12, Top = lineTop, Right = area.Right - 12, Bottom = lineTop + rowHeight },
+                    line,
+                    loading ? ColorMuted : ColorDanger,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE);
+
+                lineTop += rowHeight;
+            }
+
             return;
         }
 
@@ -2075,7 +2058,10 @@ internal sealed partial class Win32Window : IDisposable
 
         // 表头占掉一行（窄到放不下两行时就不画表头）。
         var hasHeader = _layout.HasTaskListHeader;
-        var columns = UiTaskColumns.Compute(area.Right - area.Left, DpiToScalePercent(_dpi));
+
+        // ★ Compute 返回相对列表区的坐标；必须平移到客户区（加 area.Left），
+        //   否则表格会画到左侧概要栏上，而点击命中仍按 DetailArea 算 —— 画和点两套坐标。
+        var columns = UiTaskColumns.Compute(area.Right - area.Left, DpiToScalePercent(_dpi)).Shift(area.Left);
         var rowsTop = hasHeader ? area.Top + rowHeight : area.Top;
 
         if (hasHeader)
@@ -2439,7 +2425,7 @@ internal sealed partial class Win32Window : IDisposable
             DrawTextBlock(
                 dc,
                 new Rect { Left = x, Top = hintY, Right = area.Right - 8, Bottom = hintY + _layout.RowHeight },
-                "Enter 编辑 / 切换取值",
+                "单击字段行即可编辑 / 切换取值",
                 ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2525,7 +2511,10 @@ internal sealed partial class Win32Window : IDisposable
 
         y += _layout.RowHeight;
 
-        foreach (var line in UiShortcuts.Wrap(UiConfigView.FieldHint(field), 42))
+        var unitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+        var maxUnits = Math.Max(8, (int)((area.Right - 10 - x) / Math.Max(1, unitPx)));
+
+        foreach (var line in UiShortcuts.WrapByUnits(UiConfigView.FieldHint(field), maxUnits))
         {
             if (y + _layout.RowHeight > area.Bottom)
             {
@@ -2562,6 +2551,23 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_logs.Mode == UiLogMode.Logs)
         {
+            if (_logs.LogFiles.Count == 0)
+            {
+                var hint = _logs.Problem is not null
+                    ? "读取失败"
+                    : _logs.Status?.StartsWith("这个任务还没有日志文件", StringComparison.Ordinal) == true
+                        ? "没有日志文件"
+                        : "正在读取…";
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = panel.Content.Top, Right = panel.Content.Right, Bottom = panel.Content.Top + panel.RowHeight },
+                    hint,
+                    ColorFaint,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+
             for (var row = 0; row < panel.VisibleRows; row++)
             {
                 var index = _logFileScrollTop + row;
@@ -2782,14 +2788,17 @@ internal sealed partial class Win32Window : IDisposable
         DrawFrame(dc, area, ColorBorder);
 
         var isProblem = message is not null
-            && (_taskProblem == message || _config.Problem == message || _logs.Problem == message);
+            && (_taskProblem == message
+                || _config.Problem == message
+                || _logs.Problem == message
+                || (_screen == UiScreen.FilePair && (message == _filePreviewError || message == _fileNotice)));
 
         if (!string.IsNullOrEmpty(message))
         {
-            // 反馈分级：错误 = 红、其余 = 正文色。
-            // ★ 之前只有「错误 / 非错误」两档，成功提示和普通提示长得一样。
+            // 反馈分级：错误 = 红、成功 = 绿、普通提示 = 正文色。
+            // 日志页的 Status 大多是提示（「没有日志文件」等），不能一律染成成功绿。
             var isSuccess = !isProblem
-                && (message == _taskNotice || message == _config.Status || message == _logs.Status);
+                && (message == _taskNotice || message == _config.Status);
 
             DrawTextBlock(
                 dc,
@@ -2925,6 +2934,9 @@ internal sealed partial class Win32Window : IDisposable
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += rowHeight;
 
+        var unitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+        var descriptionUnits = Math.Max(4, (int)((textRight - x) / Math.Max(1, unitPx)));
+
         if (_lastCommand is { } command)
         {
             DrawTextBlock(
@@ -2936,7 +2948,7 @@ internal sealed partial class Win32Window : IDisposable
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += rowHeight;
 
-            foreach (var line in UiShortcuts.Wrap(command.Description, 16))
+            foreach (var line in UiShortcuts.WrapByUnits(command.Description, descriptionUnits))
             {
                 if (y + rowHeight > area.Bottom - rowHeight)
                 {
@@ -2949,20 +2961,30 @@ internal sealed partial class Win32Window : IDisposable
                     line,
                     ColorMuted,
                     _fontUi,
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    DT_LEFT | DT_SINGLELINE);
+
                 y += rowHeight;
             }
         }
         else
         {
-            DrawTextBlock(
-                dc,
-                new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
-                "点击下方按钮，这里显示该操作的说明。",
-                ColorFaint,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            y += rowHeight;
+            foreach (var line in UiShortcuts.WrapByUnits("点击下方按钮，这里显示该操作的说明。", descriptionUnits))
+            {
+                if (y + rowHeight > area.Bottom - rowHeight)
+                {
+                    break;
+                }
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x, Top = y, Right = textRight, Bottom = y + rowHeight },
+                    line,
+                    ColorFaint,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE);
+
+                y += rowHeight;
+            }
         }
 
         y += 4;
@@ -2979,9 +3001,14 @@ internal sealed partial class Win32Window : IDisposable
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += rowHeight;
 
-        var keyWidth = Math.Min(110, Math.Max(56, (textRight - x) * 3 / 10));
+        var shortcuts = UiShortcuts.For(_screen);
+        var maxKeyUnits = shortcuts.Count == 0 ? 4 : shortcuts.Max(s => UiShortcuts.EstimateUnits(s.Key));
+        var keyWidth = Math.Min(
+            Math.Max(56, (int)Math.Round(maxKeyUnits * Math.Max(1, unitPx)) + 6),
+            Math.Max(32, textRight - x - 56));
+        var shortcutDescriptionUnits = Math.Max(4, (int)((textRight - (x + keyWidth)) / Math.Max(1, unitPx)));
 
-        foreach (var shortcut in UiShortcuts.For(_screen))
+        foreach (var shortcut in shortcuts)
         {
             if (y + rowHeight > area.Bottom - 4)
             {
@@ -2996,15 +3023,31 @@ internal sealed partial class Win32Window : IDisposable
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-            DrawTextBlock(
-                dc,
-                new Rect { Left = x + keyWidth, Top = y, Right = textRight, Bottom = y + rowHeight },
-                shortcut.Description,
-                ColorMuted,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            var first = true;
 
-            y += rowHeight;
+            foreach (var line in UiShortcuts.WrapByUnits(shortcut.Description, shortcutDescriptionUnits))
+            {
+                if (y + rowHeight > area.Bottom - 4)
+                {
+                    break;
+                }
+
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = x + keyWidth, Top = y, Right = textRight, Bottom = y + rowHeight },
+                    line,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE);
+
+                first = false;
+                y += rowHeight;
+            }
+
+            if (first)
+            {
+                y += rowHeight;
+            }
         }
     }
 
@@ -3132,7 +3175,10 @@ internal sealed partial class Win32Window : IDisposable
             string.Empty,
         };
 
-        foreach (var part in UiShortcuts.Wrap(_confirm.Text, 44))
+        var scale = Math.Max(96, _dpi) / 96.0;
+        var maxUnits = Math.Max(8, (int)((area.Right - area.Left - 28) / Math.Max(1, UiCommandBar.UnitWidthPx * scale)));
+
+        foreach (var part in UiShortcuts.WrapByUnits(_confirm.Text, maxUnits))
         {
             lines.Add(part);
         }
@@ -3154,7 +3200,7 @@ internal sealed partial class Win32Window : IDisposable
                 lines[i],
                 i == 0 ? ColorText : ColorMuted,
                 i == 0 ? _fontBold : _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DT_LEFT | DT_SINGLELINE);
 
             y += _layout.RowHeight;
         }
@@ -3205,6 +3251,9 @@ internal sealed partial class Win32Window : IDisposable
             y += rowHeight;
         }
 
+        var overlayUnitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+        var overlayDescriptionUnits = Math.Max(8, (int)((right - left) / Math.Max(1, overlayUnitPx)));
+
         if (_lastCommand is { } command && y + rowHeight <= limit)
         {
             DrawTextBlock(
@@ -3216,7 +3265,7 @@ internal sealed partial class Win32Window : IDisposable
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += rowHeight;
 
-            foreach (var line in UiShortcuts.Wrap(command.Description, 46))
+            foreach (var line in UiShortcuts.WrapByUnits(command.Description, overlayDescriptionUnits))
             {
                 if (y + rowHeight > limit)
                 {
@@ -3229,7 +3278,7 @@ internal sealed partial class Win32Window : IDisposable
                     line,
                     ColorMuted,
                     _fontUi,
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    DT_LEFT | DT_SINGLELINE);
                 y += rowHeight;
             }
         }
@@ -3288,7 +3337,12 @@ internal sealed partial class Win32Window : IDisposable
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += rowHeight;
 
-        var keyWidth = Math.Min(110, Math.Max(56, width * 34 / 100));
+        var unitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+        var maxKeyUnits = shortcuts.Count == 0 ? 4 : shortcuts.Max(s => UiShortcuts.EstimateUnits(s.Key));
+        var keyWidth = Math.Min(
+            Math.Max(56, (int)Math.Round(maxKeyUnits * Math.Max(1, unitPx)) + 6),
+            Math.Max(32, width - 56));
+        var descriptionUnits = Math.Max(4, (int)((width - keyWidth) / Math.Max(1, unitPx)));
 
         foreach (var shortcut in shortcuts)
         {
@@ -3305,15 +3359,23 @@ internal sealed partial class Win32Window : IDisposable
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-            DrawTextBlock(
-                dc,
-                new Rect { Left = left + keyWidth, Top = y, Right = right, Bottom = y + rowHeight },
-                shortcut.Description,
-                ColorMuted,
-                _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            foreach (var line in UiShortcuts.WrapByUnits(shortcut.Description, descriptionUnits))
+            {
+                if (y + rowHeight > limit)
+                {
+                    break;
+                }
 
-            y += rowHeight;
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = left + keyWidth, Top = y, Right = right, Bottom = y + rowHeight },
+                    line,
+                    ColorMuted,
+                    _fontUi,
+                    DT_LEFT | DT_SINGLELINE);
+
+                y += rowHeight;
+            }
         }
     }
 
@@ -3331,6 +3393,75 @@ internal sealed partial class Win32Window : IDisposable
             danger ? ColorDanger : primary ? ColorAccentText : ColorText,
             _fontUi,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// <summary>读取剪贴板里的单行文本（只给输入框 Ctrl+V 用；失败返回 null）。</summary>
+    private string? TryReadClipboardText()
+    {
+        const uint UnicodeText = 13;
+
+        if (!IsClipboardFormatAvailable(UnicodeText) || !OpenClipboard(_windowHandle))
+        {
+            return null;
+        }
+
+        try
+        {
+            var handle = GetClipboardData(UnicodeText);
+
+            if (handle == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var pointer = GlobalLock(handle);
+
+            if (pointer == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                var bytes = (long)GlobalSize(handle);
+
+                if (bytes <= 0)
+                {
+                    return null;
+                }
+
+                var chars = (int)Math.Min(bytes / 2, 1_000_000);
+                var text = Marshal.PtrToStringUni(pointer, chars);
+
+                if (text is null)
+                {
+                    return null;
+                }
+
+                var nul = text.IndexOf('\0');
+                return nul >= 0 ? text[..nul] : text;
+            }
+            finally
+            {
+                GlobalUnlock(handle);
+            }
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    /// <summary>文件双列滚动：只滚当前页视图，不改变选中行。</summary>
+    private void ScrollFileRows(int value, bool absolute)
+    {
+        var rows = VisibleFileRows().Count;
+        var visible = Math.Max(1, _pairLayout.VisibleRows);
+        var max = Math.Max(0, rows - visible);
+
+        _fileScrollTop = absolute
+            ? Math.Clamp(value, 0, max)
+            : Math.Clamp(_fileScrollTop + value, 0, max);
     }
 
     // ------------------------------------------------------------------ 布局辅助
@@ -3772,4 +3903,38 @@ internal sealed partial class Win32Window : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW", ExactSpelling = true)]
     private static extern int MessageBox(IntPtr hwnd, string text, string caption, uint type);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "PostMessageW", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", EntryPoint = "ShowScrollBar", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowScrollBar(IntPtr hwnd, int bar, [MarshalAs(UnmanagedType.Bool)] bool show);
+
+    // 文本输入框 Ctrl+V 粘贴（CF_UNICODETEXT = 13）。
+    [DllImport("user32.dll", EntryPoint = "IsClipboardFormatAvailable", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll", EntryPoint = "OpenClipboard", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(IntPtr newOwner);
+
+    [DllImport("user32.dll", EntryPoint = "CloseClipboard", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", EntryPoint = "GetClipboardData", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr GetClipboardData(uint format);
+
+    [DllImport("kernel32.dll", EntryPoint = "GlobalLock", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr handle);
+
+    [DllImport("kernel32.dll", EntryPoint = "GlobalUnlock", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(IntPtr handle);
+
+    [DllImport("kernel32.dll", EntryPoint = "GlobalSize", ExactSpelling = true, SetLastError = true)]
+    private static extern UIntPtr GlobalSize(IntPtr handle);
 }

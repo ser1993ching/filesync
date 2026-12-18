@@ -110,6 +110,82 @@ public sealed class UiTextInput
         Cursor++;
     }
 
+    /// <summary>整段插入文本（剪贴板粘贴）：过滤控制字符，沿用全选替换语义。</summary>
+    public void Insert(string text)
+    {
+        if (!Active || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        // 粘贴是用户的明确输入，不应被「触发打开输入框的按键」吞掉首字符。
+        _pendingSwallow = null;
+
+        if (_selectAll)
+        {
+            _selectAll = false;
+            _buffer.Clear();
+            Cursor = 0;
+        }
+
+        foreach (var ch in text)
+        {
+            if (char.IsControl(ch))
+            {
+                continue;
+            }
+
+            _buffer.Insert(Math.Clamp(Cursor, 0, _buffer.Length), ch);
+            Cursor++;
+        }
+    }
+
+    /// <summary>删掉光标后一个字符（Delete）。</summary>
+    public void DeleteForward()
+    {
+        if (!Active)
+        {
+            return;
+        }
+
+        if (_selectAll)
+        {
+            _selectAll = false;
+            _buffer.Clear();
+            Cursor = 0;
+            return;
+        }
+
+        if (Cursor >= 0 && Cursor < _buffer.Length)
+        {
+            _buffer.Remove(Cursor, 1);
+        }
+    }
+
+    /// <summary>光标移到行首（Home）。</summary>
+    public void Home()
+    {
+        if (!Active)
+        {
+            return;
+        }
+
+        _selectAll = false;
+        Cursor = 0;
+    }
+
+    /// <summary>光标移到行尾（End）。</summary>
+    public void End()
+    {
+        if (!Active)
+        {
+            return;
+        }
+
+        _selectAll = false;
+        Cursor = _buffer.Length;
+    }
+
     /// <summary>删掉光标前一个字符。</summary>
     public void Backspace()
     {

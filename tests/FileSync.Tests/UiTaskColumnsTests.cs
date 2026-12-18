@@ -225,6 +225,35 @@ public sealed class UiTaskColumnsTests
         AssertColumnsDoNotOverlap(columns, layout.DetailWidth);
     }
 
+    /// <summary>
+    /// 列坐标必须平移到明细区：绘制和点击都用同一套客户区坐标。
+    ///
+    /// 回归真机事故（WORKLOG §92）：<see cref="UiTaskColumns.Compute"/> 返回相对列表区的坐标，
+    /// 绘制时却直接当客户区坐标用 —— 表格画到左侧概要栏上、点可见行选不中。
+    /// </summary>
+    [Theory]
+    [InlineData(1100, 720, 96)]
+    [InlineData(1100, 720, 144)]
+    [InlineData(820, 640, 96)]
+    public void 列坐标平移到明细区后不越界也不压住概要栏(int width, int height, int dpi)
+    {
+        var layout = UiLayout.Compute(width, height, dpi);
+        var percent = (int)Math.Round(Math.Max(96, dpi) * 100 / 96.0);
+        var columns = UiTaskColumns.Compute(layout.DetailWidth, percent).Shift(layout.DetailLeft);
+
+        Assert.NotEmpty(columns.Specs);
+        var scaledPadding = (int)Math.Round(UiTaskColumns.PaddingPx * (Math.Max(96, dpi) / 96.0));
+        Assert.Equal(layout.DetailLeft + scaledPadding, columns.Specs[0].Left);
+
+        foreach (var spec in columns.Specs)
+        {
+            Assert.True(spec.Left >= layout.DetailLeft, $"{spec.Column} 压到概要栏上（Left={spec.Left}）");
+            Assert.True(
+                spec.Right <= layout.DetailLeft + layout.DetailWidth,
+                $"{spec.Column} 越出明细区（Right={spec.Right}）");
+        }
+    }
+
     // ------------------------------------------------------------------ 状态色点
 
     /// <summary>

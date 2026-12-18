@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 
 using FileSync.Abstractions.Ipc;
 
@@ -49,11 +50,27 @@ internal sealed partial class Win32Window
     /// <summary>详细配置抽屉是否展开。</summary>
     private bool _drawerOpen;
 
+    // 预览异步加载：版本号丢弃过期回调；后台任务由 CTS 取消（离开画面 / F5 / 关窗）。
+    private int _filePairVersion;
+    private CancellationTokenSource? _filePairCts;
+    private int _filePageVersion;
+    private bool _filePageLoading;
+    private bool _filePreviewFailed;
+    private string? _filePreviewError;
+    private string? _fileProgressText;
+
+    private enum FilePageSelect
+    {
+        Keep = 0,
+        First,
+        Last,
+    }
+
     /// <summary>
     /// 打开某任务的文件双列画面（从任务列表按 Enter）。
     ///
-    /// ★ 这里**不**阻塞等预览算完：预览是异步的，卡在 UI 线程上等会让窗口假死。
-    /// 先切画面、把状态显示成「正在分析…」，然后由焦点/刷新去取结果。
+    /// ★ 这里**不**阻塞等预览算完：切换画面立即完成，预览在后台发起并轮询进度，
+    /// 算完后用 <c>PostMessage</c> 回到 UI 线程刷新（不用定时器）。
     /// </summary>
     private void OpenFilePair(TaskSummary task)
     {
@@ -73,27 +90,255 @@ internal sealed partial class Win32Window
         _fileSelected = -1;
         _previewRunId = null;
         _files = FilePage.Unavailable("正在分析差异…");
+        _fileNotice = null;
+        _filePreviewFailed = false;
+        _filePreviewError = null;
+        _fileProgressText = "正在分析差异…";
+        _filePageLoading = false;
         _drawerOpen = false;
 
-        // 先把布局算成当前窗口尺寸：ReloadFiles 要按可见行数取页，
-        // 而这个字段平时只在绘制时更新 —— 不清一次会用上一个窗口的尺寸。
+        // 先把布局算成当前窗口尺寸：后台取页要按可见行数取。
         _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
 
         _screen = UiScreen.FilePair;
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
 
-        // 发起预览（只读）。失败原因直接显示在底栏。
-        var (runId, error) = HostPreview.Start(task.TaskId, _pipeName);
-        _previewRunId = runId;
-        _fileNotice = error;
+        StartFilePreview(task.TaskId);
+    }
 
-        // 立刻尝试取一页：预览是异步的，这一下通常还取不到（Host 会回「尚未完成」），
-        // 但取到了用户就不用等 —— 小任务往往瞬间就算完了。
-        // ★ 没这一行画面就永远停在「正在分析差异…」：工作框架画出来了、数据是空的。
-        if (runId is not null)
+    /// <summary>取消当前文件双列的后台预览 / 取页任务，并让它们的回调失效。</summary>
+    private void CancelFilePairWork()
+    {
+        _filePairVersion++;
+        _filePageVersion++;
+        _filePageLoading = false;
+
+        _filePairCts?.Cancel();
+        _filePairCts?.Dispose();
+        _filePairCts = null;
+    }
+
+    /// <summary>发起一次只读预览，并在后台轮询进度；完成后取第一页。</summary>
+    private void StartFilePreview(string taskId)
+    {
+        CancelFilePairWork();
+
+        var version = _filePairVersion;
+        var cts = new CancellationTokenSource();
+        _filePairCts = cts;
+        var token = cts.Token;
+        var pipeName = _pipeName;
+        var hwnd = _windowHandle;
+        var limit = Math.Clamp(_pairLayout.VisibleRows, 1, 100);
+
+        _ = Task.Run(() => RunFilePreviewWorker(version, taskId, pipeName, hwnd, limit, token));
+    }
+
+    private void RunFilePreviewWorker(
+        int version,
+        string taskId,
+        string? pipeName,
+        IntPtr hwnd,
+        int limit,
+        CancellationToken token)
+    {
+        try
         {
-            ReloadFiles(0);
+            var (runId, startError) = HostPreview.Start(taskId, pipeName);
+
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (runId is null)
+            {
+                PostToUi(hwnd, () => ApplyFilePreviewFailure(version, startError ?? "Host 拒绝了预览请求。"));
+                return;
+            }
+
+            PostToUi(hwnd, () => ApplyFilePreviewRunId(version, runId));
+
+            while (!token.IsCancellationRequested)
+            {
+                var progress = SafeSend<GetRunProgressResponse>(
+                    new GetRunProgressRequest { RunId = runId },
+                    pipeName);
+
+                if (progress.Error is not null || progress.Response?.Progress is null)
+                {
+                    PostToUi(hwnd, () => ApplyFilePreviewFailure(
+                        version,
+                        progress.Error ?? "Host 没有返回预览进度。"));
+
+                    return;
+                }
+
+                var snapshot = progress.Response.Progress;
+
+                if (snapshot.Finished)
+                {
+                    if (snapshot.Phase == IpcRunPhase.Failed || snapshot.Error is not null)
+                    {
+                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, snapshot.Error ?? "预览失败。"));
+                        return;
+                    }
+
+                    if (snapshot.Phase == IpcRunPhase.Cancelled)
+                    {
+                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, "预览已取消。"));
+                        return;
+                    }
+
+                    var page = SafeLoadFilePage(runId, pipeName, 0, limit);
+                    PostToUi(hwnd, () => ApplyFilePreviewPage(version, page));
+                    return;
+                }
+
+                var text = snapshot.Phase switch
+                {
+                    IpcRunPhase.Queued => "预览排队中…",
+                    IpcRunPhase.Starting => "正在准备预览…",
+                    IpcRunPhase.Scanning => "正在扫描两侧目录…",
+                    IpcRunPhase.Planning => "正在生成差异列表…",
+                    _ => "正在分析差异…",
+                };
+
+                PostToUi(hwnd, () => ApplyFileProgress(version, text));
+
+                if (token.WaitHandle.WaitOne(250))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            PostToUi(hwnd, () => ApplyFilePreviewFailure(version, $"预览失败：{ex.Message}"));
+        }
+    }
+
+    private void ApplyFilePreviewRunId(int version, string runId)
+    {
+        if (version != _filePairVersion || _screen != UiScreen.FilePair)
+        {
+            return;
         }
 
+        _previewRunId = runId;
+    }
+
+    private void ApplyFileProgress(int version, string text)
+    {
+        if (version != _filePairVersion || _screen != UiScreen.FilePair)
+        {
+            return;
+        }
+
+        _fileProgressText = text;
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
+    }
+
+    private void ApplyFilePreviewFailure(int version, string error)
+    {
+        if (version != _filePairVersion || _screen != UiScreen.FilePair)
+        {
+            return;
+        }
+
+        _filePreviewFailed = true;
+        _filePreviewError = error;
+        _fileProgressText = null;
+        _fileNotice = null;
+        _files = FilePage.Unavailable(error);
+        _filePageLoading = false;
+        UpdateScrollBar();
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
+    }
+
+    private void ApplyFilePreviewPage(int version, FilePage page)
+    {
+        if (version != _filePairVersion || _screen != UiScreen.FilePair)
+        {
+            return;
+        }
+
+        _filePreviewFailed = false;
+        _filePreviewError = null;
+        _fileProgressText = null;
+        _fileNotice = null;
+        ApplyFilePage(page, FilePageSelect.First);
+    }
+
+    /// <summary>请求预览的某一页（后台线程取，回来后应用到 UI）。</summary>
+    private void RequestFilePage(int offset, FilePageSelect select)
+    {
+        if (_previewRunId is null || _filePageLoading)
+        {
+            return;
+        }
+
+        var version = ++_filePageVersion;
+        var runId = _previewRunId;
+        var pipeName = _pipeName;
+        var hwnd = _windowHandle;
+        var limit = Math.Clamp(_pairLayout.VisibleRows, 1, 100);
+        var safeOffset = Math.Max(0, offset);
+        _filePageLoading = true;
+
+        _ = Task.Run(() =>
+        {
+            var page = SafeLoadFilePage(runId, pipeName, safeOffset, limit);
+            PostToUi(hwnd, () =>
+            {
+                if (version != _filePageVersion || _screen != UiScreen.FilePair)
+                {
+                    return;
+                }
+
+                _filePageLoading = false;
+                ApplyFilePage(page, select);
+            });
+        });
+    }
+
+    private void ApplyFilePage(FilePage page, FilePageSelect select)
+    {
+        if (!page.Available)
+        {
+            if (_files.Available)
+            {
+                // 翻页失败不要清空已显示的数据，只在底栏提示。
+                _fileNotice = page.Problem ?? "读取预览差异失败。";
+            }
+            else
+            {
+                _files = page;
+            }
+
+            UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
+            return;
+        }
+
+        _files = page;
+        _fileNotice = null;
+        _filePreviewFailed = false;
+        _filePreviewError = null;
+        _fileProgressText = null;
+        _fileScrollTop = 0;
+
+        var rows = VisibleFileRows();
+
+        _fileSelected = select switch
+        {
+            FilePageSelect.Last => rows.Count - 1,
+            FilePageSelect.First => rows.Count > 0 ? 0 : -1,
+            _ => rows.Count == 0 ? -1 : Math.Clamp(_fileSelected, 0, rows.Count - 1),
+        };
+
+        EnsureFileSelectionVisible();
+        UpdateScrollBar();
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
     }
 
@@ -108,38 +353,6 @@ internal sealed partial class Win32Window
 
     /// <summary>一次性提示（预览发起失败等）。</summary>
     private string? _fileNotice;
-
-    /// <summary>
-    /// 刷新当前页文件差异。
-    ///
-    /// 预览是异步的：第一次调用通常还取不到（Host 回「尚未完成」），
-    /// 所以这里**把「还没算完」当成正常状态**，不往底栏刷红字 ——
-    /// 否则用户一进画面就看到一条红色「错误」，而其实只是还在算。
-    /// </summary>
-    private void ReloadFiles(int offset = -1)
-    {
-        // 布局是唯一权威：按当前可见行数取页，不多拿一行。
-        // （第一版在这里又重算了一遍 UIFilePairLayout，用拼出来的宽高去算，
-        //   结果 Limit 被算成一个与真实窗口无关的数 —— 明明能放 27 行却只取到 2 条。
-        //   能用现成的就用现成的：重复计算几何只会制造第二个真相。）
-        var safeOffset = offset >= 0 ? offset : _fileScrollTop;
-        var limit = Math.Clamp(_pairLayout.VisibleRows, 1, 100);
-
-        var page = HostPreview.LoadPage(_previewRunId, _pipeName, safeOffset, limit);
-
-        _files = page;
-
-        if (page.Available)
-        {
-            _fileNotice = null;
-            _fileScrollTop = Math.Clamp(safeOffset, 0, Math.Max(0, page.Items.Count - 1));
-
-            if (_fileSelected >= page.Items.Count)
-            {
-                _fileSelected = page.Items.Count == 0 ? -1 : page.Items.Count - 1;
-            }
-        }
-    }
 
     /// <summary>当前页里要显示的行（已应用筛选）。</summary>
     private List<UiFilePair.Row> VisibleFileRows()
@@ -170,12 +383,6 @@ internal sealed partial class Win32Window
         DrawFilePairToolbar(dc);
         DrawFilePairHeader(dc);
         DrawFilePairRows(dc);
-
-        if (_drawerOpen)
-        {
-            DrawFileDrawer(dc);
-        }
-
         DrawFilePairActionBar(dc);
     }
 
@@ -551,8 +758,16 @@ internal sealed partial class Win32Window
 
         if (!_files.Available)
         {
-            title = "还取不到差异";
-            detail = _files.Problem ?? "正在分析…";
+            if (_filePreviewFailed)
+            {
+                title = "预览失败";
+                detail = _filePreviewError ?? _files.Problem ?? "Host 没有返回预览结果。";
+            }
+            else
+            {
+                title = "正在分析差异";
+                detail = _fileProgressText ?? "正在等待 Host 完成只读预览…";
+            }
         }
         else if (_files.TotalCount == 0)
         {
@@ -564,7 +779,7 @@ internal sealed partial class Win32Window
             // ★ 有数据但当前筛选下为空 —— 必须说清是筛选造成的，
             // 否则用户会以为「文件都不见了」。
             title = "当前筛选下没有文件";
-            detail = "清空筛选条件试试。";
+            detail = "清空筛选条件，或翻页查看其它页（筛选只作用于当前页）。";
         }
 
         var centerY = area.Top + ((area.Bottom - area.Top) / 2) - _pairLayout.RowHeight;
@@ -591,7 +806,7 @@ internal sealed partial class Win32Window
             Left = left,
             Top = _pairLayout.ToolbarTop + _pairLayout.ToolbarHeight,
             Right = right,
-            Bottom = _pairLayout.ActionBarTop,
+            Bottom = _layout.ActionBarTop,
         };
 
         if (area.Right <= area.Left || area.Bottom <= area.Top)
@@ -666,14 +881,33 @@ internal sealed partial class Win32Window
     /// <summary>底栏：状态 + 快捷键。</summary>
     private void DrawFilePairActionBar(IntPtr dc)
     {
-        var message = _fileSearchActive
-            ? $"筛选：{_fileSearchBuffer}▏"
-            : _fileNotice
-                ?? (_files.Available ? _files.RangeText : _files.Problem);
+        string message;
 
-        DrawActionBar(
-            dc,
-            message);
+        if (_fileSearchActive)
+        {
+            message = $"筛选：{_fileSearchBuffer}▏";
+        }
+        else if (_fileNotice is not null)
+        {
+            message = _fileNotice;
+        }
+        else if (_files.Available)
+        {
+            var filtered = VisibleFileRows().Count;
+            message = _fileFilter.IsActive
+                ? $"{_files.RangeText}（筛选后 {filtered} 项，仅当前页）"
+                : _files.RangeText;
+        }
+        else if (_filePreviewFailed)
+        {
+            message = _filePreviewError ?? _files.Problem ?? "预览失败。";
+        }
+        else
+        {
+            message = _fileProgressText ?? "正在分析差异…";
+        }
+
+        DrawActionBar(dc, message);
     }
 
     /// <summary>方向的中文标签（工具条与抽屉共用）。</summary>
@@ -696,20 +930,26 @@ internal sealed partial class Win32Window
     /// <param name="action">翻译后的动作（导航、确认、退出等）。</param>
     private void HandleFilePairKey(int virtualKey, UiAction action)
     {
-        // ★ 键盘事件顺带补一次取页。
-        //
-        // 预览是 Host 侧异步算的，UI 没有定时器（规范 §4 明令禁止），
-        // 所以「算完了没有」只能靠着用户动作去探。这里用**按键**而不是轮询：
-        // 用户在操作窗口时数据自然就到位，不操作时 CPU 仍然是 0。
-        // 取到数据后这个分支就不再发 IPC（_files.Available 为真），没有额外开销。
-        if (_previewRunId is not null && !_files.Available)
-        {
-            ReloadFiles(_fileScrollTop);
-        }
-
         // 筛选框在输入状态时独占键盘：否则输入的字母会被当成快捷键。
         if (_fileSearchActive)
         {
+            var ctrl = (GetKeyState(0x11) & 0x8000) != 0;
+
+            if (virtualKey == 0x56 && ctrl && TryReadClipboardText() is { } pasted)
+            {
+                foreach (var ch in pasted)
+                {
+                    if (ch >= 0x20 && ch != 0x7F)
+                    {
+                        _fileSearchBuffer += ch;
+                    }
+                }
+
+                UpdateScrollBar();
+                InvalidateRect(_windowHandle, IntPtr.Zero, false);
+                return;
+            }
+
             HandleFileSearchKey(virtualKey);
             return;
         }
@@ -733,15 +973,36 @@ internal sealed partial class Win32Window
                 break;
 
             case UiAction.Home:
-                _fileSelected = VisibleFileRows().Count == 0 ? -1 : 0;
-                EnsureFileSelectionVisible();
+                if (_files.Available && _files.Offset > 0)
+                {
+                    RequestFilePage(0, FilePageSelect.First);
+                }
+                else
+                {
+                    _fileSelected = VisibleFileRows().Count == 0 ? -1 : 0;
+                    EnsureFileSelectionVisible();
+                }
+
                 break;
 
             case UiAction.End:
                 {
-                    var count = VisibleFileRows().Count;
-                    _fileSelected = count == 0 ? -1 : count - 1;
-                    EnsureFileSelectionVisible();
+                    var limit = Math.Max(1, _files.Limit);
+                    var lastOffset = _files.Available
+                        ? Math.Max(0, ((Math.Max(1, _files.TotalCount) - 1) / limit) * limit)
+                        : 0;
+
+                    if (_files.Available && _files.Offset != lastOffset)
+                    {
+                        RequestFilePage(lastOffset, FilePageSelect.Last);
+                    }
+                    else
+                    {
+                        var count = VisibleFileRows().Count;
+                        _fileSelected = count == 0 ? -1 : count - 1;
+                        EnsureFileSelectionVisible();
+                    }
+
                     break;
                 }
 
@@ -754,12 +1015,15 @@ internal sealed partial class Win32Window
             case UiAction.Refresh:
                 if (_filesTaskId is not null)
                 {
-                    var (runId, error) = HostPreview.Start(_filesTaskId, _pipeName);
-                    _previewRunId = runId;
-                    _fileNotice = error;
+                    _previewRunId = null;
+                    _fileNotice = null;
+                    _filePreviewFailed = false;
+                    _filePreviewError = null;
+                    _fileProgressText = "正在重新分析差异…";
                     _fileScrollTop = 0;
                     _fileSelected = -1;
                     _files = FilePage.Unavailable("正在重新分析差异…");
+                    StartFilePreview(_filesTaskId);
                 }
 
                 break;
@@ -772,8 +1036,9 @@ internal sealed partial class Win32Window
                     break;
                 }
 
+                CancelFilePairWork();
                 _screen = UiScreen.TaskList;
-                ReloadPage(_selection.PageOffset);
+                RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 break;
 
             case UiAction.Help:
@@ -873,27 +1138,84 @@ internal sealed partial class Win32Window
         _fileSelected = -1;
     }
 
-    /// <summary>上下移动选中行（在**可见行**范围内，不是原始页内下标）。</summary>
+    /// <summary>
+    /// 上下移动选中行（在**当前页筛选后的可见行**范围内；越过页边界时向 Host 取下一页）。
+    /// </summary>
     private void MoveFileSelection(int delta)
     {
+        if (delta == 0 || !_files.Available)
+        {
+            return;
+        }
+
         var count = VisibleFileRows().Count;
 
         if (count == 0)
         {
-            _fileSelected = -1;
+            if (delta > 0 && HasNextFilePage())
+            {
+                RequestFilePage(NextFileOffset(), FilePageSelect.First);
+            }
+            else if (delta < 0 && HasPrevFilePage())
+            {
+                RequestFilePage(PrevFileOffset(), FilePageSelect.Last);
+            }
+
             return;
         }
 
         if (_fileSelected < 0)
         {
+            if (delta < 0 && HasPrevFilePage())
+            {
+                RequestFilePage(PrevFileOffset(), FilePageSelect.Last);
+                return;
+            }
+
             _fileSelected = delta < 0 ? count - 1 : 0;
         }
         else
         {
-            _fileSelected = Math.Clamp(_fileSelected + delta, 0, count - 1);
+            var next = _fileSelected + delta;
+
+            if (next < 0)
+            {
+                if (HasPrevFilePage())
+                {
+                    RequestFilePage(PrevFileOffset(), FilePageSelect.Last);
+                    return;
+                }
+
+                next = 0;
+            }
+            else if (next >= count)
+            {
+                if (HasNextFilePage())
+                {
+                    RequestFilePage(NextFileOffset(), FilePageSelect.First);
+                    return;
+                }
+
+                next = count - 1;
+            }
+
+            _fileSelected = next;
         }
 
         EnsureFileSelectionVisible();
+    }
+
+    private bool HasNextFilePage() =>
+        _files.Available && _files.Offset + _files.Items.Count < _files.TotalCount;
+
+    private bool HasPrevFilePage() => _files.Available && _files.Offset > 0;
+
+    private int NextFileOffset() => _files.Offset + Math.Max(1, _files.Items.Count);
+
+    private int PrevFileOffset()
+    {
+        var pageSize = Math.Max(1, _files.Limit);
+        return Math.Max(0, _files.Offset - pageSize);
     }
 
     /// <summary>让选中行保持在可见范围内（虚拟滚动：滚动位置是页内下标）。</summary>

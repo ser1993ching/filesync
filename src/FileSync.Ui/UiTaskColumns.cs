@@ -27,10 +27,10 @@ public enum UiTaskColumn
     Scanned,
 }
 
-/// <summary>一列在屏幕上的位置。</summary>
+/// <summary>一列在列表区里的位置（相对列表区左边界）。</summary>
 /// <param name="Column">列种类。</param>
-/// <param name="Left">列左边界（客户区坐标）。</param>
-/// <param name="Right">列右边界（客户区坐标）。</param>
+/// <param name="Left">列左边界（相对列表区左边界；绘制时先 <see cref="UiTaskColumns.Shift"/> 到客户区坐标）。</param>
+/// <param name="Right">列右边界（相对列表区左边界）。</param>
 /// <param name="RightAligned">内容是否右对齐（数字列右对齐才好扫读）。</param>
 public readonly record struct UiTaskColumnSpec(
     UiTaskColumn Column,
@@ -207,6 +207,33 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         }
 
         return new UiTaskColumns(specs);
+    }
+
+    /// <summary>
+    /// 把整套列坐标平移到客户区（加上列表区左边界）。
+    ///
+    /// ★ <see cref="Compute"/> 返回的是**相对列表区**的坐标：绘制与点击必须用同一个原点。
+    /// 真机事故（WORKLOG §92）：绘制表头/行时直接用了相对坐标，而点击命中和选中底色
+    /// 用的是 <c>DetailArea.Left</c> —— 表格画到左侧概要栏上、点可见行选不中。
+    /// 所有绘制路径都必须先调本方法，再使用返回的 <see cref="UiTaskColumnSpec.Left"/>。
+    /// </summary>
+    /// <param name="deltaX">列表区左边界的客户区 x 坐标。</param>
+    /// <returns>平移后的列布局。</returns>
+    public UiTaskColumns Shift(int deltaX)
+    {
+        if (deltaX == 0)
+        {
+            return this;
+        }
+
+        var shifted = new List<UiTaskColumnSpec>(Specs.Count);
+
+        foreach (var spec in Specs)
+        {
+            shifted.Add(spec with { Left = spec.Left + deltaX, Right = spec.Right + deltaX });
+        }
+
+        return new UiTaskColumns(shifted);
     }
 
     /// <summary>取某一列的规格；该列不存在（被丢弃）时返回 null。</summary>

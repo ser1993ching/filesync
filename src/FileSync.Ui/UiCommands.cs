@@ -412,8 +412,10 @@ public static class UiShortcuts
     };
 
     /// <summary>
-    /// 按列数把说明切成多行（纯函数，右侧说明板块与帮助浮层共用，
-    /// 免得两个地方对同一段说明换行位置不一致）。
+    /// 按列数把说明切成多行（纯函数）。
+    ///
+    /// 优先在标点 / 空格后断行，并避免下一行以句号、右括号等收尾标点开头 ——
+    /// 老实现按固定字符数硬切，真机上出现「。单独一行」「把「保存」拆成两行」。
     /// </summary>
     /// <param name="text">说明文本。</param>
     /// <param name="columns">每行最多几个字符（至少 4）。</param>
@@ -421,16 +423,120 @@ public static class UiShortcuts
     {
         ArgumentNullException.ThrowIfNull(text);
 
-        var size = Math.Max(4, columns);
-
-        for (var i = 0; i < text.Length; i += size)
+        if (text.Length == 0)
         {
-            yield return text.Substring(i, Math.Min(size, text.Length - i));
+            yield break;
+        }
+
+        var size = Math.Max(4, columns);
+        var start = 0;
+
+        while (start < text.Length)
+        {
+            var end = Math.Min(text.Length, start + size);
+
+            if (end < text.Length)
+            {
+                if (IsClosingPunctuation(text[end]) && end - start > 1)
+                {
+                    // 避免把收尾标点甩到下一行行首：把上一行最后一个字一起带下去。
+                    end--;
+                }
+                else
+                {
+                    // 在最后一段里找最近的标点 / 空格断点。
+                    var breakAt = -1;
+
+                    for (var i = end; i > start + 1; i--)
+                    {
+                        if (IsBreakAfter(text[i - 1]))
+                        {
+                            breakAt = i;
+                            break;
+                        }
+                    }
+
+                    if (breakAt > start)
+                    {
+                        end = breakAt;
+                    }
+                }
+            }
+
+            yield return text.Substring(start, end - start);
+            start = end;
         }
     }
 
     /// <summary>
-    /// 文字宽度估算：全角 / CJK 记 2 个单位，其余记 1 个单位。
+    /// 按**显示宽度单位**把说明切成多行（纯函数）。
+    ///
+    /// 中文字符占 2 个单位、ASCII 占 1 个单位；与 <see cref="EstimateUnits"/> 同一口径。
+    /// 确认框 / 右侧说明板按实际像素宽度换算成单位后调用，避免固定字符数在
+    /// 中英混排时算得过宽导致 <c>DT_END_ELLIPSIS</c> 把句子截断。
+    /// </summary>
+    /// <param name="text">说明文本。</param>
+    /// <param name="maxUnits">每行最多多少个宽度单位（至少 4）。</param>
+    public static IEnumerable<string> WrapByUnits(string text, int maxUnits)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
+        if (text.Length == 0)
+        {
+            yield break;
+        }
+
+        var limit = Math.Max(4, maxUnits);
+        var start = 0;
+
+        while (start < text.Length)
+        {
+            var units = 0;
+            var end = start;
+            var lastBreak = -1;
+
+            while (end < text.Length)
+            {
+                var next = UnitOf(text[end]);
+
+                if (units + next > limit)
+                {
+                    break;
+                }
+
+                units += next;
+                end++;
+
+                if (IsBreakAfter(text[end - 1]))
+                {
+                    lastBreak = end;
+                }
+            }
+
+            if (end == start)
+            {
+                // 单个字符就超过上限（理论上不会发生，limit ≥ 4）：至少前进一个字符。
+                end++;
+            }
+            else if (end < text.Length)
+            {
+                if (IsClosingPunctuation(text[end]) && end - start > 1)
+                {
+                    end--;
+                }
+                else if (lastBreak > start + 1)
+                {
+                    end = lastBreak;
+                }
+            }
+
+            yield return text.Substring(start, end - start);
+            start = end;
+        }
+    }
+
+    /// <summary>
+    /// 文字宽度估算：全角 / CJK / 箭头记 2 个单位，其余记 1 个单位。
     /// 只用于按钮宽度估算（绘制时仍用 <c>DT_END_ELLIPSIS</c> 兜底）。
     /// </summary>
     /// <param name="text">文本。</param>
@@ -442,11 +548,21 @@ public static class UiShortcuts
 
         foreach (var ch in text)
         {
-            units += ch >= 0x2E80 ? 2 : 1;
+            units += UnitOf(ch);
         }
 
         return units;
     }
+
+    private static int UnitOf(char ch) =>
+        ch >= 0x2E80 || (ch >= 0x2190 && ch <= 0x21FF) ? 2 : 1;
+
+    private static bool IsBreakAfter(char ch) =>
+        ch is ' ' or '-' or '/' or '，' or '。' or '；' or '：' or '、' or '！' or '？' or ',' or ';' or ':' or '!' or '?' or ')' or ']' or '}';
+
+    private static bool IsClosingPunctuation(char ch) =>
+        ch is '，' or '。' or '；' or '：' or '、' or '！' or '？' or '）' or '」' or '』' or '】' or '》' or '”' or '’'
+            or ',' or '.' or ';' or ':' or '!' or '?' or ')' or ']' or '}';
 }
 
 /// <summary>
@@ -460,7 +576,7 @@ public static class UiOverlays
     public const int ConfirmMaxWidthPx = 520;
 
     /// <summary>确认浮层的最大高（DPI 96）。</summary>
-    public const int ConfirmMaxHeightPx = 180;
+    public const int ConfirmMaxHeightPx = 240;
 
     /// <summary>输入浮层的最大宽（DPI 96）。</summary>
     public const int InputMaxWidthPx = 560;
@@ -477,7 +593,7 @@ public static class UiOverlays
     public const int HelpMaxWidthPx = 760;
 
     /// <summary>帮助浮层的最大高（DPI 96）：标题 + 当前操作 + 两列快捷键目录。</summary>
-    public const int HelpMaxHeightPx = 440;
+    public const int HelpMaxHeightPx = 480;
 
     /// <summary>确认层矩形（居中偏上）。</summary>
     /// <param name="clientWidth">客户区宽。</param>

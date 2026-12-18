@@ -38,6 +38,14 @@ public static class HostBridge
     /// <summary>连不上时的默认超时（毫秒）。UI 不能卡在这里让窗口不响应。</summary>
     public const int DefaultConnectTimeoutMs = 3000;
 
+    /// <summary>
+    /// 连上后等待应答的默认超时（毫秒）。
+    ///
+    /// 命名管道没有可用的 <c>ReadTimeout</c>，Host 若接受连接后卡住不回复，
+    /// 老实现会无限阻塞 UI 线程；这里用有界等待兜底。
+    /// </summary>
+    public const int DefaultReadTimeoutMs = 3000;
+
     /// <summary>协议序列化选项：与 Host 的 <c>IpcProtocol.Options</c> 保持同一套习惯。</summary>
     public static readonly JsonSerializerOptions Json = new()
     {
@@ -113,25 +121,20 @@ public static class HostBridge
     /// <returns>给人看的失败说明。</returns>
     private static string DescribeConnectFailure(string name, string? requested, Exception ex)
     {
-        var lines = new List<string>(3)
-        {
-            $"连不上 Host（管道 {name}）：{ex.Message}",
-        };
+        // 连接超时底层是英文 "The operation has timed out."；翻译成能直接指导操作的一句话，
+        // 同时压成单行（底栏 / 列表区都只有一行高度，三句长文案会被省略号截掉解决步骤）。
+        var reason = ex is TimeoutException
+            ? "连接超时（Host 未启动或管道名不一致）"
+            : ex.Message;
 
         if (string.IsNullOrWhiteSpace(requested))
         {
-            // 用的是默认名：最常见的原因是 Host 根本没起，或者起在了别的名字上。
-            lines.Add("先确认 Host 在跑：FileSync.Host.exe ipc serve（不加 --pipe 就是这个名字）。");
-            lines.Add($"如果 Host 用了 --pipe，UI 也要加同一个：FileSync.Ui.exe --pipe <名>。");
-        }
-        else
-        {
-            lines.Add($"UI 显式指定了 --pipe {requested}，Host 必须用**完全一样**的名字："
-                + $"FileSync.Host.exe ipc serve --pipe {requested}。");
-            lines.Add($"不加 --pipe 时两边都用默认名（{DefaultPipeName()}）。");
+            return $"连不上 Host（管道 {name}）：{reason}。先确认 Host 在跑：FileSync.Host.exe ipc serve；"
+                + "若 Host 加了 --pipe，UI 也要加同一个名字。";
         }
 
-        return string.Join(' ', lines);
+        return $"连不上 Host（管道 {name}）：{reason}。Host 必须用同一管道："
+            + $"FileSync.Host.exe ipc serve --pipe {requested}；不加 --pipe 时两边都用默认名（{DefaultPipeName()}）。";
     }
 
     /// <summary>
@@ -172,11 +175,28 @@ public static class HostBridge
 
             WriteLine(pipe, line);
 
-            var response = ReadLine(pipe);
+            // 读取放到后台任务上并做有界等待：Host 接受连接后卡住不回复时，
+            // 不能让 UI 线程无限挂起（管道不支持 ReadTimeout）。
+            var readTask = Task.Run(() => ReadLineForTimeout(pipe));
+
+            if (!readTask.Wait(DefaultReadTimeoutMs))
+            {
+                return IpcCall.Failed("与 Host 通信失败：等待应答超时（Host 可能卡住了）。");
+            }
+
+            var response = readTask.Result;
 
             return response is null
                 ? IpcCall.Failed("Host 没有应答（连接被关闭）。")
                 : IpcCall.Success(response);
+        }
+        catch (AggregateException ex) when (ex.InnerException is JsonException jsonEx)
+        {
+            return IpcCall.Failed($"与 Host 通信失败：{jsonEx.Message}");
+        }
+        catch (AggregateException ex) when (ex.InnerException is IOException or UnauthorizedAccessException)
+        {
+            return IpcCall.Failed($"与 Host 通信失败：{ex.InnerException.Message}");
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -254,6 +274,18 @@ public static class HostBridge
             Offset = response.Page.Offset,
             Limit = response.Page.Limit == 0 ? limit : response.Page.Limit,
         };
+    }
+
+    private static string? ReadLineForTimeout(Stream stream)
+    {
+        try
+        {
+            return ReadLine(stream);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or IOException)
+        {
+            return null;
+        }
     }
 
     /// <summary>写一行（补换行 + 立即冲刷，Host 按行读）。</summary>
@@ -365,7 +397,16 @@ public static class HostPreview
             return (null, call.Error ?? "Host 没有应答（连接被关闭）。");
         }
 
-        var response = JsonSerializer.Deserialize<StartPreviewResponse>(call.Line, HostBridge.Json);
+        StartPreviewResponse? response;
+
+        try
+        {
+            response = JsonSerializer.Deserialize<StartPreviewResponse>(call.Line, HostBridge.Json);
+        }
+        catch (JsonException ex)
+        {
+            return (null, $"Host 应答不是合法的 JSON：{ex.Message}");
+        }
 
         if (response is null || !response.Ok)
         {
@@ -398,7 +439,16 @@ public static class HostPreview
             return FilePage.Unavailable(call.Error ?? "Host 没有应答（连接被关闭）。");
         }
 
-        var response = JsonSerializer.Deserialize<GetPreviewPageResponse>(call.Line, HostBridge.Json);
+        GetPreviewPageResponse? response;
+
+        try
+        {
+            response = JsonSerializer.Deserialize<GetPreviewPageResponse>(call.Line, HostBridge.Json);
+        }
+        catch (JsonException ex)
+        {
+            return FilePage.Unavailable($"Host 应答不是合法的 JSON：{ex.Message}");
+        }
 
         if (response is null || !response.Ok)
         {

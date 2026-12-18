@@ -162,4 +162,44 @@ public sealed class UiTextInputTests
 
         Assert.Equal("keep", input.Text);
     }
+
+    [Fact]
+    public void 输入_粘贴替换全选内容并过滤控制字符()
+    {
+        var input = new UiTextInput();
+        input.Open("1", null, selectAll: true);
+
+        input.Insert("C:\\A\r\nB");
+
+        Assert.Equal("C:\\AB", input.Text);
+        Assert.Equal(5, input.Cursor);
+    }
+
+    [Fact]
+    public void 输入_Delete删除光标后一个字符()
+    {
+        var input = new UiTextInput();
+        input.Open("abc");
+        input.Home();
+        input.DeleteForward();
+
+        Assert.Equal("bc", input.Text);
+        Assert.Equal(0, input.Cursor);
+    }
+
+    [Fact]
+    public void 输入_Home与End移动光标()
+    {
+        var input = new UiTextInput();
+        input.Open("abc");
+
+        input.Home();
+        Assert.Equal(0, input.Cursor);
+
+        input.End();
+        Assert.Equal(3, input.Cursor);
+
+        input.Append('d');
+        Assert.Equal("abcd", input.Text);
+    }
 }
