@@ -179,7 +179,7 @@ internal sealed partial class Win32Window
         DrawFilePairActionBar(dc);
     }
 
-    /// <summary>工具条：任务名 · 上次同步 · 方向 · 筛选框 · [详细]。</summary>
+    /// <summary>工具条：任务名 · 上次同步 · 类别 / 筛选 / 详细配置（后三个是可点控件）。</summary>
     private void DrawFilePairToolbar(IntPtr dc)
     {
         var area = new Rect
@@ -195,18 +195,26 @@ internal sealed partial class Win32Window
         // 底部一条分隔线（工具条与表头之间要有边界，否则两条灰带连成一片）。
         DrawPanel(dc, new Rect { Left = area.Left, Top = area.Bottom - 1, Right = area.Right, Bottom = area.Bottom }, ColorBorder);
 
+        var chips = PairChips();
+        var contentRight = UiPairToolbar.ContentRight(chips, _layout.ClientWidth, _dpi);
+
         var padding = ScaleForDpi(8);
         var textTop = area.Top + Math.Max(0, ((area.Bottom - area.Top) - _pairLayout.RowHeight) / 2);
 
         // ① 任务名（最左，优先保证可见）。
-        var titleWidth = Math.Min(ScaleForDpi(240), _layout.ClientWidth / 3);
-        DrawTextBlock(
-            dc,
-            new Rect { Left = padding, Top = textTop, Right = padding + titleWidth, Bottom = area.Bottom },
-            _filesTaskName.Length == 0 ? "(未命名任务)" : _filesTaskName,
-            ColorText,
-            _fontBold,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        var leftSpace = Math.Max(0, contentRight - padding);
+        var titleWidth = Math.Min(ScaleForDpi(240), leftSpace / 3);
+
+        if (titleWidth > 0)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = padding, Top = textTop, Right = padding + titleWidth, Bottom = area.Bottom },
+                _filesTaskName.Length == 0 ? "(未命名任务)" : _filesTaskName,
+                ColorText,
+                _fontBold,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
 
         // ② 上次同步 + 方向（用户点名要的两个字段）。
         var meta = string.Format(
@@ -216,7 +224,7 @@ internal sealed partial class Win32Window
             DirectionLabel(_filesDirection));
 
         var metaLeft = padding + titleWidth + padding;
-        var metaWidth = Math.Max(0, Math.Min(ScaleForDpi(300), _layout.ClientWidth - metaLeft - ScaleForDpi(180)));
+        var metaWidth = Math.Max(0, Math.Min(ScaleForDpi(300), contentRight - metaLeft));
 
         if (metaWidth > 0)
         {
@@ -229,18 +237,94 @@ internal sealed partial class Win32Window
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
 
-        // ③ 筛选 / 抽屉状态（右对齐；不写快捷键提示）。
-        var hint = _drawerOpen ? "详细配置：已展开" : "详细配置：已收起";
-        var hintWidth = ScaleForDpi(160);
-        var hintLeft = Math.Max(0, area.Right - hintWidth - padding);
+        // ③ 可点控件：类别 / 筛选 / 详细配置（几何与命中共用 UiPairToolbar.Place）。
+        foreach (var chip in chips)
+        {
+            var rect = ToRect(chip.Rect);
+            var active = chip.Chip switch
+            {
+                UiPairChip.Filter => _fileSearchActive || !string.IsNullOrEmpty(_fileFilter.PathContains),
+                UiPairChip.Drawer => _drawerOpen,
+                _ => _fileFilter.Category is not null
+                    && !string.Equals(_fileFilter.Category, UiFilePair.AllStates, StringComparison.Ordinal),
+            };
 
-        DrawTextBlock(
-            dc,
-            new Rect { Left = hintLeft, Top = textTop, Right = area.Right - padding, Bottom = area.Bottom },
-            hint,
-            _drawerOpen ? ColorAccentText : ColorMuted,
-            _fontUi,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            DrawPanel(dc, rect, active ? ColorAccentSoft : ColorBackground);
+            DrawFrame(dc, rect, active ? ColorAccent : ColorBorderStrong);
+            DrawTextBlock(
+                dc,
+                new Rect { Left = rect.Left + 4, Top = rect.Top, Right = rect.Right - 4, Bottom = rect.Bottom },
+                chip.Label,
+                active ? ColorAccentText : ColorText,
+                _fontUi,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+    }
+
+    /// <summary>当前工具条三个控件的落位（画和点用同一份）。</summary>
+    private IReadOnlyList<UiPairChipPlacement> PairChips() =>
+        UiPairToolbar.Place(
+            _pairLayout,
+            _layout.ClientWidth,
+            _dpi,
+            _fileFilter.Category,
+            _fileSearchActive ? _fileSearchBuffer : _fileFilter.PathContains,
+            _drawerOpen);
+
+    /// <summary>文件双列画面的鼠标点击：工具条控件 → 抽屉盖层 → 双列行。</summary>
+    private void HandleFilePairClick(int x, int y)
+    {
+        _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+
+        if (UiPairToolbar.Hit(PairChips(), x, y) is { } chip)
+        {
+            switch (chip)
+            {
+                case UiPairChip.Drawer:
+                    Dispatch(0, UiAction.FocusNext);
+                    break;
+
+                case UiPairChip.Filter:
+                    Dispatch(0, UiAction.EditFilter);
+                    break;
+
+                case UiPairChip.Category:
+                    Dispatch(0, UiAction.CategoryNext);
+                    break;
+            }
+
+            return;
+        }
+
+        // 抽屉是覆盖层：点抽屉不能穿过去选中背后的行。
+        if (_drawerOpen && UiPairHits.InDrawer(_pairLayout, _layout.ClientWidth, _layout.ActionBarTop, x, y))
+        {
+            return;
+        }
+
+        var row = UiPairHits.RowAt(
+            _pairLayout,
+            _layout.ClientWidth,
+            _layout.ActionBarTop,
+            _fileScrollTop,
+            VisibleFileRows().Count,
+            x,
+            y);
+
+        if (row < 0)
+        {
+            return;
+        }
+
+        // 点行之前先把筛选输入态收掉（点走即生效，与回车一致）。
+        if (_fileSearchActive)
+        {
+            _fileFilter.PathContains = _fileSearchBuffer;
+            _fileSearchActive = false;
+        }
+
+        _fileSelected = row;
+        EnsureFileSelectionVisible();
     }
 
     /// <summary>双列表头：A 侧 / → / B 侧。</summary>
@@ -710,20 +794,14 @@ internal sealed partial class Win32Window
                 CycleFileCategory(1);
                 break;
 
-            default:
-                // 字母键不作为页面快捷键（避免误触）；筛选靠 F 键进入输入态。
-                switch (virtualKey)
-                {
-                    case UiKeyMap.VkF:
-                        _fileSearchActive = true;
-                        _fileSearchBuffer = _fileFilter.PathContains;
-                        break;
-
-                    default:
-                        return;
-                }
-
+            case UiAction.EditFilter:
+                _fileSearchActive = true;
+                _fileSearchBuffer = _fileFilter.PathContains;
                 break;
+
+            default:
+                // 其它键不作为页面快捷键（避免误触）。
+                return;
         }
 
         UpdateScrollBar();

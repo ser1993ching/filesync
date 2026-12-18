@@ -141,6 +141,7 @@ public static class UiCommandBar
             new(UiAction.ToggleHideExcluded, state.HideExcluded ? "显示已排除" : "隐藏已排除", "切换是否隐藏被排除规则跳过的文件。", "Space"),
             new(UiAction.CategoryPrevious, "上一类别", "筛选类别向前切换（全部 / 各差异类别）。", "←"),
             new(UiAction.CategoryNext, "下一类别", "筛选类别向后切换（全部 / 各差异类别）。", "→"),
+            new(UiAction.EditFilter, "筛选", "输入路径关键字筛选文件列表（回车生效，Esc 取消）。", "F"),
             new(UiAction.Refresh, "重新分析", "重新发起只读预览，分析两侧差异。", "F5"),
             new(UiAction.Escape, "返回", "返回任务列表；抽屉展开时先收起抽屉。", "Esc"),
             new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),

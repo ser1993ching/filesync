@@ -181,3 +181,214 @@ public readonly record struct UIFilePairLayout(
 
     private static int Scaled(int value, double scale) => (int)Math.Round(value * scale);
 }
+
+/// <summary>文件双列工具条上的可点控件（绘制与命中共用同一份几何）。</summary>
+public enum UiPairChip
+{
+    /// <summary>筛选类别（点一下循环到下一个类别）。</summary>
+    Category = 0,
+
+    /// <summary>路径筛选（点一下进入输入态）。</summary>
+    Filter = 1,
+
+    /// <summary>详细配置抽屉（点一下展开 / 收起）。</summary>
+    Drawer = 2,
+}
+
+/// <summary>一个工具条控件的落位（矩形 + 它是什么 + 当前显示文字）。</summary>
+/// <param name="Rect">客户区像素矩形。</param>
+/// <param name="Chip">控件身份。</param>
+/// <param name="Label">当前显示的标签文字（会随状态变化）。</param>
+public readonly record struct UiPairChipPlacement(UiRect Rect, UiPairChip Chip, string Label);
+
+/// <summary>
+/// 文件双列工具条上的三个可点控件：<c>类别</c> / <c>筛选</c> / <c>详细</c>。
+///
+/// ### 为什么单独建模
+///
+/// 工具条上的控件以前是纯文字（"详细配置：已收起"），看得见摸不着；
+/// 现在它们和底栏按钮一样要**画与点共用一份几何**，所以做成纯函数。
+/// 从右往左摆（详细 → 筛选 → 类别），放不下的控件直接不出现 ——
+/// 宁可少一个控件，也不画出压在一起、点不准的按钮。
+/// </summary>
+public static class UiPairToolbar
+{
+    /// <summary>控件高度（DPI 96）。</summary>
+    public const int ChipHeightPx = 24;
+
+    /// <summary>控件左右内边距（DPI 96）。</summary>
+    public const int ChipPaddingPx = 8;
+
+    /// <summary>控件间距（DPI 96）。</summary>
+    public const int ChipGapPx = 6;
+
+    /// <summary>工具条右（左）边距（DPI 96）。</summary>
+    public const int InsetPx = 8;
+
+    /// <summary>
+    /// 算出三个控件的落位（从右往左：详细、筛选、类别）。
+    /// </summary>
+    /// <param name="layout">双列布局。</param>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="dpi">窗口 DPI（绝对值，96 = 100%）。</param>
+    /// <param name="category">当前筛选类别（空 / null = 全部）。</param>
+    /// <param name="filterText">当前路径筛选文字（空 = 未筛选）。</param>
+    /// <param name="drawerOpen">详细配置抽屉是否展开。</param>
+    public static IReadOnlyList<UiPairChipPlacement> Place(
+        UIFilePairLayout layout,
+        int clientWidth,
+        int dpi,
+        string? category,
+        string? filterText,
+        bool drawerOpen)
+    {
+        var scale = Math.Max(96, dpi) / 96.0;
+        var width = Math.Max(1, clientWidth);
+        var padX = Math.Max(3, (int)Math.Round(ChipPaddingPx * scale));
+        var gap = Math.Max(2, (int)Math.Round(ChipGapPx * scale));
+        var inset = Math.Max(3, (int)Math.Round(InsetPx * scale));
+
+        var chipHeight = Math.Min(
+            Math.Max(10, (int)Math.Round(ChipHeightPx * scale)),
+            Math.Max(10, layout.ToolbarHeight - Math.Max(2, (int)Math.Round(4 * scale))));
+
+        var top = layout.ToolbarTop + Math.Max(0, (layout.ToolbarHeight - chipHeight) / 2);
+
+        var entries = new (UiPairChip Chip, string Label)[]
+        {
+            (UiPairChip.Drawer, drawerOpen ? "详细：展开" : "详细：收起"),
+            (UiPairChip.Filter, string.IsNullOrEmpty(filterText) ? "筛选" : $"筛选：{filterText}"),
+            (UiPairChip.Category, $"类别：{(string.IsNullOrEmpty(category) ? UiFilePair.AllStates : category)}"),
+        };
+
+        var placements = new List<UiPairChipPlacement>(entries.Length);
+        var cursor = width - inset;
+
+        foreach (var (chip, label) in entries)
+        {
+            var chipWidth = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits(label) * UiCommandBar.UnitWidthPx * scale);
+
+            if (cursor - chipWidth < inset)
+            {
+                // 放不下就不画（也不摆一个被切掉的假按钮）。
+                continue;
+            }
+
+            placements.Add(new UiPairChipPlacement(
+                new UiRect(cursor - chipWidth, top, cursor, top + chipHeight),
+                chip,
+                label));
+
+            cursor -= chipWidth + gap;
+        }
+
+        return placements;
+    }
+
+    /// <summary>
+    /// 工具条左侧（标题 / 上次同步）可用的右边界：最左那个控件的左边再留一个间距。
+    /// 没有控件时退回右边距。
+    /// </summary>
+    /// <param name="placements"><see cref="Place"/> 的结果。</param>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static int ContentRight(IReadOnlyList<UiPairChipPlacement> placements, int clientWidth, int dpi)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+
+        var scale = Math.Max(96, dpi) / 96.0;
+        var gap = Math.Max(2, (int)Math.Round(ChipGapPx * scale));
+        var inset = Math.Max(3, (int)Math.Round(InsetPx * scale));
+        var right = Math.Max(1, clientWidth) - inset;
+
+        foreach (var placement in placements)
+        {
+            right = Math.Min(right, placement.Rect.Left - gap);
+        }
+
+        return Math.Max(0, right);
+    }
+
+    /// <summary>命中测试：点中了哪个控件（没有则 null）。</summary>
+    /// <param name="placements"><see cref="Place"/> 的结果。</param>
+    /// <param name="x">客户区 x。</param>
+    /// <param name="y">客户区 y。</param>
+    public static UiPairChip? Hit(IReadOnlyList<UiPairChipPlacement> placements, int x, int y)
+    {
+        ArgumentNullException.ThrowIfNull(placements);
+
+        foreach (var placement in placements)
+        {
+            if (placement.Rect.Contains(x, y))
+            {
+                return placement.Chip;
+            }
+        }
+
+        return null;
+    }
+}
+
+/// <summary>
+/// 文件双列的鼠标命中（行 / 抽屉）—— 纯函数，可穷举断言。
+///
+/// 这些函数是「点到了什么」的唯一答案：窗口只用它们决定选中哪一行、
+/// 是不是被抽屉挡住 —— 绘制里的行几何与这里必须一致（行高与滚动都来自
+/// <see cref="UIFilePairLayout"/>）。
+/// </summary>
+public static class UiPairHits
+{
+    /// <summary>
+    /// 点在双列表格区里是哪一行（**页内可见行下标**，已加滚动偏移）。
+    /// 返回 -1 表示没点在任何数据行上（表头 / 说明板块 / 底栏 / 末行以下的空白）。
+    /// </summary>
+    /// <param name="layout">双列布局。</param>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="actionBarTop">底栏顶边（行区不得画到底栏上）。</param>
+    /// <param name="scrollTop">当前滚动到的页内下标。</param>
+    /// <param name="visibleCount">筛选后可见的行数。</param>
+    /// <param name="x">客户区 x。</param>
+    /// <param name="y">客户区 y。</param>
+    public static int RowAt(
+        UIFilePairLayout layout,
+        int clientWidth,
+        int actionBarTop,
+        int scrollTop,
+        int visibleCount,
+        int x,
+        int y)
+    {
+        if (visibleCount <= 0 || x < 0 || x >= layout.BodyRight)
+        {
+            return -1;
+        }
+
+        var rowsBottom = Math.Min(layout.RowsTop + layout.RowsHeight, actionBarTop);
+
+        if (y < layout.RowsTop || y >= rowsBottom)
+        {
+            return -1;
+        }
+
+        var row = Math.Max(0, (y - layout.RowsTop) / Math.Max(1, layout.RowHeight));
+        var index = Math.Max(0, scrollTop) + row;
+
+        return index < visibleCount ? index : -1;
+    }
+
+    /// <summary>点是否落在展开的「详细配置」抽屉上（抽屉覆盖层，点它不应选中背后的行）。</summary>
+    /// <param name="layout">双列布局。</param>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="actionBarTop">底栏顶边。</param>
+    /// <param name="x">客户区 x。</param>
+    /// <param name="y">客户区 y。</param>
+    public static bool InDrawer(UIFilePairLayout layout, int clientWidth, int actionBarTop, int x, int y)
+    {
+        if (x < layout.DrawerLeft(clientWidth))
+        {
+            return false;
+        }
+
+        return y >= layout.ToolbarTop + layout.ToolbarHeight && y < actionBarTop;
+    }
+}

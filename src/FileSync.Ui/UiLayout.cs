@@ -85,6 +85,9 @@ public enum UiAction
     /// <summary>文件双列：筛选类别向后切换（→）。</summary>
     CategoryNext,
 
+    /// <summary>文件双列：进入路径筛选输入态（F）；点工具条筛选控件或底栏「筛选」也走这里。</summary>
+    EditFilter,
+
     /// <summary>关闭帮助 / 取消当前层 / 返回上一层（Esc）。</summary>
     Escape,
 
@@ -528,6 +531,7 @@ public static class UiKeyMap
         VkSpace => UiAction.ToggleHideExcluded,
         VkLeft => UiAction.CategoryPrevious,
         VkRight => UiAction.CategoryNext,
+        VkF => UiAction.EditFilter,
         VkEscape => UiAction.Escape,
         _ => UiAction.None,
     };

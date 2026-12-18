@@ -69,6 +69,8 @@ internal sealed partial class Win32Window : IDisposable
     private const uint WM_DPICHANGED = 0x02E0;
     private const uint WM_MOUSEWHEEL = 0x020A;
     private const uint WM_LBUTTONDOWN = 0x0201;
+    private const uint WM_LBUTTONDBLCLK = 0x0203;
+    private const uint WM_SETCURSOR = 0x0020;
     private const uint WM_SETFOCUS = 0x0007;
 
     private const int SB_VERT = 1;
@@ -87,6 +89,15 @@ internal sealed partial class Win32Window : IDisposable
 
     private const uint CS_HREDRAW = 0x0002;
     private const uint CS_VREDRAW = 0x0001;
+
+    /// <summary>窗口类要 CS_DBLCLKS 才会收到 <c>WM_LBUTTONDBLCLK</c>（双击行打开）。</summary>
+    private const uint CS_DBLCLKS = 0x0008;
+
+    /// <summary>光标资源 id：箭头 / 手型（<c>MAKEINTRESOURCE</c>）。</summary>
+    private const int IDC_HAND = 32649;
+
+    /// <summary><c>WM_SETCURSOR</c> 的命中码 <c>HTCLIENT</c>。</summary>
+    private const int HTCLIENT = 1;
 
     private const int FW_NORMAL = 400;
     private const int FW_BOLD = 700;
@@ -220,7 +231,7 @@ internal sealed partial class Win32Window : IDisposable
 
         var windowClass = new WindowClassEx
         {
-            Style = CS_HREDRAW | CS_VREDRAW,
+            Style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             WindowProc = Marshal.GetFunctionPointerForDelegate(_windowProc),
             Instance = instance,
             Icon = icon,
@@ -317,6 +328,13 @@ internal sealed partial class Win32Window : IDisposable
             case WM_LBUTTONDOWN:
                 OnLeftButtonDown(lParam);
                 return IntPtr.Zero;
+
+            case WM_LBUTTONDBLCLK:
+                OnLeftButtonDown(lParam, doubleClick: true);
+                return IntPtr.Zero;
+
+            case WM_SETCURSOR:
+                return OnSetCursor(lParam) ? (IntPtr)1 : DefWindowProc(hwnd, message, wParam, lParam);
 
             case WM_MOUSEWHEEL:
                 OnMouseWheel(hwnd, wParam);
@@ -503,7 +521,7 @@ internal sealed partial class Win32Window : IDisposable
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
     }
 
-    private void OnLeftButtonDown(IntPtr lParam)
+    private void OnLeftButtonDown(IntPtr lParam, bool doubleClick = false)
     {
         var point = UnpackPoint(lParam);
 
@@ -528,6 +546,15 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_input.Active || _confirm.Active || _showHelp)
         {
+            return;
+        }
+
+        // 文件双列：自己一套几何（工具条控件 / 抽屉盖层 / 双列行）。
+        if (_screen == UiScreen.FilePair)
+        {
+            HandleFilePairClick(point.X, point.Y);
+            UpdateScrollBar();
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
             return;
         }
 
@@ -571,6 +598,13 @@ internal sealed partial class Win32Window : IDisposable
                         _selection.PageOffset + index);
                     _region = UiRegion.Detail;
                     EnsureTaskSelectionVisible();
+
+                    // 双击行 = 打开（与 Enter 同一个动作，不另开逻辑）。
+                    if (doubleClick)
+                    {
+                        Dispatch(0, UiAction.Confirm);
+                    }
+
                     break;
                 }
 
@@ -579,6 +613,13 @@ internal sealed partial class Win32Window : IDisposable
                     var index = _configScrollTop + row;
                     _config.Select(index);
                     EnsureConfigSelectionVisible();
+
+                    // 双击字段 = 编辑 / 切换取值（与 Enter 同一个动作）。
+                    if (doubleClick)
+                    {
+                        Dispatch(0, UiAction.Confirm);
+                    }
+
                     break;
                 }
 
@@ -654,6 +695,18 @@ internal sealed partial class Win32Window : IDisposable
 
     private void OnMouseWheel(IntPtr hwnd, IntPtr wParam)
     {
+        // 浮层开着时（模态）滚轮不该改背后的选中项 / 滚动位置。
+        if (_input.Active || _confirm.Active || _showHelp)
+        {
+            return;
+        }
+
+        // 文件双列的筛选输入态：滚轮不抢输入焦点。
+        if (_screen == UiScreen.FilePair && _fileSearchActive)
+        {
+            return;
+        }
+
         var delta = (short)(((long)wParam >> 16) & 0xFFFF);
         var step = delta > 0 ? -1 : 1;
 
@@ -666,6 +719,10 @@ internal sealed partial class Win32Window : IDisposable
             case UiScreen.ConfigDetail:
                 _config.Move(step);
                 EnsureConfigSelectionVisible();
+                break;
+
+            case UiScreen.FilePair:
+                MoveFileSelection(step);
                 break;
 
             case UiScreen.LogView:
@@ -682,6 +739,76 @@ internal sealed partial class Win32Window : IDisposable
         }
 
         InvalidateRect(hwnd, IntPtr.Zero, false);
+    }
+
+    /// <summary>
+    /// 鼠标在可点控件上时换成手型光标（静默提示「这里可以点」）。
+    ///
+    /// 只靠 <c>WM_SETCURSOR</c> 事件，不装定时器、不做 hover 重绘 —— 空闲 CPU 仍然为 0。
+    /// 返回 true 表示已处理（调了 <c>SetCursor</c>）。
+    /// </summary>
+    private bool OnSetCursor(IntPtr lParam)
+    {
+        if (((long)lParam & 0xFFFF) != HTCLIENT)
+        {
+            return false;
+        }
+
+        var position = default(Point);
+
+        if (!GetCursorPos(out position) || !ScreenToClient(_windowHandle, ref position))
+        {
+            return false;
+        }
+
+        if (!IsClickableAt(position.X, position.Y))
+        {
+            return false;
+        }
+
+        SetCursor(LoadCursor(IntPtr.Zero, (IntPtr)IDC_HAND));
+        return true;
+    }
+
+    /// <summary>客户区坐标是否落在可点的控件上（浮层按钮 / 文件双列工具条控件 / 底栏按钮）。</summary>
+    private bool IsClickableAt(int x, int y)
+    {
+        if (_confirm.Active)
+        {
+            var area = UiOverlays.ConfirmArea(_layout.ClientWidth, _layout.ClientHeight);
+            var (ok, cancel) = UiOverlays.ConfirmButtons(area, _dpi);
+
+            return ok.Contains(x, y) || cancel.Contains(x, y);
+        }
+
+        if (_input.Active)
+        {
+            var area = UiOverlays.InputArea(_layout.ClientWidth, _layout.ClientHeight);
+            var (ok, cancel) = UiOverlays.InputButtons(area, _dpi);
+
+            return ok.Contains(x, y) || cancel.Contains(x, y);
+        }
+
+        if (_showHelp)
+        {
+            var area = UiOverlays.HelpArea(_layout.ClientWidth, _layout.ClientHeight);
+
+            return UiOverlays.HelpCloseButton(area, _dpi).Contains(x, y);
+        }
+
+        if (_screen == UiScreen.FilePair)
+        {
+            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+
+            if (UiPairToolbar.Hit(PairChips(), x, y) is not null)
+            {
+                return true;
+            }
+        }
+
+        RefreshCommandBar();
+
+        return UiCommandBar.Hit(_commandBar, x, y) is not null;
     }
 
     private void OnScroll(IntPtr hwnd, IntPtr wParam)
@@ -3409,6 +3536,15 @@ internal sealed partial class Win32Window : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadCursorW", ExactSpelling = true)]
     private static extern IntPtr LoadCursor(IntPtr instance, IntPtr cursorId);
+
+    [DllImport("user32.dll", EntryPoint = "SetCursor", ExactSpelling = true)]
+    private static extern IntPtr SetCursor(IntPtr cursor);
+
+    [DllImport("user32.dll", EntryPoint = "GetCursorPos", ExactSpelling = true, SetLastError = true)]
+    private static extern bool GetCursorPos(out Point point);
+
+    [DllImport("user32.dll", EntryPoint = "ScreenToClient", ExactSpelling = true, SetLastError = true)]
+    private static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW", ExactSpelling = true)]
     private static extern int MessageBox(IntPtr hwnd, string text, string caption, uint type);

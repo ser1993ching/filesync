@@ -135,7 +135,10 @@ public sealed class UiWindowStartupTests
     private const int GCL_STYLE = -26;
     private const uint CS_VREDRAW = 0x0001;
     private const uint CS_HREDRAW = 0x0002;
-    private const uint ExpectedStyle = CS_HREDRAW | CS_VREDRAW;
+
+    /// <summary>双击行打开需要窗口类带 CS_DBLCLKS（否则收不到 WM_LBUTTONDBLCLK）。</summary>
+    private const uint CS_DBLCLKS = 0x0008;
+    private const uint ExpectedStyle = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     private const uint WM_CLOSE = 0x0010;
 
     /// <summary>RT_GROUP_ICON。</summary>
@@ -503,8 +506,8 @@ public sealed class UiWindowStartupTests
             Assert.True(
                 style == ExpectedStyle,
                 $"窗口类样式不对：GCL_STYLE = 0x{style:X4}，期望 0x{ExpectedStyle:X4}"
-                + "（CS_HREDRAW|CS_VREDRAW）。读到 0x0048 / 0x0050 这种值说明传给 "
-                + "RegisterClassEx 的结构体布局错位（把 cbSize 读成了 style）。");
+                + "（CS_HREDRAW|CS_VREDRAW|CS_DBLCLKS——最后一个用于双击行打开）。"
+                + "读到 0x0048 / 0x0050 这种值说明传给 RegisterClassEx 的结构体布局错位（把 cbSize 读成了 style）。");
         }
         finally
         {
