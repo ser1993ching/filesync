@@ -89,14 +89,22 @@ internal sealed class Win32Window : IDisposable
     private const int DEFAULT_CHARSET = 1;
     private const int CLEARTYPE_QUALITY = 5;
 
-    // 配色（浅底深字 + 强调橙）
-    private const uint ColorBackground = 0xFFFFFF;
-    private const uint ColorPanel = 0xF7F7F7;
-    private const uint ColorText = 0x1A1A1A;
-    private const uint ColorMuted = 0x6B6B6B;
-    private const uint ColorAccent = 0xD77800;
-    private const uint ColorSelection = 0xE8F0FE;
-    private const uint ColorWarning = 0x2A2ACD;
+    // 配色：**全部走 UiTheme**（单一颜色定义源）。
+    // ★ 这里之前是手写的 0xRRGGBB 常量，而 GDI 的 COLORREF 是 0x00BBGGRR（BGR），
+    //   导致「强调橙 0xD77800」实渲成蓝色 #0078D7，与橙色应用图标不搭。
+    //   详见 UiTheme 的类注释。
+    private static readonly uint ColorBackground = UiTheme.Background;
+    private static readonly uint ColorPanel = UiTheme.Panel;
+    private static readonly uint ColorText = UiTheme.Text;
+    private static readonly uint ColorMuted = UiTheme.Muted;
+    private static readonly uint ColorAccent = UiTheme.Accent;
+    private static readonly uint ColorSelection = UiTheme.Selection;
+    private static readonly uint ColorAccentSoft = UiTheme.AccentSoft;
+    private static readonly uint ColorAccentText = UiTheme.AccentText;
+    private static readonly uint ColorBorder = UiTheme.Border;
+    private static readonly uint ColorDanger = UiTheme.Danger;
+    private static readonly uint ColorSuccess = UiTheme.Success;
+    private static readonly uint ColorWarning = UiTheme.Warning;
 
     private readonly string _title;
     private readonly string? _pipeName;
@@ -110,6 +118,11 @@ internal sealed class Win32Window : IDisposable
     private IntPtr _fontUi;
     private IntPtr _fontMono;
     private IntPtr _fontBold;
+
+    // 字号层级（P1）：之前只有 9pt 一个字号，标题与正文一样大。
+    private IntPtr _fontTitle;
+    private IntPtr _fontHeading;
+    private IntPtr _fontCaption;
 
     // 任务列表
     private UiSelection _selection = new();
@@ -1527,7 +1540,7 @@ internal sealed class Win32Window : IDisposable
                 : "FileSync — 任务配置",
         };
 
-        DrawTextBlock(dc, rect, text, ColorText, _fontBold, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextBlock(dc, rect, text, ColorText, _fontTitle, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     // ------------------------------------------------------------------ 任务列表绘制
@@ -1546,7 +1559,7 @@ internal sealed class Win32Window : IDisposable
             new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
             _region == UiRegion.Summary ? "▶ 概览" : "概览",
             ColorText,
-            _fontBold,
+            _fontHeading,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         y += lineHeight;
@@ -1653,7 +1666,7 @@ internal sealed class Win32Window : IDisposable
 
             if (index == _selection.SelectedIndex)
             {
-                DrawPanel(dc, rect, ColorSelection);
+                DrawPanel(dc, rect, ColorAccentSoft);
             }
 
             var line = string.Create(
@@ -1731,7 +1744,7 @@ internal sealed class Win32Window : IDisposable
             new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
             "配置概要",
             ColorText,
-            _fontBold,
+            _fontHeading,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         y += lineHeight;
@@ -1824,7 +1837,7 @@ internal sealed class Win32Window : IDisposable
 
             if (index == _config.SelectedIndex)
             {
-                DrawPanel(dc, rect, ColorSelection);
+                DrawPanel(dc, rect, ColorAccentSoft);
             }
 
             DrawTextBlock(
@@ -1873,7 +1886,7 @@ internal sealed class Win32Window : IDisposable
             new Rect { Left = x, Top = y, Right = area.Right - 10, Bottom = y + _layout.RowHeight },
             $"当前字段：{field.Label}",
             ColorText,
-            _fontBold,
+            _fontHeading,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         y += _layout.RowHeight;
@@ -1912,7 +1925,7 @@ internal sealed class Win32Window : IDisposable
             new Rect { Left = x, Top = y, Right = area.Right - 8, Bottom = y + _layout.RowHeight },
             _logs.Mode == UiLogMode.Logs ? "日志文件" : "完成项",
             ColorText,
-            _fontBold,
+            _fontHeading,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         y += _layout.RowHeight + 4;
@@ -1936,7 +1949,7 @@ internal sealed class Win32Window : IDisposable
 
                 if (index == _logs.LogFileIndex)
                 {
-                    DrawPanel(dc, rect, ColorSelection);
+                    DrawPanel(dc, rect, ColorAccentSoft);
                 }
 
                 DrawTextBlock(
@@ -2122,18 +2135,23 @@ internal sealed class Win32Window : IDisposable
         };
 
         DrawPanel(dc, area, ColorPanel);
-        DrawFrame(dc, area, ColorSelection);
+        DrawFrame(dc, area, ColorBorder);
 
         var isProblem = message is not null
             && (_taskProblem == message || _config.Problem == message || _logs.Problem == message);
 
         if (!string.IsNullOrEmpty(message))
         {
+            // 反馈分级：错误 = 红、其余 = 正文色。
+            // ★ 之前只有「错误 / 非错误」两档，成功提示和普通提示长得一样。
+            var isSuccess = !isProblem
+                && (message == _taskNotice || message == _config.Status || message == _logs.Status);
+
             DrawTextBlock(
                 dc,
                 new Rect { Left = 12, Top = area.Top + 6, Right = area.Right - 12, Bottom = area.Top + 6 + _layout.RowHeight },
                 message,
-                isProblem ? ColorWarning : ColorText,
+                isProblem ? ColorDanger : isSuccess ? ColorSuccess : ColorText,
                 isProblem ? _fontBold : _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
@@ -2143,7 +2161,7 @@ internal sealed class Win32Window : IDisposable
             new Rect { Left = 12, Top = area.Top + 10 + _layout.RowHeight, Right = area.Right - 12, Bottom = area.Bottom - 4 },
             hints,
             ColorMuted,
-            _fontUi,
+            _fontCaption,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -2225,7 +2243,7 @@ internal sealed class Win32Window : IDisposable
                 dc,
                 new Rect { Left = area.Left + 14, Top = y, Right = area.Right - 14, Bottom = y + _layout.RowHeight },
                 line,
-                line.StartsWith('[') ? ColorAccent : ColorMuted,
+                line.StartsWith('[') ? ColorAccentText : ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -2308,16 +2326,41 @@ internal sealed class Win32Window : IDisposable
     private void CreateFonts(int dpi)
     {
         var scale = Math.Max(96, dpi) / 96.0;
-        var height = -(int)Math.Round(9 * 96 / 72.0 * scale);
 
-        _fontUi = CreateFontW(height, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI");
-        _fontBold = CreateFontW(height, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI");
-        _fontMono = CreateFontW(height, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
+        // 字号层级：标题 > 区块标题 > 正文 > 说明（见 UiTheme.FontSizes）。
+        // ★ 仍然**只在建窗 / DPI 变化时创建**，绝不在 WM_PAINT 里建。
+        _fontTitle = CreateUiFont(UiTheme.FontSizes.Title, scale, FW_BOLD);
+        _fontHeading = CreateUiFont(UiTheme.FontSizes.Heading, scale, FW_BOLD);
+        _fontUi = CreateUiFont(UiTheme.FontSizes.Body, scale, FW_NORMAL);
+        _fontBold = CreateUiFont(UiTheme.FontSizes.Body, scale, FW_BOLD);
+        _fontCaption = CreateUiFont(UiTheme.FontSizes.Caption, scale, FW_NORMAL);
+        _fontMono = CreateMonoFont(UiTheme.FontSizes.Mono, scale);
+    }
+
+    /// <summary>建一个 UI 字体（微软雅黑 UI）。</summary>
+    /// <param name="points">磅值。</param>
+    /// <param name="scale">DPI 缩放系数。</param>
+    /// <param name="weight">字重（<see cref="FW_NORMAL"/> / <see cref="FW_BOLD"/>）。</param>
+    private static IntPtr CreateUiFont(double points, double scale, int weight)
+    {
+        var height = -(int)Math.Round(points * 96 / 72.0 * scale);
+
+        return CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI");
+    }
+
+    /// <summary>建一个等宽字体（路径、日志、ID 用）。</summary>
+    /// <param name="points">磅值。</param>
+    /// <param name="scale">DPI 缩放系数。</param>
+    private static IntPtr CreateMonoFont(double points, double scale)
+    {
+        var height = -(int)Math.Round(points * 96 / 72.0 * scale);
+
+        return CreateFontW(height, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
     }
 
     private void ReleaseFonts()
     {
-        foreach (var font in new[] { _fontUi, _fontBold, _fontMono })
+        foreach (var font in new[] { _fontUi, _fontBold, _fontMono, _fontTitle, _fontHeading, _fontCaption })
         {
             if (font != IntPtr.Zero)
             {
@@ -2328,6 +2371,9 @@ internal sealed class Win32Window : IDisposable
         _fontUi = IntPtr.Zero;
         _fontBold = IntPtr.Zero;
         _fontMono = IntPtr.Zero;
+        _fontTitle = IntPtr.Zero;
+        _fontHeading = IntPtr.Zero;
+        _fontCaption = IntPtr.Zero;
     }
 
     private static void DrawPanel(IntPtr dc, Rect rect, uint color)
