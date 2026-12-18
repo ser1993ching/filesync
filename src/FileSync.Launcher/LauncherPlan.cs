@@ -33,6 +33,17 @@ public enum LauncherMode
 /// <param name="Error">参数错误时的说明（<see cref="LauncherMode.Invalid"/> 时非空）。</param>
 public sealed record LauncherPlan(LauncherMode Mode, string[] Arguments, string? Error)
 {
+    /// <summary>挂后台服务的 <c>FileSync.exe</c> 可以直接跑的 Host 命令行命令。</summary>
+    ///
+    /// 为什么不要求写 <c>host</c> 前缀：发布后用户手里只有 <c>FileSync.exe</c>，
+    /// 文档里写的也是 <c>FileSync.exe task add …</c> / <c>FileSync.exe version</c>；
+    /// 让人记得先敲 <c>host</c> 只会多一个坑。
+    private static readonly string[] HostCommands =
+    [
+        "version", "--version", "-v", "doctor", "task", "credential", "sync",
+        "status", "journal", "monitor", "audit", "ipc", "recover", "autostart",
+    ];
+
     /// <summary>解析命令行参数。</summary>
     /// <param name="args">原始参数。</param>
     /// <returns>解析结果。</returns>
@@ -53,6 +64,7 @@ public sealed record LauncherPlan(LauncherMode Mode, string[] Arguments, string?
             "ui" => new LauncherPlan(LauncherMode.Ui, rest, null),
             "host" => new LauncherPlan(LauncherMode.Host, rest, null),
             "--help" or "-h" or "help" => new LauncherPlan(LauncherMode.Help, [], null),
+            _ when Array.IndexOf(HostCommands, first) >= 0 => new LauncherPlan(LauncherMode.Host, args, null),
             _ => new LauncherPlan(LauncherMode.Invalid, [], $"未识别的参数：{first}"),
         };
     }

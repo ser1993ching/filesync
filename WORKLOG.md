@@ -34,7 +34,12 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-18，§95 抽屉改成可交互 = 待办清单 #4）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-18，§96 打包发布与升级路径 = T5.4）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
+  新增：`publish-local.ps1` 发布时拷用户文档 + 写 `VERSION.txt` + `-Package` 压 zip（自包含 38 MB / 框架依赖 1.2 MB）；
+  启动器可直接跑 `FileSync.exe version / doctor / task …`（不用先敲 host）；
+  升级路径与 .NET 8 生命周期决策记在 `docs/experiments/23-发布打包与升级路径.md`。
+- 上一轮门禁（2026-12-18，§95 抽屉改成可交互 = 待办清单 #4）：Build 12 项目 0 警告 / 0 错误；
   Test **1655 项 = 1623 通过 / 32 跳过 / 0 失败**；Format 干净。
   新增：文件双列「任务配置」抽屉可交互（并发数 −/数值/＋、冲突策略循环、排除规则逐条编辑 / 删除 / 新增）；
   改动立即经 Host 校验保存（成功以 Host 应答为准，失败只显示 Host 原话）；几何与命中共用 `UiDrawerPanel.Place`。
@@ -114,7 +119,11 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 测试 `tests/FileSync.Tests/UiDrawerTests.cs`（24 项）。
 
 **下一批（不依赖外部环境，按 `docs/任务计划.md` §9；用户 2026-12-18 拍板 #5 同步历史台账暂不做）**：
-① T5.4 打包发布 → ② T5.5 用户文档。
+① T5.5 用户文档（含恢复手册）。
+
+**T5.4 已落（§96）**：发布包（zip：自包含 38 MB / 框架依赖 1.2 MB，含 docs\ 与 VERSION.txt）；
+`FileSync.exe version / doctor / task …` 可直接跑；升级路径与 .NET 8 生命周期决策见
+`docs/experiments/23-发布打包与升级路径.md`；**没做** MSI/Inno 安装程序、代码签名、自动更新。
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -2608,3 +2617,58 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - 抽屉里**不放**完整配置（路径 / 凭据 / 删除策略等）：仍去配置详情页（抽屉底部写着）；
 - 抽屉的并发数只有输入框任意改（没有上限校验，Host 只要求 ≥ 1，与配置页一致）；
 - 冲突策略可循环到引擎尚未实现的三种取值（与配置页一致 —— 保存能过，执行时 Host 会明确拒绝并说明原因，不静默退化）。
+
+---
+
+## 96. 打包发布与升级路径 + .NET 8 生命周期决策（T5.4）（2026-12-18）
+
+> 背景：§93 已把「单 exe + 托盘 + 隐藏主窗口」做出来，但**发布只是一堆文件**：
+> 没有版本信息、没有用户文档、没有 zip；「怎么升级 / 回滚 / 会不会读坏旧状态」
+> 一个字没写；.NET 8 已停止支持这条风险也一直挂着没决策。
+> 本刀把 T5.4 收口：可分发的包 + 升级路径 + 决策记录（`docs/experiments/23-发布打包与升级路径.md`）。
+
+### 96.1 做了什么
+
+| 落点 | 改法 |
+|---|---|
+| `tools/release/publish-local.ps1` | 发布后拷用户文档（README / 使用手册 / 已知限制）到 `docs\`、写 `VERSION.txt`（版本 + 提交 + 构建方式 + 升级步骤）；`-Package` 把目录压成 `FileSync-<版本>-win-x64-<kind>.zip`（放 OutputDir 上一级）；注释里的旧路径 `tools/publish/` 改正为 `tools/release/` |
+| `src/FileSync.Launcher/LauncherPlan.cs` | 后台服务的命令（`version` / `--version` / `-v` / `doctor` / `task` / `credential` / `sync` / `status` / `journal` / `monitor` / `audit` / `ipc` / `recover` / `autostart`）可以**直接跑**：`FileSync.exe version` 不用先敲 `host`（发布后用户手里只有 `FileSync.exe`） |
+| `src/FileSync.Launcher/Program.cs` | 帮助文字补 `version` 与「直接转交后台服务」说明 |
+| `tests/FileSync.Tests/LauncherPlanTests.cs` | +6 项：四个命令直跑、`--version`、以及「每个后台服务命令都认识」防漏 |
+| `docs/experiments/23-发布打包与升级路径.md`（新） | 发布形态 / 实测大小 / 升级步骤 / 回滚 / 状态兼容边界 / .NET 8 生命周期风险决策记录 |
+| `docs/使用手册.md` | §0.1 补发布包命令与产物；新增 §0.1.1 升级；§0.2 说明 `FileSync.exe <命令>` 可直跑 |
+| `docs/已知限制.md` | §3.2 与 §11 的「没有安装包」改成事实：**zip 包已有**（自包含不需要预装 .NET），没有的是 MSI / Inno Setup / 代码签名 / 自动更新 |
+| `README.md` | 发布命令补 `-SelfContained -Package` 与升级一行 |
+
+### 96.2 实测数字
+
+| 形态 | 目录 | zip | 是否要 .NET 运行时 | 验证 |
+|---|---:|---:|---|---|
+| 框架依赖 `-Package` | 2.7 MB | 1,154,701 字节（1.2 MB） | 要（.NET 11） | `FileSync.exe version` → `FileSync 0.1.0+972fbbd…`（直跑通了） |
+| 自包含 `-SelfContained -Runtime win-x64 -Package` | 87 MB | 39,785,713 字节（38 MB） | **不要** | `FileSync.exe version` / `doctor`（`.NET 11.0.1` / `net11.0`） |
+
+### 96.3 坑
+
+1. **PowerShell 5.1 写脚本必须 UTF-8 BOM + CRLF**（§93.2 踩过）：脚本里全是中文，没 BOM 直接解析失败。
+   本机没有 `pwsh`，只能用 `powershell -File`（5.1）跑 —— 正好把这条门禁又过了一遍。
+2. **`Set-Content -Encoding UTF8` 在 5.1 会写 BOM**：`VERSION.txt` 改走
+   `[System.IO.File]::WriteAllLines(path, lines, new UTF8Encoding($false))` 才是干净 UTF-8。
+3. **启动器不认识 `version`**：发布后用户手里只有 `FileSync.exe`，`FileSync.exe version` 原来报「未识别的参数」
+   （要走 `FileSync.exe host version`）。把 Host 的命令名做成白名单直通，并加「每个命令都认识」的门禁。
+4. **自包含包 38 MB 是三个 exe 合起来的**（每个项目各自带一份运行时到同一目录，共享同名文件），
+   不是三倍 85 MB —— 实测展开 87 MB。裁单文件 / R2R / trimming 没开（会打破「不引入新构建魔法」的约束）。
+
+### 96.4 门禁
+
+| 项 | 结果 |
+|---|---|
+| Build | 12 项目 **0 错误 0 警告** |
+| Test | **1661 项 = 1629 通过 / 32 跳过 / 0 失败**（新增 6 项 `LauncherPlanTests`） |
+| Format | 干净 |
+
+### 96.5 没做的事（如实记录）
+
+- 没有 MSI / Inno Setup 安装程序、卸载程序；发布形态是 zip 解压即用；
+- 没有代码签名 / SmartScreen 信誉 / 自动更新器；
+- 自包含包没做裁剪（单文件 / R2R / trimming）；
+- `.NET 8 EOL` 的后续升级评估（下一次 TFM 升级）单独立项，不在本刀。

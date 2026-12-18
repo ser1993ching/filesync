@@ -211,8 +211,10 @@ internal static class Program
     private static void PrintHelp()
     {
         Console.WriteLine(
-            "FileSync [--help | ui [...] | host [...]]\n"
+            "FileSync [--help | version | <命令> … | ui [...] | host [...]]\n"
             + "  直接运行（双击图标）：确保后台服务在跑（没有就拉起来，带托盘图标），然后打开界面。\n"
+            + "  version       显示版本（等于 host version）。\n"
+            + "  task / sync / status / doctor 等  直接转交后台服务的命令行（不用先敲 host）。\n"
             + "  ui    [...]  启动界面进程（FileSync.Ui.exe）。\n"
             + "  host  [...]  启动后台服务进程（FileSync.Host.exe），例如：host ipc serve --tray。\n"
             + "  --help        显示本帮助。");

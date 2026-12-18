@@ -63,6 +63,32 @@ public class LauncherPlanTests
         Assert.NotNull(plan.Error);
         Assert.Contains("--nope", plan.Error!, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData("version", new[] { "version" })]
+    [InlineData("task", new[] { "task", "list" })]
+    [InlineData("sync", new[] { "sync", "--task-id", "t" })]
+    [InlineData("doctor", new[] { "doctor" })]
+    [InlineData("--version", new[] { "--version" })]
+    public void 后台服务命令行可以直跑_不用先敲_host(string first, string[] args)
+    {
+        var plan = LauncherPlan.Parse(args);
+
+        Assert.Equal(LauncherMode.Host, plan.Mode);
+        Assert.Equal(args, plan.Arguments);
+        Assert.Equal(first, plan.Arguments[0]);
+    }
+
+    [Fact]
+    public void 每个后台服务命令都认识_不会落到未识别参数()
+    {
+        foreach (var command in new[] { "version", "--version", "-v", "doctor", "task", "credential", "sync", "status", "journal", "monitor", "audit", "ipc", "recover", "autostart" })
+        {
+            var plan = LauncherPlan.Parse([command]);
+
+            Assert.Equal(LauncherMode.Host, plan.Mode);
+        }
+    }
 }
 
 /// <summary>
