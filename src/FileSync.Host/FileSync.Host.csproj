@@ -6,6 +6,8 @@
     <AssemblyName>FileSync.Host</AssemblyName>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- 可执行文件图标：托盘图标从当前 exe 里抽（抽不到就退回系统图标）。 -->
+    <ApplicationIcon>..\..\assets\filesync.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

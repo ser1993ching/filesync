@@ -456,8 +456,9 @@ public static class CommandLine
         writer.WriteLine("              开机自启的**注册物**（可选、用户自定义）：打印任务计划 XML / 启动文件夹 / sc 命令行；");
         writer.WriteLine("              本命令**不装任何东西**，接不接、怎么接由用户自己决定");
         writer.WriteLine("  recover     --task-id <id>");
-        writer.WriteLine("  ipc serve   [--pipe <名>]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
+        writer.WriteLine("  ipc serve   [--pipe <名>] [--tray]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
         writer.WriteLine("              支持 ListTasks / GetTaskStatus / Shutdown，单页上限 100 条；Ctrl+C 退出");
+        writer.WriteLine("              --tray：额外挂系统托盘图标（右键「打开主窗口 / 退出后台服务」，退出是干净收尾）");
         writer.WriteLine("  doctor      [--probe <目录>]  环境自检；带 --probe 时额外输出「能力 → 允许/降级/拒绝」表");
         writer.WriteLine("  version     显示版本号");
         writer.WriteLine("  help        显示本帮助");

@@ -18,6 +18,7 @@ public class ArchitectureTests
         "FileSync.Engine",
         "FileSync.Host",
         "FileSync.Ui",
+        "FileSync.Launcher",
     ];
 
     /// <summary>每个模块允许引用的 FileSync 模块集合（项目级，必须精确匹配）。</summary>
@@ -30,10 +31,32 @@ public class ArchitectureTests
         ["FileSync.Engine"] = ["FileSync.Abstractions", "FileSync.Core", "FileSync.Platform.Windows", "FileSync.Storage"],
         ["FileSync.Host"] = ["FileSync.Abstractions", "FileSync.Core", "FileSync.Engine", "FileSync.Platform.Windows", "FileSync.Storage"],
         ["FileSync.Ui"] = ["FileSync.Abstractions"],
+        // 启动器只允许依赖「契约 + 平台层」：它自己不碰引擎、不碰存储、不碰界面实现。
+        ["FileSync.Launcher"] = ["FileSync.Abstractions", "FileSync.Platform.Windows"],
     };
 
     /// <summary>允许使用 P/Invoke 的模块：只有平台适配层与自绘 UI。</summary>
     private static readonly string[] NativeInteropAllowed = ["FileSync.Platform.Windows", "FileSync.Ui"];
+
+    /// <summary>
+    /// 模块名 → 程序集名。
+    ///
+    /// ★ 启动器是**唯一一个项目名与程序集名不同**的模块：
+    /// 项目叫 <c>FileSync.Launcher</c>（源码目录名），而它产出的 exe 叫
+    /// <c>FileSync.exe</c>（用户双击的那个图标）—— 所以这里必须显式记一份映射，
+    /// 否则门禁会按项目名去 <c>Assembly.Load</c>，加载不到。
+    /// </summary>
+    private static readonly Dictionary<string, string> ModuleAssemblies = new()
+    {
+        ["FileSync.Abstractions"] = "FileSync.Abstractions",
+        ["FileSync.Core"] = "FileSync.Core",
+        ["FileSync.Storage"] = "FileSync.Storage",
+        ["FileSync.Platform.Windows"] = "FileSync.Platform.Windows",
+        ["FileSync.Engine"] = "FileSync.Engine",
+        ["FileSync.Host"] = "FileSync.Host",
+        ["FileSync.Ui"] = "FileSync.Ui",
+        ["FileSync.Launcher"] = "FileSync",
+    };
 
     public static TheoryData<string> Modules
     {
@@ -63,7 +86,7 @@ public class ArchitectureTests
     [MemberData(nameof(Modules))]
     public void Assembly_References_Stay_Within_Allowed_Dependencies(string module)
     {
-        var referenced = Assembly.Load(module).GetReferencedAssemblies()
+        var referenced = Assembly.Load(ModuleAssemblies[module]).GetReferencedAssemblies()
             .Select(a => a.Name!)
             .Where(n => n.StartsWith("FileSync.", StringComparison.Ordinal))
             .ToArray();
@@ -83,7 +106,7 @@ public class ArchitectureTests
             return;
         }
 
-        var assembly = Assembly.Load(module);
+        var assembly = Assembly.Load(ModuleAssemblies[module]);
         var offenders = assembly.GetTypes()
             .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly))
             .Where(m => m.GetCustomAttributes(typeof(System.Runtime.InteropServices.DllImportAttribute), false).Length > 0)

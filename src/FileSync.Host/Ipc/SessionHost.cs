@@ -1,5 +1,4 @@
 using System.IO.Pipes;
-using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using FileSync.Abstractions.Ipc;
@@ -46,7 +45,7 @@ namespace FileSync.Host.Ipc;
 public sealed class SessionHost
 {
     /// <summary>默认管道名前缀；完整名字是「前缀 + 当前用户 SID」。</summary>
-    public const string DefaultPipePrefix = "FileSync.Host";
+    public const string DefaultPipePrefix = DesktopInstanceNames.PipePrefix;
 
     /// <summary>单行请求的字节上限（64 KiB，不含换行）。</summary>
     public const int MaxRequestBytes = 64 * 1024;
@@ -114,30 +113,12 @@ public sealed class SessionHost
     /// 本机默认管道名：<c>FileSync.Host.&lt;用户 SID&gt;</c>。
     /// 取不到 SID（理论上只有非 Windows 才会发生）时回落到用户名，再加一段进程级说明，
     /// 而不是回落到一个全局固定名。
+    ///
+    /// ★ 实现已移到 <see cref="FileSync.Abstractions.Ipc.DesktopInstanceNames"/>：
+    /// UI 侧也要用同一个名字，而 UI 只能依赖 Abstractions —— 放在这里就得**复制两份**，
+    /// 两份迟早漂移（漂移的症状就是「UI 连不上 Host」，见 WORKLOG §82）。
     /// </summary>
-    public static string DefaultPipeName()
-    {
-        string identity;
-
-        try
-        {
-            // CA1416 的“可到达所有平台”是分析器的保守推断：FileSync.Host 只在 Windows 上跑
-            // （整个 Platform.Windows 模块都是 Win32），这里显式判一次平台只是让分析器闭嘴，
-            // 非 Windows 分支也不会被跑到。
-            identity = OperatingSystem.IsWindows()
-                ? WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
-                : Environment.UserName;
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or InvalidOperationException)
-        {
-            identity = Environment.UserName;
-        }
-
-        // SID 里全是 S-1-5-... 这种字符，管道名合法；只是统一做一次过滤，将来换成别的东西也不会出事。
-        var sanitized = new string([.. identity.Where(ch => !InvalidPipeNameChars.Contains(ch))]);
-
-        return DefaultPipePrefix + "." + (sanitized.Length == 0 ? "unknown" : sanitized);
-    }
+    public static string DefaultPipeName() => DesktopInstanceNames.HostPipeName();
 
     /// <summary>
     /// 校验管道名能否直接用作 <c>\\.\pipe\</c> 下的名字。

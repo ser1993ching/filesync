@@ -13,6 +13,19 @@ internal static class Program
         // 否则窗口会被系统按 96 DPI 拉伸（125%/150% 下文字发虚）。
         TryEnableDpiAwareness();
 
+        // ★ 单实例：本机只允许一个界面窗口。
+        //
+        // 双击两次图标时，第二个实例不报错退出，而是把**已有窗口叫到前台**
+        // （广播激活消息）然后自己退出 —— 「双击图标」永远只有一个窗口。
+        UiActivation.Register();
+
+        using var instance = UiInstanceGuard.TryAcquire();
+        if (instance is null)
+        {
+            UiActivation.Broadcast();
+            return 0;
+        }
+
         string? pipeName = null;
 
         for (var i = 0; i < args.Length; i++)

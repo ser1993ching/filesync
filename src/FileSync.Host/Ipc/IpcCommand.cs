@@ -1,6 +1,8 @@
 using System.IO.Pipes;
 using System.Text.Json.Nodes;
 using FileSync.Host.Commands;
+using FileSync.Host.Shell;
+using FileSync.Platform.Windows.Shell;
 
 namespace FileSync.Host.Ipc;
 
@@ -19,7 +21,10 @@ namespace FileSync.Host.Ipc;
 /// </summary>
 public static class IpcCommand
 {
-    private static readonly CommandSpec Spec = new("ipc", ["pipe"], []);
+    /// <summary>
+    /// <c>ipc</c> 的参数规格（公开出来是为了让门禁能钉住「哪些选项是合法的」）。
+    /// </summary>
+    public static CommandSpec Spec { get; } = new("ipc", ["pipe"], ["tray"]);
 
     /// <summary>执行 <c>ipc serve</c>。</summary>
     public static async Task<int> RunAsync(CliContext context, string[] tokens, CancellationToken ct)
@@ -45,6 +50,10 @@ public static class IpcCommand
         }
 
         var pipeName = parsed.Value("pipe") ?? SessionHost.DefaultPipeName();
+
+        // 托盘外壳是**显式开关**：交互式桌面里才需要托盘，
+        // CI / 脚本 / 单元测试里起托盘纯噪音（待办清单 #2、WORKLOG §93）。
+        var wantTray = parsed.Has("tray");
 
         var invalid = SessionHost.ValidatePipeName(pipeName);
         if (invalid is not null)
@@ -144,6 +153,23 @@ public static class IpcCommand
             context.Output.WriteLine($"IPC 服务已就绪：管道 {pipeName}（Ctrl+C 退出）");
         }
 
+        // 托盘外壳（可选，--tray）：菜单里的「退出 FileSync 后台服务」
+        // = 取消服务循环 → 管道关闭、状态落盘、退出码 0（干净收尾，不是强杀）。
+        //
+        // 放在「已就绪」之后才起：否则用户能在服务还没建好管道时就点退出。
+        BackgroundShell? shell = null;
+        if (wantTray)
+        {
+            DesktopShell.SetConsoleTitle(BackgroundShell.DisplayName);
+            shell = BackgroundShell.Start(() => stopping.Cancel());
+
+            // 托盘起没起来要说一句：起不来时服务照常跑，但用户得知道
+            // 「为什么任务栏里没有那个图标」。
+            context.Error.WriteLine(shell is null
+                ? "托盘图标：不可用（当前环境没有可用的桌面会话），服务照常运行。"
+                : "托盘图标：已就绪（右键图标可「打开主窗口 / 退出后台服务」）。");
+        }
+
         try
         {
             await host.RunAsync(pipeName, stopping.Token, first).ConfigureAwait(false);
@@ -157,6 +183,7 @@ public static class IpcCommand
         {
             // 正常路径下 RunAsync 已经接管并释放了它；取消/异常路径由这里关。
             first.Dispose();
+            shell?.Dispose();
         }
 
         // Ctrl+C 与 Shutdown 都是**正常结束**（退出码 0）：用户主动停服务不是失败。

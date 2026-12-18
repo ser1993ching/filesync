@@ -130,7 +130,8 @@ Windows 上的**低内存双目录双向同步工具**：把两个文件夹（A 
 - 界面永不持有全量清单：任务列表只留当前页、配置页只留一条草稿、日志只留尾部 200 行、完成项只留最近 200 条。
 - 只通过命名管道向宿主发请求，不直接读写同步文件、基线或日志。
 - 首次预览、冲突中心、恢复中心、回收区界面、独立设置页已移出界面，整理在 [`docs/待开发-UI完整画面.md`](docs/待开发-UI完整画面.md)。
-- 还没做完的界面相关事项（单 exe 分流、托盘、抽屉可编辑、逐文件历史台账）集中在 [`docs/待办清单.md`](docs/待办清单.md)。
+- **双击即用**：发布后双击 `FileSync.exe` 即可 —— 后台服务没在跑就自动拉起（带系统托盘图标），界面已开着就把老窗口叫到前台；托盘右键菜单可「打开主窗口 / 退出后台服务」。
+- 还没做完的界面相关事项（抽屉可编辑、逐文件历史台账等）集中在 [`docs/待办清单.md`](docs/待办清单.md)。
 
 #### 2.12 凭据与安全
 
@@ -153,7 +154,7 @@ Windows 上的**低内存双目录双向同步工具**：把两个文件夹（A 
 - **USN 增量扫描未实现**：目前靠 FSW 提示 + 周期完整对账保证最终一致。
 - **桌面界面文本输入不支持输入法组合**（中文输入法候选窗）。
 - **界面内存与隔离验收（T4.6）在精简后尚未重测**；历史完整界面已移到待开发文档。
-- **没有安装包、开机自启、系统服务、后台定时器**；当前通过命令行和独立界面进程使用。
+- **没有安装包、开机自启注册、系统服务**；后台定时对账（`audit daemon`）与开机自启**注册物**（`autostart`）已有，但都要自己接。当前通过 `FileSync.exe`（单文件启动器）、命令行和独立界面进程使用。
 - **SMB 真机用例默认跳过**：需要设置环境变量指向真实共享才会运行，跳过不代表 NAS 验收完成。
 - 隔离区条目目前只在恢复摘要里计数，逐条查看/处理界面仍属后续。
 
@@ -183,6 +184,7 @@ Host ──► Engine ──► Core ──► Abstractions
   │        └─────► Platform.Windows ──► Abstractions
   └──────────────► 上述全部
 Ui ──► Abstractions（只经 IPC 与 Host 对话）
+Launcher ──► Abstractions + Platform.Windows（只做「找 exe / 起进程 / 托盘」）
 ```
 
 ### 2. 三方判定：为什么需要“基线”
@@ -297,7 +299,7 @@ dotnet format FileSync.sln --verify-no-changes --no-restore
 
 ## 三、每个项目的作用
 
-解决方案共 7 个 `src` 项目、2 个 `tests` 项目、2 个 `tools` 项目（含实验环境脚本目录）：
+解决方案共 8 个 `src` 项目、2 个 `tests` 项目、2 个 `tools` 项目（含实验环境脚本目录）：
 
 | 项目 | 类型 | 作用（通俗说明） | 依赖 |
 |---|---|---|---|
@@ -308,6 +310,7 @@ dotnet format FileSync.sln --verify-no-changes --no-restore
 | `src/FileSync.Engine` | 类库 | **同步引擎**：把一次同步的完整生命周期串起来——启动序列 → 扫描 → 三方对账 → 生成计划 → 事务执行 → 提交基线；还负责启动恢复、租约会话、监控循环、审计排期、端点不可用退避、孤儿临时文件清理、永久失败台账。它把判定、存储、平台适配组装起来，但不依赖界面和命令行。 | `Abstractions`、`Core`、`Platform.Windows`、`Storage` |
 | `src/FileSync.Host` | 可执行程序 | **宿主与命令行（CLI，Command-Line Interface，命令行界面）入口**：进程生命周期、任务仓库增删查、命令行参数与 JSON 输出、退出码契约；同时是 IPC 服务端，负责任务配置读写、任务列表分页、日志/完成项查询、预览/冲突/恢复/回收区等全部旧命令的处理。宿主是唯一能改状态的进程；垃圾回收器配置为工作站模式 + 非并发以降低内存。 | `Abstractions`、`Core`、`Engine`、`Platform.Windows`、`Storage` |
 | `src/FileSync.Ui` | 可执行窗口程序 | **桌面界面**：Win32 + GDI 自绘独立窗口，只做任务配置和日志/完成项查看三个画面。内部包含窗口绘制与消息处理、布局与按键映射、配置纯状态、日志/完成项纯状态、文本输入、二次确认、命名管道桥接。**只依赖 `Abstractions`，不引用引擎/存储，不直接写文件。** | `Abstractions` |
+| `src/FileSync.Launcher` | 可执行程序（产出 **FileSync.exe**） | **单文件启动器**：用户双击的那一个图标。它按参数分流到界面与后台服务两个入口点；双击时若后台服务没在跑就把它（带托盘图标）拉起来，再打开界面（界面已开着就把老窗口叫到前台）。**自己不碰引擎、不碰存储、不直接 P/Invoke**。 | `Abstractions`、`Platform.Windows` |
 | `tests/FileSync.Tests` | 测试项目 | **自动化测试与门禁**：判定表、随机模型、存储、崩溃与故障注入、引擎端到端、平台端点、凭据、低内存、命令行、界面纯状态与宿主契约、架构依赖门禁。同时携带 .NET 8 旧状态夹具与项目文件副本供门禁读取。 | 全部 `src` 项目 + 实验工具（引用其内存采样器） |
 | `tests/FileSync.CrashWorker` | 测试专用可执行程序 | **崩溃注入工作进程**：跑真实同步，在 5 个关键时刻（临时文件刚建、提交意图已写日志、旧版本已移走、目标已提交但日志未写完成、复制到指定百分比）写标记并停住，等父进程强杀整棵进程树，用来验证崩溃恢复。不是测试项目，只参与构建并由测试启动。 | `Engine`、`Platform.Windows`、`Storage` |
 | `tools/FileSync.Experiments` | 可执行工具 | **实验与测量工具**：端点能力探测、SMB 故障取证、扫描内存测量、低内存验收（独立进程 + 六种内存口径）、提交协议崩溃恢复、多进程租约竞争验收、日志半写崩溃恢复等。只做观测和取证，不写生产同步状态；结论沉淀在 `docs/experiments/`。 | `Abstractions`、`Engine`、`Platform.Windows`、`Storage` |
@@ -353,6 +356,13 @@ dotnet run --project src/FileSync.Host -- doctor
 
 # 启动桌面界面（默认连接本机宿主命名管道）
 dotnet run --project src/FileSync.Ui
+
+# ★ 双击即用：发布三个 exe 到同一目录（用户双击 FileSync.exe 就能用）
+pwsh -File tools/release/publish-local.ps1
+# 发布后在 artifacts/publish/Release/ 里双击 FileSync.exe：
+#   · 后台服务没在跑 → 自动拉起（带系统托盘图标）
+#   · 界面已开着 → 把老窗口叫到前台（不会开第二个窗口）
+#   · 托盘右键菜单 → 「打开主窗口」/「退出 FileSync 后台服务」（干净收尾，不是强杀）
 
 # 实验工具示例：探测一个 SMB 共享的能力
 dotnet run --project tools/FileSync.Experiments -c Release -- endpoint --unc-server 192.168.1.101 --unc-share filesync

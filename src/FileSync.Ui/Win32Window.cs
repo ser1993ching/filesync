@@ -51,6 +51,9 @@ internal sealed partial class Win32Window : IDisposable
     private const uint WS_VSCROLL = 0x00200000;
 
     private const int SW_SHOW = 5;
+
+    /// <summary>窗口最小化时恢复用。</summary>
+    private const int SW_RESTORE = 9;
     private const int CW_USEDEFAULT = unchecked((int)0x80000000);
     private const int COLOR_WINDOW_BRUSH = 5;
     private const int TRANSPARENT_BKMODE = 1;
@@ -300,8 +303,32 @@ internal sealed partial class Win32Window : IDisposable
 
     // ------------------------------------------------------------------ 消息
 
+    /// <summary>
+    /// 把窗口叫到前台（双击两次图标时，第二个实例广播激活消息）。
+    ///
+    /// 最小化时先恢复再置前：只调 <c>SetForegroundWindow</c> 的话，
+    /// 最小化的窗口不会「弹出来」，用户看起来像「点了没反应」。
+    /// </summary>
+    private void BringToFront(IntPtr hwnd)
+    {
+        if (IsIconic(hwnd))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        SetForegroundWindow(hwnd);
+    }
+
     private IntPtr OnWindowMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
     {
+        // 「把已有界面叫到前台」：第二个实例（双击两次图标）会广播这条消息。
+        // 必须在 switch 之前判：它不是 WM_APP 段的固定消息，号是注册来的。
+        if (UiActivation.MessageId != 0 && message == UiActivation.MessageId)
+        {
+            BringToFront(hwnd);
+            return IntPtr.Zero;
+        }
+
         switch (message)
         {
             case WM_PAINT:
@@ -3785,6 +3812,14 @@ internal sealed partial class Win32Window : IDisposable
     [DllImport("user32.dll", EntryPoint = "ShowWindow", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShowWindow(IntPtr hwnd, int command);
+
+    [DllImport("user32.dll", EntryPoint = "SetForegroundWindow", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "IsIconic", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hwnd);
 
     [DllImport("user32.dll", EntryPoint = "UpdateWindow", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

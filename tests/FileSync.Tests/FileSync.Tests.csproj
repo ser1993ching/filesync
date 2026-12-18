@@ -19,6 +19,8 @@
     <ProjectReference Include="..\..\src\FileSync.Core\FileSync.Core.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Engine\FileSync.Engine.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Host\FileSync.Host.csproj" />
+    <!-- 单文件启动器（FileSync.exe）：参数解析是纯函数，钉在这里测。 -->
+    <ProjectReference Include="..\..\src\FileSync.Launcher\FileSync.Launcher.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Storage\FileSync.Storage.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Ui\FileSync.Ui.csproj" />

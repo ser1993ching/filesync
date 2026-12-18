@@ -30,7 +30,7 @@ namespace FileSync.Ui;
 public static class HostBridge
 {
     /// <summary>默认管道名前缀（与 <c>SessionHost.DefaultPipePrefix</c> 同值）。</summary>
-    public const string PipePrefix = "FileSync.Host";
+    public const string PipePrefix = DesktopInstanceNames.PipePrefix;
 
     /// <summary>单行上限（字节）。超过它说明对端不是本协议，或者有人试图撑爆 UI。</summary>
     public const int MaxLineBytes = 256 * 1024;
@@ -59,30 +59,15 @@ public static class HostBridge
     /// <summary>
     /// 本机默认管道名：<c>FileSync.Host.&lt;用户 SID&gt;</c>。
     ///
-    /// 必须与 Host 侧算出来的一模一样（两边各自计算，不靠共享代码 ——
-    /// UI 只能依赖 <c>FileSync.Abstractions</c>，而 <c>SessionHost</c> 在 Host 模块里）。
+    /// ★ 与 Host 侧算出来的一模一样：两边都取
+    /// <see cref="DesktopInstanceNames.HostPipeName"/>（UI 只能依赖
+    /// <c>FileSync.Abstractions</c>，所以名字约定放在那一层）。
+    /// 以前这里是**复制一份**的，两份迟早漂移 —— 漂移的症状就是
+    /// 「UI 连不上 Host」，而 Host 明明在跑（WORKLOG §82）。
+    ///
     /// 两边都用 SID 而不是用户名：同一台机器上可能有同名不同 SID 的账号。
     /// </summary>
-    public static string DefaultPipeName()
-    {
-        string identity;
-
-        try
-        {
-            identity = OperatingSystem.IsWindows()
-                ? WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
-                : Environment.UserName;
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or InvalidOperationException)
-        {
-            identity = Environment.UserName;
-        }
-
-        // 与 Host 侧同一份过滤规则（管道名不允许 \ / : * ? " < > |）。
-        var sanitized = new string([.. identity.Where(ch => ch is not ('\\' or '/' or ':' or '*' or '?' or '"' or '<' or '>' or '|'))]);
-
-        return PipePrefix + "." + (sanitized.Length == 0 ? "unknown" : sanitized);
-    }
+    public static string DefaultPipeName() => DesktopInstanceNames.HostPipeName();
 
     /// <summary>
     /// 连上管道并取一页任务。null / 空页表示「没连上 Host」，由调用方决定怎么显示。

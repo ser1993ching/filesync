@@ -1,0 +1,17 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Launcher</RootNamespace>
+    <!-- ★ exe 名就是 FileSync：用户双击的是「FileSync」这一个图标。 -->
+    <AssemblyName>FileSync</AssemblyName>
+    <!-- 与界面/后台服务同一个应用图标（资源管理器、任务栏、Alt-Tab）。 -->
+    <ApplicationIcon>..\..\assets\filesync.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Abstractions\FileSync.Abstractions.csproj" />
+    <ProjectReference Include="..\FileSync.Platform.Windows\FileSync.Platform.Windows.csproj" />
+  </ItemGroup>
+
+</Project>
