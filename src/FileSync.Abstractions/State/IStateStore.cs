@@ -79,6 +79,14 @@ public enum StateRecordType
     //   payload：被删文件名 / 理由（count 份数 / age 天数）/ 报告时间 / 长度 / 清理时刻。
     //   压缩时必须留下（见 JournalCompactor.NeverDrop）—— 丢了就等于「删了没证据」。
     AuditReportPurged,
+
+    // 任务状态目录瘦身（待办 #31；WORKLOG §107）。
+    // StateArtifactPruned：清理器删掉了状态目录里的一个**本工具自己生成**的产物
+    //   （旧扫描索引 / 旧计划文件 / 扫描溢写段）。
+    //   payload：绝对路径 / 种类 / 字节数 / 理由（stale-index / over-limit）/ 清理时刻。
+    //   「先落这条记录再删」与永久删除审计同一纪律：删完就没证据了。
+    //   压缩时必须留下（见 JournalCompactor.NeverDrop）。
+    StateArtifactPruned,
 }
 
 /// <summary>

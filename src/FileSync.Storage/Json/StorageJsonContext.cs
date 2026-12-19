@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using FileSync.Abstractions.Leases;
+using FileSync.Storage.Cleanup;
 using FileSync.Storage.Index;
 using FileSync.Storage.Journal;
 using FileSync.Storage.Leases;
@@ -17,6 +18,7 @@ namespace FileSync.Storage;
 [JsonSerializable(typeof(ScanCheckpointData))]
 [JsonSerializable(typeof(JournalStateStore.SnapshotRecord))]
 [JsonSerializable(typeof(JournalCompactor.CompactedHeaderPayload))]
+[JsonSerializable(typeof(StateArtifactPruner.StateArtifactPrunedPayload))]
 internal sealed partial class StorageJsonContext : JsonSerializerContext;
 
 /// <summary>Storage 落盘 JSON（缩进变体）：状态清单与隔离区记录。</summary>

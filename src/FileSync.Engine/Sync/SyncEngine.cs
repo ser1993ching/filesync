@@ -11,6 +11,7 @@ using FileSync.Engine.Reconcile;
 using FileSync.Engine.Recovery;
 using FileSync.Engine.Scan;
 using FileSync.Engine.State;
+using FileSync.Storage.Cleanup;
 using FileSync.Storage.Layout;
 
 namespace FileSync.Engine.Sync;
@@ -164,6 +165,19 @@ public sealed record SyncEngineOptions
     /// 用户批准的是预览那一刻的清单，数据变了就必须重新预览。
     /// </summary>
     public string? ExpectedObservationFingerprint { get; init; }
+
+    /// <summary>
+    /// 任务状态目录瘦身配置（待办 #31）。
+    ///
+    /// null = **不做**（默认）：调用方（测试 / 工具）不主动要就不清。
+    /// 正式运行由 <c>TaskWorkspace</c> 装配（数据根 + 默认 4 GB 上限）。
+    ///
+    /// 清理发生在**每轮开头**（扫描之前）：删掉上一轮遗留的扫描索引，
+    /// 并在总量超上限时按最旧继续清理自己生成的产物。
+    /// 放在轮次开头而不是轮次末尾，是因为轮次末尾那一轮的扫描索引
+    /// 可能正被预览流程读取（预览轮次不拿租约）。
+    /// </summary>
+    public StatePruneOptions? StatePrune { get; init; }
 }
 
 /// <summary>
@@ -319,6 +333,13 @@ public sealed record SyncRunResult
 
     /// <summary>预览模式。</summary>
     public bool IsPreview => Execution is null;
+
+    /// <summary>
+    /// 本轮开头的状态目录瘦身报告（待办 #31）。
+    ///
+    /// null = 本轮没配瘦身（<see cref="SyncEngineOptions.StatePrune"/> 为 null）。
+    /// </summary>
+    public StatePruneResult? StatePrune { get; init; }
 }
 
 /// <summary>
@@ -436,6 +457,15 @@ public sealed class SyncEngine
         LeaseSession? lease,
         CancellationToken ct)
     {
+        // 0. 状态目录瘦身（待办 #31）：每轮开头删掉上一轮遗留的扫描索引，
+        //    并在总量超上限时按最旧继续清理自己生成的产物。
+        //
+        //    放在**轮次开头**而不是末尾：轮次末尾那一轮的扫描索引可能正被预览流程读着
+        //    （预览轮次只读、不拿租约），末尾删 = 把别人正在读的文件删掉。
+        //
+        //    清理失败（IO / 权限）绝不影响本轮同步：它只是 housekeeping。
+        var pruneResult = await PruneStateAsync(task, journal, ct).ConfigureAwait(false);
+
         var availability = new Dictionary<string, EndpointAvailabilityTracker>(StringComparer.Ordinal)
         {
             [SideA] = CreateTracker(SideA),
@@ -562,6 +592,7 @@ public sealed class SyncEngine
                     AuditForced = result.AuditForced,
                     ReconcileRequired = context.ReconcilePending,
                     ReconcileForced = result.ReconcileForced,
+                    StatePrune = pruneResult,
                 };
             }
             catch (EndpointSideFailureException failure)
@@ -590,6 +621,39 @@ public sealed class SyncEngine
     }
 
     private DateTimeOffset Now() => _options.Clock?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// 状态目录瘦身（待办 #31）。
+    ///
+    /// 失败一律**不影响本轮同步**：它只是 housekeeping（ housekeeping 失败最多让状态目录
+    /// 继续变大，不会让数据出错）。异常被吃掉，但会在返回的报告里留痕（Deleted / Failed）。
+    /// </summary>
+    private async Task<StatePruneResult?> PruneStateAsync(
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        if (_options.StatePrune is not { } options)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await StateArtifactPruner
+                .PruneAsync(options, journal, task.TaskId, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 清理失败不影响正确性：旧产物还在，只是状态目录继续变大。
+            return null;
+        }
+    }
 
     /// <summary>
     /// 清掉监控层的「需要对账」标记（T3.4）。

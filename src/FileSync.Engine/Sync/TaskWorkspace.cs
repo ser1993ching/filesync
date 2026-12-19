@@ -5,6 +5,7 @@ using FileSync.Engine.Plan;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Scan;
 using FileSync.Engine.State;
+using FileSync.Storage.Cleanup;
 using FileSync.Storage.Journal;
 using FileSync.Storage.Layout;
 using FileSync.Storage.Snapshots;
@@ -175,6 +176,11 @@ public sealed class TaskWorkspace : IDisposable
 
             // 多客户端任务租约（T2.4 Host 侧开关）：null = 不接管（默认，单客户端）。
             Lease = lease,
+
+            // 任务状态目录瘦身（待办 #31）：每轮开头删掉上一轮遗留的扫描索引，
+            // 并在总量超上限（默认 4 GB）时按最旧继续清理自己生成的产物。
+            // 数据根就是本任务的数据目录 —— 清理只认本工具自己的命名，不碰别的。
+            StatePrune = new StatePruneOptions { DataRoot = Layout.DataRoot },
         };
     }
 

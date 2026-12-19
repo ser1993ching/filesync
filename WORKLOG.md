@@ -34,7 +34,13 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§106 文件夹选择框换成现代 IFileDialog）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-20，§107 任务状态目录瘦身 = 待办 #31）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1727 项 = 1695 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿。
+  新增 `StateArtifactPruner`（Storage 层）：每轮开头删掉不再被使用的旧扫描索引，
+  状态目录总量超上限（默认 4 GB）时按最旧继续清自己生成的产物（计划文件 / 溢写段）；
+  三条纪律：只删自己生成的命名 / 只删不在用中的（续扫索引 + 刚写完的受保护）/ 删了写审计
+  （新记录类型 `StateArtifactPruned`，压缩时永不丢）。
+- **上一轮门禁（2026-12-19，§106 文件夹选择框换成现代 IFileDialog）**：Build 12 项目 0 警告 / 0 错误；
   Test **1714 项 = 1682 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿；
   `-NativeAot` 三项目 publish 0 告警（Ui exe 5.16 MB）。
   `Win32FolderPicker` 换成现代 `IFileOpenDialog`（手写 COM vtable 槽位 + GUI 线程 STA），
@@ -190,6 +196,16 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 （手写 COM vtable：GUID/槽位逐个对 SDK；`CoCreateInstance` → 选项 `FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST`
 → `SHCreateItemFromParsingName` 设初始目录 → `GetResult`/`GetDisplayName` 取路径），失败回退旧实现。
 测试 1714 = 1682 通过 / 32 跳过 / 0 失败（新增 `Win32FolderPickerTests` 3 项，含真 COM 不弹窗的配置读回）。
+
+**任务状态目录瘦身已落（§107，2026-12-20，待办 #31）**：每轮开头删掉不再被使用的旧扫描索引
+（`scans/<侧>/scan-<epoch>.idx` 从此不再无限堆积），状态目录总量超上限（默认 4 GB）时按最旧继续清
+自己生成的产物（计划文件 / 扫描溢写段 / 剩余索引）。三条纪律：**只删自己生成的命名**、
+**只删不在用中的**（被 checkpoint 指着的续扫索引 + 刚写完 10 分钟内的文件受保护）、**删了写审计**
+（新记录类型 `StateArtifactPruned`，进 `JournalCompactor.NeverDrop`，压缩不许丢）。
+接线：`SyncEngineOptions.StatePrune`（null = 不做）→ `TaskWorkspace` 默认装配 → 引擎在**轮次开头**调用
+（末尾删会打断正在读索引的预览流程）→ `SyncRunResult.StatePrune` 可观测。
+测试 1727 = 1695 通过 / 32 跳过 / 0 失败（新增 `StatePruneTests` 13 项）。
+
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -3265,3 +3281,89 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - 待办 #31（任务状态目录膨胀）、#29 剩余四条（旧回收区迁移 / 规范文档 / `stateRoots` 生效值 / 清理器边界）未做。
 - 现代对话框的真机点击验收（选目录 / 取消 / 新建文件夹）留给真机点一次。
 
+
+
+## 107. 任务状态目录瘦身：旧扫描索引清理 + 总量上限 + 审计（待办 #31，2026-12-20）
+
+### 107.1 背景与做法
+
+- **背景**：`scans/<侧>/scan-<epoch>.idx` **每轮生成一份，旧索引从不删**
+  （扫描器只清 `scan-*.idx.tmp` 与 checkpoint），`plans/plan-<id>.plan` 每轮也生成一份也不删，
+  任务状态目录**没有任何上限**（待办 #31）。结果是状态目录一轮轮变大，且没人说得清哪一份还能用。
+- **新组件**：`src/FileSync.Storage/Cleanup/StateArtifactPruner.cs`（放在 Storage 层：
+  它只依赖 Abstractions 的 `IStateStore` 与 Storage 自己的布局 / checkpoint 知识，不碰引擎）。
+- **三条纪律**（缺一条就会变成「删用户文件」）：
+  1. **只删自己生成的**：只认本工具的命名 ——
+     `scans/<侧>/scan-<32 位十六进制>.idx`、`plans/plan-<32 位十六进制>.plan`（含 `.tmp` / `.dir-delete` 临时段）、
+     `scans/spill/**/run-*.tmp`。名字对不上的一律不碰（用户 / 第三方工具的文件）。
+  2. **只删不在用中的**：
+     - **被 checkpoint 指着的部分索引受保护**（中断的扫描要靠它续扫）；
+     - **最后修改时间在 `MinimumAge`（默认 10 分钟）内的文件一律视为在用**。
+  3. **删了要留证据**：**先落审计记录再删**（与永久删除审计同一纪律）——
+     新记录类型 `StateRecordType.StateArtifactPruned`（路径 / 种类 / 字节 / 理由 / 时刻），
+     并加进 `JournalCompactor.NeverDrop`：**压缩不许吃掉「删了什么」的证据**。
+- **两步清理**：
+  1. **常规**：删掉不再被使用的旧扫描索引（上一轮 / 上上轮的产物）；
+  2. **超上限**：状态目录总量 > `MaxTotalBytes`（默认 **4 GB**）时，按最旧优先继续清理自己生成的产物
+     （计划文件 / 溢写段 / 剩余索引）。计划文件**不在常规清理范围**里 —— 它是那一轮的取证材料，
+     只在总量超限时才按最旧清。
+- **接线**：`SyncEngineOptions.StatePrune`（**null = 不做**，默认关）→
+  `TaskWorkspace.BuildEngineOptions` 装配（数据根 + 默认 4 GB 上限）→
+  引擎在**每轮开头**调用（`RunRoundAsync` 开头）→ 结果挂在 `SyncRunResult.StatePrune`（可观测）。
+- **为什么放在轮次开头而不是轮次末尾**：轮次末尾那一轮的扫描索引**可能正被预览流程读着**
+  （Host 的 `BuildPreviewAsync` 在同步轮次返回后才去读 `result.ScanA.IndexPath`，
+  而**预览轮次不拿租约** —— 它只读不写）→ 末尾删 = 把别人正在读的文件删掉。
+  开头删时，上一轮的索引已经没人要了（预览索引早就落成 `preview/*.jsonl` 了）。
+- **失败不许影响同步**：清理是 housekeeping，IO / 权限失败一律被吃掉（`PruneStateAsync`），
+  最坏结果只是状态目录继续变大，绝不能把已经成功的同步变成失败。
+
+### 107.2 数字与验证
+
+- **门禁**（2026-12-20）：Build 12 项目 **0 错误 0 警告**；
+  Test **1727 项 = 1695 通过 / 32 跳过 / 0 失败**（新增 13 项）；Format 干净；随机模型 40 种子全绿。
+- **新增测试** `tests/FileSync.Tests/StatePruneTests.cs`（13 项）：
+  1. 旧扫描索引下一轮开头被删（两侧都删）；
+  2. **续扫要用的部分索引受保护**（写了真 checkpoint 指着它 → 不删，且进 `Skipped` 明细）；
+  3. checkpoint 本身永远不被删；
+  4. 刚写完的索引视为在用（默认 10 分钟门槛）；
+  5. **超上限按最旧先清**（总量 4000 / 上限 2500 → 删最旧两个计划，最新的留下；
+     非候选的 `journal/state.log` 占着空间也不许删）；
+  6. 没超上限时计划文件不动；
+  7. **清无可清时如实报告仍然超限**（不许假装达标）；
+  8. **不认识的文件一律不动**（`notes.txt` / `plans/keep-me.txt` / `scans/a/scan-notanepoch.idx`）；
+  9. 溢写段（`run-*.tmp`）属于自己生成的产物，会被清；
+  10. **每个被删的文件都有审计记录**（真 journal 落盘 → 读回校验路径 / 种类 / 字节 / 理由 / 任务号）；
+  11. **审计记录压缩后必须保留**（进 `NeverDrop` 的实测）；
+  12. **引擎跑两轮 → 上一轮的索引被删掉**（真文件系统端到端：每侧只剩本轮那一份；
+      计划文件按上限清 → 两轮各留一份）。
+- **AOT 复核**：`publish-local.ps1 -NativeAot -Runtime win-x64` 三项目 **0 告警**
+  （Host 9,579,520 B / Ui 5,155,328 B / Launcher 2,378,752 B），产物 `version` 冒烟通过。
+  新增的 JSON 载荷走源生成上下文（`StorageJsonContext.StateArtifactPrunedPayload`），反射式 JSON 仍是编译错。
+
+### 107.3 坑
+
+1. **「删旧索引」不能放在轮次末尾**：预览流程在轮次返回**之后**才读那一轮的索引，
+   而预览轮次不拿租约 → 末尾删会把预览读崩。开头删才是安全的那一侧。
+2. **续扫索引必须自己去找**：清理器不知道「哪份索引还在续扫」——
+   得去读每个侧目录里的 `scan.ckpt`，看它指向哪个 `PartialIndexFileName`，那个文件受保护。
+   忘了这一步 = 续扫的前提被清掉（不会错，但会退化成整轮重扫）。
+3. **`MinimumAge`（10 分钟）不是保守，是必需**：预览轮次只读不写、不拿租约，
+   与正式轮次可能重叠；没有年龄门槛就会出现「清理器把预览正在读的索引删了」。
+   代价只是多留几分钟的旧产物。
+4. **审计必须「先落再删」**：journal 追加与 `File.Delete` 之间有一个窗口，
+   顺序反了就可能「删了但没有证据」。这条与永久删除审计同源，别图省事调换。
+5. **回收区条目的「创建时间」取的是文件最后写入时间**，不是日期桶 ——
+   写「过期条目」的测试时按日期桶想当然会造出「没过期」的条目（用例第一次就是这么红的）。
+6. **枚举状态目录要能跳过打不开的目录**：共享掉线 / 权限拒绝时 `Directory.GetFiles` 会抛，
+   清理器必须跳过而不是让整轮同步失败（它只是 housekeeping）。
+
+### 107.4 没做
+
+- **上限与门槛暂不可配**：`MaxTotalBytes`（4 GB）、`MinimumAge`（10 分钟）、`MaxFilesPerPass`（200）
+  都是代码常量，CLI / UI 没有入口（另开待办）。
+- **journal 段没有可清的东西**：当前实现是**单文件** `journal/state.log`
+  （`StateLayout.JournalSegmentPath` 定义了但没有任何写入方），因此不存在「过期 journal 段」；
+  journal 的体积由既有 `JournalCompactor` 压缩负责（`journal --compact`）。
+- **预览索引（`preview/*.jsonl`）不由本清理器管**：Host 侧自己只留最新一份
+  （`DeleteOtherPreviewIndexes`）；它们计入总量，但不进候选集（正在被 UI 读）。
+- **状态目录总量没有暴露到 `status --json`**：现在只能看到 `planFileCount` 等分项，看不到总量与上限。
