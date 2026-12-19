@@ -37,14 +37,19 @@ public sealed class UiSkeletonTests
         // 右栏：列表 + 详情 == 正文高度
         Assert.Equal(layout.SummaryHeight, layout.DetailHeight + layout.DetailInfoHeight);
 
-        // 正文 + 底栏 == 客户区高度
-        Assert.Equal(layout.ClientHeight, layout.SummaryHeight + layout.ActionBarHeight);
+        // 正文 + 顶部工具条 + 底部状态行 == 客户区高度
+        Assert.Equal(layout.ClientHeight, layout.ToolbarHeight + layout.SummaryHeight + layout.ActionBarHeight);
+
+        // 工具条在最上方，正文紧跟在它下面
+        Assert.Equal(layout.ToolbarTop + layout.ToolbarHeight, layout.SummaryTop);
+        Assert.Equal(layout.ToolbarTop + layout.ToolbarHeight, layout.DetailTop);
 
         // 列表区不与详情区重叠（详情从列表底部开始）
         Assert.Equal(layout.DetailTop + layout.DetailHeight, layout.DetailInfoTop);
 
         // 底栏在正文之下
-        Assert.Equal(layout.SummaryHeight, layout.ActionBarTop);
+        Assert.Equal(layout.ToolbarTop + layout.ToolbarHeight + layout.SummaryHeight, layout.ActionBarTop);
+        Assert.Equal(layout.ActionBarTop + layout.ActionBarHeight, layout.ClientHeight);
     }
 
     [Theory]

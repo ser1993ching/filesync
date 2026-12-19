@@ -94,6 +94,9 @@ public sealed class Win32UnicodeInteropTests
         "CharNext",
         "CharPrev",
         "LoadString",
+        // shell32
+        "SHBrowseForFolder",
+        "SHGetPathFromIDList",
     };
 
     /// <summary>
@@ -277,11 +280,16 @@ public sealed class Win32UnicodeInteropTests
         "user32.dll" => GetModuleHandle("user32.dll"),
         "gdi32.dll" => GetModuleHandle("gdi32.dll"),
         "kernel32.dll" => GetModuleHandle("kernel32.dll"),
+        "shell32.dll" => GetModuleHandle("shell32.dll"),
+        "ole32.dll" => LoadLibrary("ole32.dll"),
         _ => IntPtr.Zero,
     };
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetModuleHandleW", ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr GetModuleHandle(string moduleName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadLibraryW", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr LoadLibrary(string fileName);
 
     [DllImport("kernel32.dll", EntryPoint = "GetProcAddress", ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr GetProcAddress(IntPtr module, string procedureName);

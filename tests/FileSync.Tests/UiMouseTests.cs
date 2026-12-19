@@ -22,15 +22,16 @@ public sealed class UiMouseTests
     }
 
     [Fact]
-    public void 文件双列底栏有筛选按钮()
+    public void 文件双列命令条含重新分析与返回_不重复工具条控件()
     {
         var commands = UiCommandBar.For(UiScreen.FilePair, new UiCommandState());
-        var filter = commands.Single(c => c.Action == UiAction.EditFilter);
 
-        Assert.Equal("筛选", filter.Label);
-        Assert.False(string.IsNullOrWhiteSpace(filter.Description));
-        Assert.Equal("F", filter.Shortcut);
-        Assert.True(filter.Enabled);
+        Assert.Contains(commands, c => c.Action == UiAction.Refresh && c.Label == "重新分析");
+        Assert.Contains(commands, c => c.Action == UiAction.Escape && c.Label == "返回");
+        Assert.Contains(commands, c => c.Action == UiAction.Help && c.Label == "帮助");
+
+        // 筛选 / 类别 / 详细配置由顶部工具条控件承担，命令条不重复摆。
+        Assert.DoesNotContain(commands, c => c.Action is UiAction.EditFilter or UiAction.FocusNext or UiAction.CategoryNext or UiAction.CategoryPrevious);
     }
 
     // ---------------------------------------------------------------- 工具条控件

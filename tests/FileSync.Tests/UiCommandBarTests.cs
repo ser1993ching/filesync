@@ -13,8 +13,7 @@ namespace FileSync.Tests;
 /// </summary>
 public sealed class UiCommandBarTests
 {
-    private static UiRect Bar(UiLayout layout) =>
-        new(0, layout.ActionBarTop, layout.ClientWidth, layout.ClientHeight);
+    private static UiRect Bar(UiLayout layout) => layout.CommandBarArea;
 
     private static IReadOnlyList<UiCommandPlacement> Place(UiScreen screen, UiCommandState state, int width, int height, int dpi = 96)
     {
@@ -116,15 +115,19 @@ public sealed class UiCommandBarTests
     }
 
     [Fact]
-    public void 文件双列_抽屉与隐藏已排除的标签随状态变化()
+    public void 文件双列_隐藏已排除标签随状态变化_不再重复工具条控件()
     {
         var closed = UiCommandBar.For(UiScreen.FilePair, new UiCommandState(DrawerOpen: false, HideExcluded: false));
         var open = UiCommandBar.For(UiScreen.FilePair, new UiCommandState(DrawerOpen: true, HideExcluded: true));
 
-        Assert.Equal("详细配置", closed.Single(c => c.Action == UiAction.FocusNext).Label);
-        Assert.Equal("收起详细", open.Single(c => c.Action == UiAction.FocusNext).Label);
         Assert.Equal("隐藏已排除", closed.Single(c => c.Action == UiAction.ToggleHideExcluded).Label);
         Assert.Equal("显示已排除", open.Single(c => c.Action == UiAction.ToggleHideExcluded).Label);
+
+        // 类别 / 筛选 / 详细配置已经由文件双列工具条上的控件承担，命令条不再重复摆一遍。
+        foreach (var action in new[] { UiAction.FocusNext, UiAction.EditFilter, UiAction.CategoryPrevious, UiAction.CategoryNext })
+        {
+            Assert.DoesNotContain(closed, c => c.Action == action);
+        }
     }
 
     [Fact]
@@ -152,7 +155,7 @@ public sealed class UiCommandBarTests
     [InlineData(UiScreen.ConfigDetail, 1200, 800, 144)]
     [InlineData(UiScreen.FilePair, 1200, 800, 144)]
     [InlineData(UiScreen.TaskList, 1920, 1080, 192)]
-    public void 按钮都落在底栏内_互不重叠(UiScreen screen, int width, int height, int dpi)
+    public void 按钮都落在顶部工具条内_互不重叠(UiScreen screen, int width, int height, int dpi)
     {
         var layout = UiLayout.Compute(width, height, dpi);
         var placements = Place(screen, new UiCommandState(HasSelection: true, OnExcludeRule: true, HasTaskId: true), width, height, dpi);
@@ -166,8 +169,8 @@ public sealed class UiCommandBarTests
             Assert.True(rect.Width > 0, placements[i].Command.Label);
             Assert.True(rect.Height > 0, placements[i].Command.Label);
             Assert.True(rect.Left >= 0, placements[i].Command.Label);
-            Assert.True(rect.Top >= layout.ActionBarTop, placements[i].Command.Label);
-            Assert.True(rect.Bottom <= layout.ClientHeight, placements[i].Command.Label);
+            Assert.True(rect.Top >= layout.ToolbarTop, placements[i].Command.Label);
+            Assert.True(rect.Bottom <= layout.ToolbarTop + layout.ToolbarHeight, placements[i].Command.Label);
             Assert.True(rect.Right <= layout.ClientWidth, placements[i].Command.Label);
 
             for (var j = i + 1; j < placements.Count; j++)

@@ -15,7 +15,7 @@ public sealed class UiLogPanelTests
         var layout = UiLayout.Compute(width, height, dpi);
         var area = new UiRect(
             layout.SummaryLeft,
-            layout.SummaryTop + 26,
+            layout.SummaryTop,
             layout.SummaryLeft + layout.SummaryWidth,
             layout.SummaryTop + layout.SummaryHeight);
 
@@ -168,18 +168,18 @@ public sealed class UiLogPanelTests
     }
 
     [Fact]
-    public void 列表行命中不会把标题条当数据行()
+    public void 列表行命中不会把顶部工具条当数据行()
     {
-        // 真实布局里 DetailTop = 0，但绘制用的 DetailArea 从 DetailTop + 26 开始。
+        // 顶部工具条之后才是明细区：绘制与命中现在都从 DetailTop 开始（不再另加 26px 标题条）。
         var layout = UiLayout.Compute(1400, 720, 96);
         var area = new UiRect(
             layout.DetailLeft,
-            layout.DetailTop + 26,
+            layout.DetailTop,
             layout.DetailLeft + layout.DetailWidth,
             layout.DetailTop + layout.DetailHeight);
 
-        // 标题条那一条（y = 0..25）不属于列表区。
-        Assert.Equal(-1, UiRowHits.RowAt(area, layout.RowHeight, 0, 0, 20, layout.DetailLeft + 10, 10));
+        // 工具条区域（y < DetailTop）不属于列表区。
+        Assert.Equal(-1, UiRowHits.RowAt(area, layout.RowHeight, 0, 0, 20, layout.DetailLeft + 10, layout.DetailTop - 1));
 
         // 点绘制出来的第 1 行就是第 0 条字段（不是第 1 条）。
         Assert.Equal(0, UiRowHits.RowAt(area, layout.RowHeight, 0, 0, 20, layout.DetailLeft + 10, area.Top + 2));

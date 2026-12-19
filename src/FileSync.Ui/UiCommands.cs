@@ -23,7 +23,8 @@ public readonly record struct UiRect(int Left, int Top, int Right, int Bottom)
 }
 
 /// <summary>
-/// 底栏按钮（可点击）。
+/// 操作按钮（可点击）。现在统一落在**顶部工具条**（标题行下方），不再堆在界面底部；
+/// 底部只留一行状态 / 错误提示。
 ///
 /// <see cref="Description"/> 只显示在右侧「快捷键与操作说明」板块里，不在按钮上；
 /// 条件允许时按钮可以同簇显示图标，但**不再把键名印在按钮上**（面上不出现键盘操作说明）。
@@ -67,12 +68,12 @@ public readonly record struct UiCommandState(
 public readonly record struct UiCommandPlacement(UiRect Rect, UiCommand Command);
 
 /// <summary>
-/// 底栏按钮的**目录 + 布局 + 命中**（纯函数，无 Win32）。
+/// 操作按钮的**目录 + 布局 + 命中**（纯函数，无 Win32）。
 ///
 /// ### 为什么放在纯逻辑里
 ///
 /// <list type="number">
-/// <item>布局是「给定底栏矩形算出每个按钮的矩形」，和 <see cref="UiLayout"/> 一样可穷举测试
+/// <item>布局是「给定顶部工具条矩形算出每个按钮的矩形」，和 <see cref="UiLayout"/> 一样可穷举测试
 /// （极小窗口、高 DPI 溢出、禁用态）；</item>
 /// <item>绘制和命中都调 <see cref="Place"/>，不会出现两份几何各自漂移。</item>
 /// </list>
@@ -107,7 +108,7 @@ public static class UiCommandBar
         UiScreen.TaskList =>
         [
             new(UiAction.Confirm, "打开", "打开选中任务的文件双列对比画面，逐条看两侧差异。", "Enter", Enabled: state.HasSelection),
-            new(UiAction.NewTask, "新建", "新建一条同步任务配置。", "N"),
+            new(UiAction.NewTask, "新建", "新建任务：选择 A / B 两个目录即可，任务名自动生成，其余用默认值。", "N"),
             new(UiAction.OpenConfig, "编辑配置", "打开选中任务的配置详情，逐字段编辑（校验在 Host）。", "E", Enabled: state.HasSelection),
             new(UiAction.OpenLogs, "日志", "查看选中任务的日志文件与最近完成项。", "L", Enabled: state.HasSelection),
             new(UiAction.DeleteTask, "删除", "删除选中任务配置（只删配置，不删同步目录与状态数据），需二次确认。", "D", Enabled: state.HasSelection, Destructive: true),
@@ -118,7 +119,7 @@ public static class UiCommandBar
         UiScreen.ConfigDetail =>
         [
             new(UiAction.SaveConfig, "保存", "保存当前配置：由 Host 校验后写入，并把回读结果覆盖草稿。", "S", Primary: true),
-            new(UiAction.Confirm, "编辑/切换", "编辑当前选中的字段：文本类型打开输入框，枚举与开关切换取值（点该行同效）。", "Enter"),
+            new(UiAction.Confirm, "编辑/切换", "编辑当前选中的字段：A/B 端目录打开文件夹选择框，文本打开输入框，枚举与开关切换取值（点该行同效）。", "Enter"),
             new(UiAction.AddRule, "新增规则", "新增一条排除规则（相对路径通配）。", "A"),
             new(UiAction.RemoveRule, "删除规则", "删除选中的排除规则。", "Delete", Enabled: state.OnExcludeRule, Destructive: true),
             new(UiAction.OpenLogs, "日志", "查看该任务的日志与完成项（需先保存配置）。", "L", Enabled: state.HasTaskId),
@@ -137,11 +138,8 @@ public static class UiCommandBar
 
         UiScreen.FilePair =>
         [
-            new(UiAction.FocusNext, state.DrawerOpen ? "收起详细" : "详细配置", state.DrawerOpen ? "收起右侧任务配置抽屉。" : "展开右侧任务配置抽屉（只读展示当前任务配置）。", "Tab"),
+            // 类别 / 筛选 / 详细配置 已由文件双列工具条上的控件直接承担（不重复摆按钮）。
             new(UiAction.ToggleHideExcluded, state.HideExcluded ? "显示已排除" : "隐藏已排除", "切换是否隐藏被排除规则跳过的文件。", "Space"),
-            new(UiAction.CategoryPrevious, "上一类别", "筛选类别向前切换（全部 / 各差异类别）。", "←"),
-            new(UiAction.CategoryNext, "下一类别", "筛选类别向后切换（全部 / 各差异类别）。", "→"),
-            new(UiAction.EditFilter, "筛选", "输入路径关键字筛选文件列表（回车生效，Esc 取消）。", "F"),
             new(UiAction.Refresh, "重新分析", "重新发起只读预览，分析两侧差异。", "F5"),
             new(UiAction.Escape, "返回", "返回任务列表；抽屉展开时先收起抽屉。", "Esc"),
             new(UiAction.Help, "帮助", "打开全部画面的快捷键与操作说明。", "F1"),
@@ -168,10 +166,10 @@ public static class UiCommandBar
     }
 
     /// <summary>
-    /// 把命令排进底栏的按钮行。返回的矩形保证都在底栏内、互不重叠。
+    /// 把命令排进给定的工具条矩形（按钮垂直居中）。返回的矩形保证都在矩形内、互不重叠。
     /// </summary>
     /// <param name="commands">命令目录（<see cref="For"/> 的结果）。</param>
-    /// <param name="bar">底栏矩形（<c>Left=0, Top=ActionBarTop, Right=ClientWidth, Bottom=ClientHeight</c>）。</param>
+    /// <param name="bar">按钮所在矩形（窗口里传 <see cref="UiLayout.CommandBarArea"/>）。</param>
     /// <param name="rowHeight">正文行高（DPI 缩放后）。</param>
     /// <param name="dpi">窗口 DPI（绝对值，96 = 100%）。</param>
     public static IReadOnlyList<UiCommandPlacement> Place(
@@ -187,17 +185,19 @@ public static class UiCommandBar
         var gap = Math.Max(2, (int)Math.Round(ButtonGapPx * scale));
         var inset = Math.Max(4, (int)Math.Round(InsetPx * scale));
 
-        var top = bar.Top + Math.Max(2, (int)Math.Round(6 * scale)) + Math.Max(1, rowHeight) + Math.Max(1, (int)Math.Round(2 * scale));
+        var verticalPad = Math.Max(2, (int)Math.Round(2 * scale));
         var height = Math.Min(
             Math.Max(12, (int)Math.Round(ButtonHeightPx * scale)),
-            bar.Bottom - top - Math.Max(2, (int)Math.Round(4 * scale)));
+            Math.Max(0, bar.Height - (2 * verticalPad)));
 
         var placements = new List<UiCommandPlacement>(commands.Count);
 
-        if (height < 8 || bar.Width <= inset * 2)
+        if (height < 8 || bar.Width <= inset * 2 || bar.Height <= 0)
         {
             return placements;
         }
+
+        var top = bar.Top + Math.Max(0, (bar.Height - height) / 2);
 
         // 1) 钉在右侧的按钮：帮助最右，返回在它左边。从后往前摆。
         var cursor = bar.Right - inset;
@@ -339,7 +339,7 @@ public static class UiShortcuts
             new("Tab / Shift+Tab", "切换焦点区"),
             new("Enter", "打开选中任务的文件双列对比（双击同效）"),
             new("E", "编辑选中任务的配置"),
-            new("N", "新建任务配置"),
+            new("N", "新建任务（选择两个目录，任务名自动生成）"),
             new("D", "删除选中任务配置"),
             new("L", "查看日志与完成项"),
             new("F5", "刷新当前页"),
@@ -352,7 +352,7 @@ public static class UiShortcuts
             new("↑ / ↓", "选择字段"),
             new("PgUp / PgDn", "翻页"),
             new("Home / End", "跳到首行 / 末行"),
-            new("Enter", "编辑 / 切换当前字段（点该行同效）"),
+            new("Enter", "编辑 / 切换当前字段（A/B 端目录打开文件夹选择框；点该行同效）"),
             new("A", "新增排除规则"),
             new("Delete", "删除选中的排除规则"),
             new("S", "保存配置（Host 校验）"),
@@ -400,8 +400,9 @@ public static class UiShortcuts
     [
         new("Y", "确认层：确认执行"),
         new("N / Esc", "确认层：取消"),
-        new("Enter", "输入框：提交"),
-        new("Esc", "输入框 / 帮助：取消 / 关闭"),
+        new("↑ / ↓", "新建任务框：选择字段"),
+        new("Enter", "新建任务框：浏览选中目录 / 在「创建」上确认；输入框：提交"),
+        new("Esc", "输入框 / 帮助 / 新建任务框：取消 / 关闭"),
         new("← / →", "输入框：移动光标"),
     ];
 
@@ -650,6 +651,12 @@ public static class UiOverlays
     /// <param name="dpi">窗口 DPI。</param>
     public static (UiRect Primary, UiRect Secondary) InputButtons(UiRect area, int dpi) =>
         PairButtons(area, dpi, "确定", "取消");
+
+    /// <summary>新建任务对话框的两个按钮：创建在左，取消在右。</summary>
+    /// <param name="area">对话框矩形。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static (UiRect Primary, UiRect Secondary) NewTaskButtons(UiRect area, int dpi) =>
+        PairButtons(area, dpi, "创建", "取消");
 
     /// <summary>帮助层的「关闭」按钮（右下角）。</summary>
     /// <param name="area">浮层矩形。</param>

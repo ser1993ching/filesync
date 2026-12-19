@@ -126,6 +126,7 @@ internal sealed partial class Win32Window : IDisposable
     private static readonly uint ColorDanger = UiTheme.Danger;
     private static readonly uint ColorSuccess = UiTheme.Success;
     private static readonly uint ColorWarning = UiTheme.Warning;
+    private static readonly uint ColorSunken = UiTheme.Sunken;
 
     private readonly string _title;
     private readonly string? _pipeName;
@@ -157,6 +158,9 @@ internal sealed partial class Win32Window : IDisposable
     // 配置详情
     private readonly UiConfigView _config = new();
     private int _configScrollTop;
+
+    // 新建任务快速对话框（只收 A / B 目录 + 自动任务名）
+    private readonly UiNewTaskView _newTask = new();
 
     // 日志与完成项
     private readonly UiLogView _logs = new();
@@ -212,6 +216,9 @@ internal sealed partial class Win32Window : IDisposable
 
     /// <summary>配置页状态（测试与诊断用）。</summary>
     public UiConfigView ConfigView => _config;
+
+    /// <summary>新建任务对话框状态（测试与诊断用）。</summary>
+    public UiNewTaskView NewTaskView => _newTask;
 
     /// <summary>日志与完成项状态（测试与诊断用）。</summary>
     public UiLogView LogView => _logs;
@@ -436,7 +443,7 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_screen == UiScreen.FilePair)
         {
-            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+            RefreshPairLayout();
         }
 
         EnsureTaskSelectionVisible();
@@ -457,7 +464,7 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_screen == UiScreen.FilePair)
         {
-            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+            RefreshPairLayout();
         }
 
         if (_screen == UiScreen.TaskList && _page.Available && _windowHandle == hwnd)
@@ -524,6 +531,44 @@ internal sealed partial class Win32Window : IDisposable
                         _input.Insert(pasted);
                     }
 
+                    break;
+
+                default:
+                    break;
+            }
+
+            InvalidateRect(hwnd, IntPtr.Zero, false);
+            return;
+        }
+
+        // 新建任务对话框独占键盘（↑↓ 选行，Enter 浏览目录 / 创建，Esc 取消）。
+        if (_newTask.Active)
+        {
+            switch (virtualKey)
+            {
+                case UiKeyMap.VkUp:
+                    _newTask.Move(-1);
+                    break;
+
+                case UiKeyMap.VkDown:
+                case UiKeyMap.VkTab:
+                    _newTask.Move(1);
+                    break;
+
+                case UiKeyMap.VkReturn:
+                    if (_newTask.SelectedRow == UiNewTaskRow.Create)
+                    {
+                        SubmitNewTask();
+                    }
+                    else
+                    {
+                        PickNewTaskRoot(_newTask.SelectedRow);
+                    }
+
+                    break;
+
+                case UiKeyMap.VkEscape:
+                    _newTask.Close();
                     break;
 
                 default:
@@ -752,6 +797,12 @@ internal sealed partial class Win32Window : IDisposable
     /// <summary>浮层上的点击（确认 / 取消 / 确定 / 关闭）。返回 true 表示这次点击已被浮层吃掉。</summary>
     private bool HandleOverlayClick(int x, int y)
     {
+        if (_newTask.Active)
+        {
+            HandleNewTaskClick(x, y);
+            return true;
+        }
+
         if (_confirm.Active)
         {
             var area = UiOverlays.ConfirmArea(_layout.ClientWidth, _layout.ClientHeight);
@@ -804,7 +855,7 @@ internal sealed partial class Win32Window : IDisposable
     private void OnMouseWheel(IntPtr hwnd, IntPtr wParam)
     {
         // 浮层开着时（模态）滚轮不该改背后的选中项 / 滚动位置。
-        if (_input.Active || _confirm.Active || _showHelp)
+        if (_input.Active || _confirm.Active || _showHelp || _newTask.Active)
         {
             return;
         }
@@ -881,6 +932,18 @@ internal sealed partial class Win32Window : IDisposable
     /// <summary>客户区坐标是否落在可点的控件上（浮层按钮 / 文件双列工具条控件 / 底栏按钮）。</summary>
     private bool IsClickableAt(int x, int y)
     {
+        if (_newTask.Active)
+        {
+            var geometry = UiNewTaskLayout.Compute(
+                _layout.ClientWidth,
+                _layout.ClientHeight,
+                _layout.RowHeight,
+                _dpi);
+
+            return UiNewTaskLayout.Hit(geometry, x, y) != UiNewTaskHit.None
+                || UiNewTaskLayout.IsBrowseAt(geometry, x, y);
+        }
+
         if (_confirm.Active)
         {
             var area = UiOverlays.ConfirmArea(_layout.ClientWidth, _layout.ClientHeight);
@@ -906,7 +969,7 @@ internal sealed partial class Win32Window : IDisposable
 
         if (_screen == UiScreen.FilePair)
         {
-            _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+            RefreshPairLayout();
 
             if (UiPairToolbar.Hit(PairChips(), x, y) is not null)
             {
@@ -1101,9 +1164,9 @@ internal sealed partial class Win32Window : IDisposable
                 break;
 
             case UiAction.NewTask:
-                _config.OpenNew();
-                _screen = UiScreen.ConfigDetail;
-                _configScrollTop = 0;
+                // 新建任务只弹一个轻量对话框（选 A/B 两个目录，任务名自动生成），
+                // 17 个高级字段等建完再进配置页改。
+                _newTask.Open();
                 _taskProblem = null;
                 break;
 
@@ -1458,6 +1521,12 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
+        if (UiConfigView.IsSyncRootField(field.Key))
+        {
+            PickConfigRoot(field);
+            return;
+        }
+
         var initial = _config.BeginEditSelected();
 
         if (initial is not null)
@@ -1466,6 +1535,26 @@ internal sealed partial class Win32Window : IDisposable
             // （否则并发数 "1" 会变成 "12" 这种静默跑偏）。
             OpenInput(field.Label, initial, selectAll: true);
         }
+    }
+
+    /// <summary>配置页的同步目录字段：打开系统文件夹选择框（只允许目录）。</summary>
+    /// <param name="field">当前选中的字段（必须是 rootA / rootB）。</param>
+    private void PickConfigRoot(UiConfigField field)
+    {
+        var current = _config.CurrentRoot(field.Key);
+        var picked = Win32FolderPicker.Pick(_windowHandle, $"选择{field.Label}", current);
+
+        if (picked is null)
+        {
+            return;
+        }
+
+        if (_config.ApplyPickedDirectory(field.Key, picked))
+        {
+            EnsureConfigSelectionVisible();
+        }
+
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
     }
 
     /// <summary>输入框的归属（同一个输入框被配置页与抽屉共用）。</summary>
@@ -1539,6 +1628,85 @@ internal sealed partial class Win32Window : IDisposable
         _input.Close();
         _inputLabel = string.Empty;
         _inputOwner = InputOwner.Config;
+    }
+
+    // ------------------------------------------------------------------ 新建任务对话框
+
+    /// <summary>在新建任务框里为 A / B 的一端打开文件夹选择框。</summary>
+    /// <param name="row">目标行。</param>
+    private void PickNewTaskRoot(UiNewTaskRow row)
+    {
+        if (row == UiNewTaskRow.Create)
+        {
+            return;
+        }
+
+        _newTask.Select(row);
+
+        var title = row == UiNewTaskRow.RootA ? "选择 A 端目录" : "选择 B 端目录";
+        var picked = Win32FolderPicker.Pick(_windowHandle, title, _newTask.CurrentRoot(row));
+
+        if (picked is not null)
+        {
+            _newTask.SetRoot(row, picked);
+        }
+
+        InvalidateRect(_windowHandle, IntPtr.Zero, false);
+    }
+
+    /// <summary>提交新建任务（只发 SaveTaskConfig，校验全在 Host）。</summary>
+    private void SubmitNewTask()
+    {
+        if (!_newTask.TryBuildConfig(out var config, out var error))
+        {
+            _newTask.SetProblem(error!);
+            return;
+        }
+
+        var (response, sendError) = HostBridge.Send<SaveTaskConfigResponse>(
+            new SaveTaskConfigRequest { Config = config },
+            _pipeName);
+
+        if (sendError is not null || response?.Config is null)
+        {
+            _newTask.SetProblem(sendError ?? "Host 没有返回保存后的配置。");
+            return;
+        }
+
+        var saved = response.Config;
+        _newTask.Close();
+        _taskProblem = null;
+        _taskNotice = $"已新建任务配置「{saved.Name}」。";
+        RequestTaskPageReload(0);
+        UpdateScrollBar();
+    }
+
+    private void HandleNewTaskClick(int x, int y)
+    {
+        var geometry = UiNewTaskLayout.Compute(
+            _layout.ClientWidth,
+            _layout.ClientHeight,
+            _layout.RowHeight,
+            _dpi);
+
+        switch (UiNewTaskLayout.Hit(geometry, x, y))
+        {
+            case UiNewTaskHit.RowA:
+                PickNewTaskRoot(UiNewTaskRow.RootA);
+                break;
+
+            case UiNewTaskHit.RowB:
+                PickNewTaskRoot(UiNewTaskRow.RootB);
+                break;
+
+            case UiNewTaskHit.Primary:
+                SubmitNewTask();
+                break;
+
+            case UiNewTaskHit.Secondary:
+                _newTask.Close();
+                break;
+        }
     }
 
     private void SaveConfig()
@@ -1937,7 +2105,7 @@ internal sealed partial class Win32Window : IDisposable
             };
 
             DrawPanel(dc, client, ColorBackground);
-            DrawTitle(dc);
+            DrawToolbar(dc);
 
             switch (_screen)
             {
@@ -1995,6 +2163,11 @@ internal sealed partial class Win32Window : IDisposable
             {
                 DrawHelpOverlay(dc);
             }
+
+            if (_newTask.Active)
+            {
+                DrawNewTaskOverlay(dc);
+            }
         }
         finally
         {
@@ -2002,9 +2175,44 @@ internal sealed partial class Win32Window : IDisposable
         }
     }
 
+    /// <summary>
+    /// 顶部工具条：第一行标题，第二行操作按钮。
+    ///
+    /// 旧版把按钮排在窗口最底部的底栏里（鼠标要跨整屏）；现在按钮贴在内容上方，
+    /// 底部只留一行状态 / 错误提示。
+    /// </summary>
+    private void DrawToolbar(IntPtr dc)
+    {
+        if (_layout.ToolbarHeight <= 0)
+        {
+            return;
+        }
+
+        var area = new Rect
+        {
+            Left = 0,
+            Top = _layout.ToolbarTop,
+            Right = _layout.ClientWidth,
+            Bottom = _layout.ToolbarTop + _layout.ToolbarHeight,
+        };
+
+        DrawPanel(dc, area, ColorPanel);
+        DrawPanel(dc, new Rect { Left = area.Left, Top = area.Bottom - 1, Right = area.Right, Bottom = area.Bottom }, ColorBorder);
+
+        DrawTitle(dc);
+
+        RefreshCommandBar();
+
+        foreach (var placement in _commandBar)
+        {
+            DrawCommandButton(dc, placement);
+        }
+    }
+
     private void DrawTitle(IntPtr dc)
     {
-        var rect = new Rect { Left = 12, Top = 4, Right = _layout.ClientWidth - 12, Bottom = 24 };
+        var top = _layout.ToolbarTop + 1;
+        var rect = new Rect { Left = 12, Top = top, Right = _layout.ClientWidth - 12, Bottom = top + _layout.RowHeight };
         var text = _screen switch
         {
             UiScreen.ConfigDetail => $"FileSync — 配置详情  {_config.TaskName}{(string.IsNullOrEmpty(_config.TaskId) ? "（新建）" : string.Empty)}",
@@ -2014,7 +2222,7 @@ internal sealed partial class Win32Window : IDisposable
                 : "FileSync — 任务配置",
         };
 
-        DrawTextBlock(dc, rect, text, ColorText, _fontTitle, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextBlock(dc, rect, text, ColorText, _fontTitle, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     // ------------------------------------------------------------------ 任务列表绘制
@@ -2346,7 +2554,7 @@ internal sealed partial class Win32Window : IDisposable
         {
             "还没有同步任务",
             "创建第一个任务，把两个目录配成对等的两端",
-            "用底栏的「新建」创建第一个任务",
+            "点顶部工具条的「新建」创建第一个任务",
         };
 
         var blockHeight = iconSize + gap + (rowHeight * hints.Length);
@@ -2515,7 +2723,7 @@ internal sealed partial class Win32Window : IDisposable
             DrawTextBlock(
                 dc,
                 new Rect { Left = x, Top = hintY, Right = area.Right - 8, Bottom = hintY + _layout.RowHeight },
-                "单击字段行即可编辑 / 切换取值",
+                "单击字段行即可编辑 / 切换；A/B 端目录单击打开文件夹选择框",
                 ColorMuted,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2566,13 +2774,28 @@ internal sealed partial class Win32Window : IDisposable
                 _ => string.Empty,
             };
 
+            var pickDirectory = UiConfigView.IsSyncRootField(field.Key);
+            var browseWidth = pickDirectory ? ScaleForDpi(58) : 0;
+            var valueRight = area.Right - 10 - browseWidth;
+
             DrawTextBlock(
                 dc,
-                new Rect { Left = area.Left + 16 + labelWidth, Top = top, Right = area.Right - 10, Bottom = top + rowHeight },
+                new Rect { Left = area.Left + 16 + labelWidth, Top = top, Right = valueRight, Bottom = top + rowHeight },
                 marker + field.Value,
                 index == _config.SelectedIndex ? ColorText : ColorMuted,
                 index == _config.SelectedIndex ? _fontBold : _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            if (pickDirectory)
+            {
+                DrawTextBlock(
+                    dc,
+                    new Rect { Left = valueRight + 4, Top = top, Right = area.Right - 10, Bottom = top + rowHeight },
+                    "浏览…",
+                    ColorAccentText,
+                    _fontUi,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
         }
     }
 
@@ -2866,6 +3089,11 @@ internal sealed partial class Win32Window : IDisposable
 
     private void DrawActionBar(IntPtr dc, string? message)
     {
+        if (_layout.ActionBarHeight <= 0)
+        {
+            return;
+        }
+
         var area = new Rect
         {
             Left = 0,
@@ -2875,7 +3103,19 @@ internal sealed partial class Win32Window : IDisposable
         };
 
         DrawPanel(dc, area, ColorPanel);
-        DrawFrame(dc, area, ColorBorder);
+        DrawPanel(dc, new Rect { Left = area.Left, Top = area.Top, Right = area.Right, Bottom = area.Top + 1 }, ColorBorder);
+
+        if (string.IsNullOrEmpty(message))
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = 12, Top = area.Top + 1, Right = area.Right - 12, Bottom = area.Bottom },
+                "就绪",
+                ColorMuted,
+                _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            return;
+        }
 
         var isProblem = message is not null
             && (_taskProblem == message
@@ -2883,37 +3123,26 @@ internal sealed partial class Win32Window : IDisposable
                 || _logs.Problem == message
                 || (_screen == UiScreen.FilePair && (message == _filePreviewError || message == _fileNotice)));
 
-        if (!string.IsNullOrEmpty(message))
-        {
-            // 反馈分级：错误 = 红、成功 = 绿、普通提示 = 正文色。
-            // 日志页的 Status 大多是提示（「没有日志文件」等），不能一律染成成功绿。
-            var isSuccess = !isProblem
-                && (message == _taskNotice || message == _config.Status);
+        // 反馈分级：错误 = 红、成功 = 绿、普通提示 = 正文色。
+        // 日志页的 Status 大多是提示（「没有日志文件」等），不能一律染成成功绿。
+        var isSuccess = !isProblem
+            && (message == _taskNotice || message == _config.Status);
 
-            DrawTextBlock(
-                dc,
-                new Rect { Left = 12, Top = area.Top + 6, Right = area.Right - 12, Bottom = area.Top + 6 + _layout.RowHeight },
-                message,
-                isProblem ? ColorDanger : isSuccess ? ColorSuccess : ColorText,
-                isProblem ? _fontBold : _fontUi,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
-
-        // 按钮行：不再在界面上写快捷键说明（说明统一看右侧板块 / 帮助浮层）。
-        RefreshCommandBar();
-
-        foreach (var placement in _commandBar)
-        {
-            DrawCommandButton(dc, placement);
-        }
+        DrawTextBlock(
+            dc,
+            new Rect { Left = 12, Top = area.Top + 1, Right = area.Right - 12, Bottom = area.Bottom },
+            message!,
+            isProblem ? ColorDanger : isSuccess ? ColorSuccess : ColorText,
+            isProblem ? _fontBold : _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
-    /// <summary>重算底栏按钮落位（绘制与命中共用同一份结果）。</summary>
+    /// <summary>重算顶部工具条按钮落位（绘制与命中共用同一份结果）。</summary>
     private void RefreshCommandBar()
     {
         _commandBar = UiCommandBar.Place(
             UiCommandBar.For(_screen, CommandState()),
-            new UiRect(0, _layout.ActionBarTop, _layout.ClientWidth, _layout.ClientHeight),
+            _layout.CommandBarArea,
             _layout.RowHeight,
             _dpi);
     }
@@ -2982,7 +3211,7 @@ internal sealed partial class Win32Window : IDisposable
 
         var top = _screen == UiScreen.FilePair
             ? _pairLayout.ToolbarTop + _pairLayout.ToolbarHeight
-            : _layout.DetailTop + 26;
+            : _layout.DetailTop;
         var bottom = _layout.ActionBarTop;
         var left = _layout.HelpLeft;
         var right = left + _layout.HelpWidth;
@@ -3058,7 +3287,7 @@ internal sealed partial class Win32Window : IDisposable
         }
         else
         {
-            foreach (var line in UiShortcuts.WrapByUnits("点击下方按钮，这里显示该操作的说明。", descriptionUnits))
+            foreach (var line in UiShortcuts.WrapByUnits("点击上方工具条的按钮，这里显示该操作的说明。", descriptionUnits))
             {
                 if (y + rowHeight > area.Bottom - rowHeight)
                 {
@@ -3299,6 +3528,188 @@ internal sealed partial class Win32Window : IDisposable
         DrawOverlayButton(dc, cancel, "取消", primary: true);
     }
 
+    /// <summary>新建任务对话框：只收 A / B 两个目录，任务名自动生成。</summary>
+    private void DrawNewTaskOverlay(IntPtr dc)
+    {
+        var geometry = UiNewTaskLayout.Compute(
+            _layout.ClientWidth,
+            _layout.ClientHeight,
+            _layout.RowHeight,
+            _dpi);
+
+        var area = ToRect(geometry.Area);
+
+        DrawPanel(dc, area, ColorBackground);
+        DrawFrame(dc, area, ColorAccent);
+
+        DrawTextBlock(
+            dc,
+            ToRect(geometry.Header),
+            "新建任务",
+            ColorText,
+            _fontHeading,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        DrawNewTaskPathRow(dc, geometry.RowA, geometry.BrowseA, "A 端目录", _newTask.RootA, _newTask.SelectedRow == UiNewTaskRow.RootA);
+        DrawNewTaskPathRow(dc, geometry.RowB, geometry.BrowseB, "B 端目录", _newTask.RootB, _newTask.SelectedRow == UiNewTaskRow.RootB);
+        DrawNewTaskNameRow(dc, geometry.RowName, _newTask.Name);
+        DrawNewTaskMessage(dc, geometry);
+
+        DrawOverlayButton(dc, geometry.Primary, "创建", primary: true);
+
+        if (_newTask.SelectedRow == UiNewTaskRow.Create)
+        {
+            var focus = ToRect(geometry.Primary);
+
+            DrawFrame(
+                dc,
+                new Rect { Left = focus.Left + 2, Top = focus.Top + 2, Right = focus.Right - 2, Bottom = focus.Bottom - 2 },
+                ColorAccent);
+        }
+
+        DrawOverlayButton(dc, geometry.Secondary, "取消");
+    }
+
+    private void DrawNewTaskPathRow(IntPtr dc, UiRect row, UiRect browse, string label, string value, bool selected)
+    {
+        var r = ToRect(row);
+
+        if (r.Bottom <= r.Top || r.Right <= r.Left)
+        {
+            return;
+        }
+
+        var labelWidth = Math.Min(ScaleForDpi(92), Math.Max(40, r.Right - r.Left) / 4);
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = r.Left + 2, Top = r.Top, Right = r.Left + labelWidth, Bottom = r.Bottom },
+            label,
+            selected ? ColorText : ColorMuted,
+            selected ? _fontBold : _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        var browseRect = ToRect(browse);
+        var valueRect = new Rect
+        {
+            Left = r.Left + labelWidth + 4,
+            Top = r.Top + 2,
+            Right = Math.Max(r.Left + labelWidth + 5, browseRect.Left - 6),
+            Bottom = r.Bottom - 2,
+        };
+
+        DrawPanel(dc, valueRect, ColorSunken);
+        DrawFrame(dc, valueRect, selected ? ColorAccent : ColorSelection);
+
+        var hasValue = value.Length > 0;
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = valueRect.Left + 8, Top = valueRect.Top, Right = valueRect.Right - 8, Bottom = valueRect.Bottom },
+            hasValue ? value : "（点击选择文件夹…）",
+            hasValue ? ColorText : ColorFaint,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        if (browseRect.Bottom > browseRect.Top && browseRect.Right > browseRect.Left)
+        {
+            DrawPanel(dc, browseRect, ColorBackground);
+            DrawFrame(dc, browseRect, ColorBorderStrong);
+            DrawTextBlock(
+                dc,
+                new Rect { Left = browseRect.Left + 2, Top = browseRect.Top, Right = browseRect.Right - 2, Bottom = browseRect.Bottom },
+                "浏览…",
+                ColorAccentText,
+                _fontUi,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+    }
+
+    private void DrawNewTaskNameRow(IntPtr dc, UiRect row, string name)
+    {
+        var r = ToRect(row);
+
+        if (r.Bottom <= r.Top || r.Right <= r.Left)
+        {
+            return;
+        }
+
+        var labelWidth = Math.Min(ScaleForDpi(92), Math.Max(40, r.Right - r.Left) / 4);
+
+        DrawTextBlock(
+            dc,
+            new Rect { Left = r.Left + 2, Top = r.Top, Right = r.Left + labelWidth, Bottom = r.Bottom },
+            "任务名称",
+            ColorMuted,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        var valueRect = new Rect
+        {
+            Left = r.Left + labelWidth + 4,
+            Top = r.Top + 2,
+            Right = r.Right,
+            Bottom = r.Bottom - 2,
+        };
+
+        DrawPanel(dc, valueRect, ColorPanel);
+        DrawFrame(dc, valueRect, ColorBorder);
+        DrawTextBlock(
+            dc,
+            new Rect { Left = valueRect.Left + 8, Top = valueRect.Top, Right = valueRect.Right - 8, Bottom = valueRect.Bottom },
+            name.Length > 0 ? name : "（选择目录后自动生成）",
+            name.Length > 0 ? ColorText : ColorFaint,
+            _fontUi,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    private void DrawNewTaskMessage(IntPtr dc, UiNewTaskGeometry geometry)
+    {
+        var messageRect = ToRect(geometry.Message);
+
+        if (messageRect.Bottom <= messageRect.Top || messageRect.Right <= messageRect.Left)
+        {
+            return;
+        }
+
+        var isProblem = !string.IsNullOrEmpty(_newTask.Problem);
+        var text = _newTask.Problem ?? _newTask.Status ?? string.Empty;
+        var unitPx = UiCommandBar.UnitWidthPx * (Math.Max(96, _dpi) / 96.0);
+        var maxUnits = Math.Max(8, (int)((messageRect.Right - messageRect.Left) / Math.Max(1, unitPx)));
+        var y = messageRect.Top;
+
+        foreach (var line in UiShortcuts.WrapByUnits(text, maxUnits))
+        {
+            if (y + _layout.RowHeight > messageRect.Bottom)
+            {
+                break;
+            }
+
+            DrawTextBlock(
+                dc,
+                new Rect { Left = messageRect.Left, Top = y, Right = messageRect.Right, Bottom = y + _layout.RowHeight },
+                line,
+                isProblem ? ColorDanger : ColorMuted,
+                isProblem ? _fontBold : _fontUi,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            y += _layout.RowHeight;
+        }
+
+        const string hint = "↑↓ 选择 · Enter 浏览目录 / 在「创建」上确认 · Esc 取消";
+
+        if (y + _layout.RowHeight <= messageRect.Bottom)
+        {
+            DrawTextBlock(
+                dc,
+                new Rect { Left = messageRect.Left, Top = y, Right = messageRect.Right, Bottom = y + _layout.RowHeight },
+                hint,
+                ColorFaint,
+                _fontCaption,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
     /// <summary>
     /// 帮助浮层：与右侧「快捷键与操作说明」板块**同一份内容源**（<see cref="UiShortcuts"/>、
     /// 同一个换行）—— 上方是最近一次操作的说明，下面左列是本画面快捷键、右列是浮层 / 通用快捷键。
@@ -3377,7 +3788,7 @@ internal sealed partial class Win32Window : IDisposable
             DrawTextBlock(
                 dc,
                 new Rect { Left = left, Top = y, Right = right, Bottom = y + rowHeight },
-                "点击下方按钮或按任意快捷键后，这里显示该操作的说明。",
+                "点击上方按钮或按任意快捷键后，这里显示该操作的说明。",
                 ColorFaint,
                 _fontUi,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -3559,7 +3970,7 @@ internal sealed partial class Win32Window : IDisposable
     private Rect SummaryArea() => new()
     {
         Left = _layout.SummaryLeft,
-        Top = _layout.SummaryTop + 26,
+        Top = _layout.SummaryTop,
         Right = _layout.SummaryLeft + _layout.SummaryWidth,
         Bottom = _layout.SummaryTop + _layout.SummaryHeight,
     };
@@ -3585,7 +3996,7 @@ internal sealed partial class Win32Window : IDisposable
     private Rect DetailArea() => new()
     {
         Left = _layout.DetailLeft,
-        Top = _layout.DetailTop + 26,
+        Top = _layout.DetailTop,
         Right = _layout.DetailLeft + _layout.DetailWidth,
         Bottom = _layout.DetailTop + _layout.DetailHeight,
     };

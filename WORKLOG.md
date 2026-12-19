@@ -34,7 +34,10 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§100 JSON 源生成 / NativeAOT 兼容）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§102 UI 交互优化：新建任务简化 / 文件夹选择 / 顶部工具条）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1687 项 = 1655 通过 / 32 跳过 / 0 失败**；Format 干净；Ui AOT publish 0 告警；
+  真机截图复核主界面 + 新建任务对话框布局正常。
+- **上一轮门禁（2026-12-19，§100 JSON 源生成 / NativeAOT 兼容）**：Build 12 项目 0 警告 / 0 错误；
   Test **1663 项 = 1631 通过 / 32 跳过 / 0 失败**；Format 干净；随机模型 40 种子全绿；
   src 8 个项目开 `IsAotCompatible=true`（反射式 JSON 回归直接变编译错）；AOT publish 三个 exe
   0 告警（Host 9.45 MB / Ui 5.07 MB / Launcher 2.38 MB）且产物 CLI + IPC + UI HostBridge 冒烟全过。
@@ -156,6 +159,11 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 （Send / HostPreview）全通。**默认分发形态未改**（仍框架依赖/自包含）；`publish-local.ps1` 还没加
 `-NativeAot` 开关，`docs/v3-低内存存储与扫描架构.md` §7 要求的「AOT vs 自包含对照实验」也还没落
 `docs/experiments/`（采用 AOT 前必须先补）。
+
+**UI 交互优化（§102，2026-12-19）**：新建任务从「17 个字段的配置页」改为轻量模态框（只选 A/B 两个目录，
+任务名按路径自动生成，其余用产品默认值）；同步目录改为系统文件夹选择框（`SHBrowseForFolderW`，仅目录）——
+任务列表和配置页的 A/B 端目录都点开选择框；操作按钮从底栏搬到顶部工具条（标题下），底栏只留状态行。
+测试 1687 = 1655 通过 / 32 跳过 / 0 失败，真机截图复核主界面与新建对话框。
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -2925,3 +2933,80 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
   #28 工程与文档债（D1/D2/D4/D5/D7 + README「reports/ 只进不出」等文档口径不一致清单）。
 - #19/#20/#21 从待办移入「有意保留的边界（不做）」；文档结构改为按「暂缓 / 可编码缺口 / 测量类 / 真机阻塞 / 发布缺口 / 文档债」分组。
 - 本轮只改文档（`docs/待办清单.md` + 本章），代码与门禁结论同 §100。
+
+## 102. UI 交互优化：新建任务简化 + 文件夹选择框 + 操作按钮搬到顶部（2026-12-19）
+
+**背景**：用户提三条 UI 交互问题：
+1. 创建任务太复杂，希望简化，任务名称按新增的同步路径自动生成；
+2. 同步路径目前手动输入，希望打开 dialog 选择（同步路径只选文件夹、不选文件）；
+3. 操作按钮都在界面底部，位置反人性，希望放到交互性好的地方。
+
+### 102.1 做法
+
+- **新建任务简化（`UiNewTaskView` + `UiNewTaskLayout` + `Win32Window` 模态层）**：
+  - 任务列表 `N` / 顶部「新建」不再直接打开 17 字段的配置页，而是弹「新建任务」模态框；
+    只收 A 端目录、B 端目录两项，任务名称只读显示自动生成值；其余字段全用产品默认值
+    （TwoWay / KeepBoth / Recycle / Recycle / 并发 1 / 不启用审计 / 租约关）。
+  - 提交仍走 `SaveTaskConfig`（Host 校验路径存在、不重叠、F15 等），失败把 Host 原话显示在框内、
+    对话框不关可继续改；成功后关闭弹窗、回任务列表并异步刷新第一页，状态行显示「已新建任务配置…」。
+  - 键盘：↑↓ 在三行（A / B / 创建）循环，Enter 在 A/B 行打开目录选择框、在「创建」上提交，Tab 向后，
+    Esc 取消；鼠标点 A/B 行（或行内「浏览…」按钮）直接开选择框，点创建/取消同效。弹窗是模态层，
+    开着时滚轮/键盘/底栏都不响应背后的列表。
+  - **任务名自动生成（`UiTaskNaming.FromRoots`）**：两侧目录名不同 → `A ↔ B`；同名 → 带上一级区分
+    （`work/docs ↔ backup/docs`）；再相同 → `docs（A） ↔ docs（B）`；盘符根用 `C:`；UNC 取共享/子目录名；
+    总长截到 80 字符。配置详情页新建时选目录也会自动跟随改名，**手动改过任务名后不再覆盖**；
+    编辑已有任务的目录不会自动改已有名字（避免把用户命名悄悄改掉）。
+- **文件夹选择框（`Win32FolderPicker`，纯 P/Invoke）**：
+  - 用 `SHBrowseForFolderW` + `BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX`（只允许选目录，
+    与 Host `TaskValidation`「root 必须存在且是目录」一致；文件路径 Host 会拒：「不存在或不是目录」）。
+  - `CoInitializeEx(COINIT_APARTMENTTHREADED)` 由 helper 管（`RPC_E_CHANGED_MODE` 不重复初始化）；
+    初始目录通过 `BFFM_INITIALIZED → BFFM_SETSELECTIONW` 回调选中；路径用 `SHGetPathFromIDListW`
+    写到 `Marshal.AllocHGlobal` 缓冲区再 `PtrToStringUni`（避免 `StringBuilder` 封送在 NativeAOT 下的风险）。
+  - 配置页的 `rootA` / `rootB` 行：单击整行或按 Enter 打开选择框，行尾显示「浏览…」；选完走
+    `UiConfigView.ApplyPickedDirectory`（与手动输入同一套字段更新 + 自动命名逻辑）。状态目录 / 凭据等仍手输。
+- **操作按钮搬到顶部工具条（`UiLayout` / `UiCommandBar` / `Win32Window`）**：
+  - `UiLayout` 新增 `ToolbarTop=0` / `ToolbarHeight`（56px@96DPI：标题行 + 按钮行）与 `CommandBarArea`；
+    正文（Summary/Detail）从 `ToolbarHeight` 开始；底部 `ActionBarHeight` 72 → 30，**只留状态 / 错误行**
+    （无消息时显示「就绪」）。
+  - `UiCommandBar.Place` 改为在给定工具条矩形内垂直居中摆放（返回/帮助仍钉右侧）；`DrawToolbar` 统一画标题与
+    按钮，`DrawActionBar` 只画状态；`SummaryArea` / `DetailArea` 去掉原来手工加的 `+26` 标题条偏移。
+  - 文件双列：`UIFilePairLayout.Compute` 增加 `topOffset`，窗口传入 `ToolbarHeight` 让双列从全局工具条下方开始；
+    命令条删掉与工具条控件重复的「类别 / 筛选 / 详细配置」，只保留 隐藏已排除 / 重新分析 / 返回 / 帮助。
+  - 帮助面板与帮助浮层文案从「点击下方按钮」改为「点击上方工具条 / 上方按钮」。
+  - 保留 4 屏全部键盘映射不变。
+
+### 102.2 验证
+
+- 门禁（2026-12-19）：Build 12 项目 **0 错误 0 警告**；Test **1687 项 = 1655 通过 / 32 跳过 / 0 失败**；
+  Format `--verify-no-changes` 干净。
+  新增 `tests/FileSync.Tests/UiNewTaskTests.cs`（24 项：任务名生成 / 新建框状态 / 对话框几何与命中 /
+  配置页目录选择与自动命名）。
+  更新了因行为变更需要同步的旧断言：布局三区几何（改顶部工具条 + 底部状态行）、命令条落位矩形、
+  文件双列命令条去重、日志面板去 +26；`Win32UnicodeInteropTests` 扩展支持 `shell32.dll` / `ole32.dll`
+  并把 `SHBrowseForFolder` / `SHGetPathFromIDList` 纳入 W 变体门禁。
+- **AOT**：`dotnet publish src/FileSync.Ui -c Release -r win-x64 -p:PublishAot=true` exit 0、**0 条告警**。
+- **真机截图复核**（Host `ipc serve` + 真任务 + UI 进程，临时 `work-ui-smoke/` 已删除）：
+  主界面顶部工具条 / 左侧概要 / 任务列表 / 详情 / 右侧说明正常，按钮全显无重叠；
+  按 `N` 弹出的新建任务框标题、A/B 行、浏览按钮、任务名行、提示、创建/取消全部完整可见无截断。
+  截图复核时顺手修掉两处文案/观感问题：帮助面板仍写「点击下方按钮」→「点击上方工具条」；
+  底部状态栏空白 → 无消息时显示「就绪」。
+- **偶发**：期间 `HostCliMonitorTests.变化提示会触发一轮同步_把新文件同步过去` 失败过一次
+  （`dirty.json` 原子替换重试 6 次耗尽 / Win32 5），重跑 2 次全绿；属该测试的既有时间竞争，与本轮 UI 改动无关。
+
+### 102.3 坑
+
+1. `UiLayout` 加顶部工具条后，所有原来手工 `DetailTop + 26` / `SummaryTop + 26` 的绘制、命中、测试
+   必须一起改成直接用 `DetailTop` / `SummaryTop` —— 否则会回到「点第 N 行选到第 N+1 行」的老错位。
+2. 弹窗几何上限要按 DPI 放大：初版 `MaxHeightPx=330` 固定，192 DPI 下行高翻倍把第三行压到按钮上；
+   改为 `Area(w,h,dpi)` 按 scale 放大上限并加多 DPI 断言。
+3. 文件夹对话框只允许选目录不是缺陷：Host 校验同步 root 必须是已存在的目录，文件路径会被拒
+   （「不存在或不是目录」）。要同步单个文件是引擎层新需求，不在本轮范围。
+4. `SHGetPathFromIDListW` 在 NativeAOT 下别传 `StringBuilder`：用 HGlobal 缓冲区 + `PtrToStringUni`。
+5. 文件双列自己有一套布局（`UIFilePairLayout`），加全局顶栏后必须给它 `topOffset`，不然会被顶栏盖住
+   且命中坐标错位。
+
+### 102.4 没做
+
+- 新建任务框里任务名只读自动生成（创建后可在配置详情页改名）；未做「手动命名」开关。
+- 未做单文件同步（引擎只支持目录 root）。
+- 未给模态框加背景遮罩/阴影（沿用现有确认/输入浮层的风格）。

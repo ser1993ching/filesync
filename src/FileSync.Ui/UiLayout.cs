@@ -122,13 +122,15 @@ public enum UiRegion
 /// <code>
 /// ┌──────────────────────────────────────────────┐
 /// │ 标题栏（非客户区，不参与布局）                │
+/// ├──────────────────────────────────────────────┤
+/// │ 标题行 + 操作按钮（顶部工具条）                 │
 /// ├────────────┬─────────────────────────────────┤
 /// │ 概要        │ 列表 / 配置字段 / 日志            │
 /// │ (抽屉)      │ （虚拟滚动）                     │
 /// │            ├─────────────────────────────────┤
 /// │            │ 选中项详情 / 当前字段说明          │
 /// ├────────────┴─────────────────────────────────┤
-/// │ 底栏：状态 + 快捷键提示                        │
+/// │ 状态行：状态 / 错误（不再放按钮）                 │
 /// └──────────────────────────────────────────────┘
 /// </code>
 /// </summary>
@@ -150,10 +152,20 @@ public readonly record struct UiLayout(
     int RowHeight,
     bool IsCompact,
     int HelpLeft,
-    int HelpWidth)
+    int HelpWidth,
+    int ToolbarTop,
+    int ToolbarHeight)
 {
-    /// <summary>底栏高度（固定）：一行状态 + 一行按钮。</summary>
-    public const int ActionBarHeightPx = 72;
+    /// <summary>
+    /// 顶部工具条高度（固定，DPI 96）：上面一行标题 + 下面一行操作按钮。
+    ///
+    /// 操作按钮从底栏搬到顶部（底栏只留状态行）—— 按钮紧贴内容上方，
+    /// 视线和鼠标不用每次跨到窗口最下面。
+    /// </summary>
+    public const int ToolbarHeightPx = 56;
+
+    /// <summary>底部状态行高度（固定，DPI 96）：只显示状态 / 错误，不再放按钮。</summary>
+    public const int ActionBarHeightPx = 30;
 
     /// <summary>右侧「快捷键与操作说明」板块的期望宽度。</summary>
     public const int PreferredHelpWidthPx = 260;
@@ -195,6 +207,19 @@ public readonly record struct UiLayout(
     /// <summary>一页取多少条：可见行数（虚拟滚动只取能看见的行）。</summary>
     public int PageSize => VisibleRows;
 
+    /// <summary>顶部工具条整块矩形（标题行 + 按钮行）。</summary>
+    public UiRect ToolbarArea => new(0, ToolbarTop, ClientWidth, ToolbarTop + ToolbarHeight);
+
+    /// <summary>
+    /// 操作按钮的落位区域：工具条里除标题行之外的那一行。
+    /// 绘制与命中共用这一份矩形（<see cref="UiCommandBar.Place"/>）。
+    /// </summary>
+    public UiRect CommandBarArea => new(
+        0,
+        ToolbarTop + Math.Min(RowHeight, ToolbarHeight),
+        ClientWidth,
+        ToolbarTop + ToolbarHeight);
+
     /// <summary>
     /// 按客户区尺寸与 DPI 算布局。
     /// </summary>
@@ -210,7 +235,13 @@ public readonly record struct UiLayout(
         var height = Math.Max(1, clientHeight);
 
         var rowHeight = Math.Max(BaseRowHeightPx, (int)Math.Round(BaseRowHeightPx * scale));
-        var actionBar = Math.Max(ActionBarHeightPx, (int)Math.Round(ActionBarHeightPx * scale));
+        var preferredToolbar = Math.Max(ToolbarHeightPx, (int)Math.Round(ToolbarHeightPx * scale));
+        var preferredStatus = Math.Max(ActionBarHeightPx, (int)Math.Round(ActionBarHeightPx * scale));
+
+        // 极端小窗口：顶栏 / 状态行让位，绝不让正文高度变成 0 或负数。
+        var actionBar = Math.Min(preferredStatus, Math.Max(0, height - 1));
+        var toolbar = Math.Min(preferredToolbar, Math.Max(0, height - actionBar - 1));
+        var bodyTop = toolbar;
 
         var compact = width < CompactThresholdPx;
         var preferredSummary = Math.Max(MinSummaryWidthPx, (int)Math.Round(PreferredSummaryWidthPx * scale));
@@ -245,7 +276,7 @@ public readonly record struct UiLayout(
         var detailWidth = Math.Max(1, width - summaryWidth - helpWidth);
 
 
-        var bodyHeight = Math.Max(1, height - actionBar);
+        var bodyHeight = Math.Max(1, height - toolbar - actionBar);
 
         // 详情区（右下）高度：紧凑模式下压到 1/4，正常模式 1/3。
         var infoHeight = Math.Clamp(
@@ -259,21 +290,23 @@ public readonly record struct UiLayout(
             ClientWidth: width,
             ClientHeight: height,
             SummaryLeft: 0,
-            SummaryTop: 0,
+            SummaryTop: bodyTop,
             SummaryWidth: summaryWidth,
             SummaryHeight: bodyHeight,
             DetailLeft: summaryWidth,
-            DetailTop: 0,
+            DetailTop: bodyTop,
             DetailWidth: detailWidth,
             DetailHeight: detailHeight,
-            DetailInfoTop: detailHeight,
+            DetailInfoTop: bodyTop + detailHeight,
             DetailInfoHeight: Math.Max(0, bodyHeight - detailHeight),
-            ActionBarTop: bodyHeight,
-            ActionBarHeight: Math.Max(0, height - bodyHeight),
+            ActionBarTop: bodyTop + bodyHeight,
+            ActionBarHeight: Math.Max(0, height - (bodyTop + bodyHeight)),
             RowHeight: rowHeight,
             IsCompact: compact,
             HelpLeft: summaryWidth + detailWidth,
-            HelpWidth: helpWidth);
+            HelpWidth: helpWidth,
+            ToolbarTop: 0,
+            ToolbarHeight: toolbar);
     }
 }
 

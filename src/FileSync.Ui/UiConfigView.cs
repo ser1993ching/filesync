@@ -63,6 +63,12 @@ public sealed class UiConfigView
     private string? _editKey;
     private bool _addingRule;
 
+    /// <summary>
+    /// 任务名是否还处于「自动生成」状态（新建时 true）：
+    /// 选完 A / B 目录会自动更新任务名；用户一旦手动改过名称就不再覆盖。
+    /// </summary>
+    private bool _autoName;
+
     /// <summary>当前画面（打开配置后是 <see cref="UiScreen.ConfigDetail"/>）。</summary>
     public UiScreen Screen { get; private set; } = UiScreen.TaskList;
 
@@ -126,6 +132,7 @@ public sealed class UiConfigView
 
         Load(config);
         IsNew = false;
+        _autoName = false;
         Dirty = false;
         Screen = UiScreen.ConfigDetail;
         SelectedIndex = 1;
@@ -139,6 +146,7 @@ public sealed class UiConfigView
     {
         Load(new TaskConfig());
         IsNew = true;
+        _autoName = true;
         Dirty = false;
         Screen = UiScreen.ConfigDetail;
         SelectedIndex = 1;
@@ -164,6 +172,7 @@ public sealed class UiConfigView
 
         Load(saved);
         IsNew = false;
+        _autoName = false;
         Dirty = false;
         Screen = UiScreen.ConfigDetail;
         ClampSelection();
@@ -420,14 +429,15 @@ public sealed class UiConfigView
         {
             case "name":
                 _draft = _draft with { Name = text };
+                _autoName = false;
                 break;
 
             case "rootA":
-                _draft = _draft with { RootA = text };
+                SetSyncRoot("rootA", text);
                 break;
 
             case "rootB":
-                _draft = _draft with { RootB = text };
+                SetSyncRoot("rootB", text);
                 break;
 
             case "stateRootA":
@@ -482,11 +492,61 @@ public sealed class UiConfigView
         return true;
     }
 
+    /// <summary>是否是同步根目录字段（A 端目录 / B 端目录）—— 这两个字段点开文件夹选择框。</summary>
+    /// <param name="key">字段键。</param>
+    public static bool IsSyncRootField(string key) => key is "rootA" or "rootB";
+
+    /// <summary>取同步根目录字段的当前值（给文件夹选择框当初始目录）。</summary>
+    /// <param name="key">只能是 <c>rootA</c> 或 <c>rootB</c>。</param>
+    public string CurrentRoot(string key) => key switch
+    {
+        "rootA" => _draft.RootA,
+        "rootB" => _draft.RootB,
+        _ => string.Empty,
+    };
+
+    /// <summary>
+    /// 应用文件夹选择框选中的目录（与手动输入走同一套字段更新与自动命名逻辑）。
+    /// </summary>
+    /// <param name="key">只能是 <c>rootA</c> 或 <c>rootB</c>。</param>
+    /// <param name="path">选中的目录路径。</param>
+    /// <returns>字段可应用时返回 true。</returns>
+    public bool ApplyPickedDirectory(string key, string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        if (!IsSyncRootField(key))
+        {
+            return false;
+        }
+
+        SetSyncRoot(key, path.Trim());
+        _editKey = null;
+        Dirty = true;
+        Status = "已修改（尚未保存）。";
+        Problem = null;
+
+        return true;
+    }
+
     /// <summary>取消当前编辑（不改草稿）。</summary>
     public void CancelEdit()
     {
         _editKey = null;
         _addingRule = false;
+    }
+
+    private void SetSyncRoot(string key, string value)
+    {
+        var rootA = key == "rootA" ? value : _draft.RootA;
+        var rootB = key == "rootB" ? value : _draft.RootB;
+
+        _draft = _draft with
+        {
+            RootA = rootA,
+            RootB = rootB,
+            Name = _autoName ? UiTaskNaming.FromRoots(rootA, rootB) : _draft.Name,
+        };
     }
 
     /// <summary>
@@ -582,9 +642,9 @@ public sealed class UiConfigView
         return field.Key switch
         {
             "taskId" => "任务 id 由 Host 在首次保存时生成；之后不可修改。",
-            "name" => "任务显示名。",
-            "rootA" => "A 端同步 root（本地目录或 \\\\服务器\\共享 形式）。",
-            "rootB" => "B 端同步 root。",
+            "name" => "任务显示名（新建时按 A / B 目录自动生成，手动改名后不再自动覆盖）。",
+            "rootA" => "A 端同步目录（点击或按 Enter 打开文件夹选择框；只支持目录，不接受文件）。",
+            "rootB" => "B 端同步目录（点击或按 Enter 打开文件夹选择框；只支持目录，不接受文件）。",
             "direction" => "同步方向：切换取值。",
             "conflictPolicy" => "冲突策略：切换取值。引擎当前只实现 KeepBoth。",
             "deleteModeA" => "A 侧删除策略：回收区（可恢复）或永久删除（不可恢复）。",

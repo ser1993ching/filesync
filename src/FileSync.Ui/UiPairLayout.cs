@@ -93,7 +93,8 @@ public readonly record struct UIFilePairLayout(
     /// <param name="clientWidth">客户区宽（像素）。</param>
     /// <param name="clientHeight">客户区高（像素）。</param>
     /// <param name="dpi">窗口 DPI（96 = 100%）。</param>
-    public static UIFilePairLayout Compute(int clientWidth, int clientHeight, int dpi = 96)
+    /// <param name="topOffset">顶部全局工具条占掉的高度（默认 0；窗口画双列时传 <c>UiLayout.ToolbarHeight</c>）。</param>
+    public static UIFilePairLayout Compute(int clientWidth, int clientHeight, int dpi = 96, int topOffset = 0)
     {
         // DPI 缩放。低于 96 视同 96（系统里没有 72 DPI 的窗口）。
         //
@@ -107,6 +108,8 @@ public readonly record struct UIFilePairLayout(
 
         var width = Math.Max(1, clientWidth);
         var height = Math.Max(1, clientHeight);
+        var offset = Math.Clamp(topOffset, 0, Math.Max(0, height - 1));
+        var availableHeight = Math.Max(1, height - offset);
 
         var toolbar = Math.Max(ToolbarHeightPx, Scaled(ToolbarHeightPx, scale));
         var header = Math.Max(HeaderHeightPx, Scaled(HeaderHeightPx, scale));
@@ -136,7 +139,7 @@ public readonly record struct UIFilePairLayout(
         // 行区压到 1（而不是负数）——「窗口太小」由 IsCompact 让调用方知道，
         // 但不能让矩形变成负数，那会在 FillRect 里画到客户区外面去。
         var rowsTop = toolbar + header;
-        var rowsHeight = Math.Max(1, height - rowsTop - actionBar);
+        var rowsHeight = Math.Max(1, availableHeight - rowsTop - actionBar);
 
         var drawerWidth = compact
             ? Math.Max(MinColumnWidthPx, Scaled(PreferredDrawerWidthPx, scale) / 2)
@@ -146,11 +149,11 @@ public readonly record struct UIFilePairLayout(
         drawerWidth = Math.Min(drawerWidth, Math.Max(1, width * 4 / 5));
 
         return new UIFilePairLayout(
-            ToolbarTop: 0,
+            ToolbarTop: offset,
             ToolbarHeight: toolbar,
-            HeaderTop: toolbar,
+            HeaderTop: offset + toolbar,
             HeaderHeight: header,
-            RowsTop: rowsTop,
+            RowsTop: offset + rowsTop,
             RowsHeight: rowsHeight,
             ColumnALeft: 0,
             ColumnAWidth: columnA,

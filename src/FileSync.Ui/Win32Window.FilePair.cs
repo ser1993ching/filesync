@@ -47,6 +47,19 @@ internal sealed partial class Win32Window
     /// <summary>双列布局（与旧 <c>_layout</c> 并存）。</summary>
     private UIFilePairLayout _pairLayout = UIFilePairLayout.Compute(1100, 720);
 
+    /// <summary>
+    /// 按当前窗口尺寸 / DPI 重算双列布局：顶部先让出全局工具条的高度
+    /// （工具条是这次 UI 优化从底栏搬到顶部的，双列内容从它下面开始）。
+    /// </summary>
+    private void RefreshPairLayout()
+    {
+        _pairLayout = UIFilePairLayout.Compute(
+            _layout.ClientWidth,
+            _layout.ClientHeight,
+            _dpi,
+            _layout.ToolbarTop + _layout.ToolbarHeight);
+    }
+
     /// <summary>详细配置抽屉是否展开。</summary>
     private bool _drawerOpen;
 
@@ -120,7 +133,7 @@ internal sealed partial class Win32Window
         _drawerFocus = -1;
 
         // 先把布局算成当前窗口尺寸：后台取页要按可见行数取。
-        _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+        RefreshPairLayout();
 
         _screen = UiScreen.FilePair;
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
@@ -420,7 +433,7 @@ internal sealed partial class Win32Window
     private void DrawFilePair(IntPtr dc)
     {
         // 布局可能与窗口尺寸/DPI 不一致（例如刚起窗口时），这里按实际情况重算一次。
-        _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+        RefreshPairLayout();
 
         DrawFilePairToolbar(dc);
         DrawFilePairHeader(dc);
@@ -523,7 +536,7 @@ internal sealed partial class Win32Window
     /// <summary>文件双列画面的鼠标点击：工具条控件 → 抽屉盖层 → 双列行。</summary>
     private void HandleFilePairClick(int x, int y)
     {
-        _pairLayout = UIFilePairLayout.Compute(_layout.ClientWidth, _layout.ClientHeight, _dpi);
+        RefreshPairLayout();
 
         if (UiPairToolbar.Hit(PairChips(), x, y) is { } chip)
         {
