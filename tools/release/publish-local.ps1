@@ -13,8 +13,11 @@
   运行时不会被复制三份（自包含模式请用 -SelfContained，会大很多，但用户机器上
   不需要预装 .NET 运行时）。
 
+  默认发布到仓库根的 Publish\<Configuration>\（不是 artifacts\ —— artifacts\ 是构建中间产物，
+  Publish\ 专放可分发的发布程序；两者都被 .gitignore 忽略）。
+
   发布后还会：
-    · 把用户文档（README / 使用手册 / 已知限制）拷到 docs\；
+    · 把用户文档（README / 使用手册 / 已知限制 / 恢复手册）拷到 docs\；
     · 写一份 VERSION.txt（版本 + 提交 + 构建方式 + 升级步骤）；
     · 加 -Package 时把整个目录压成 zip（放在 OutputDir 的上一级）。
 
@@ -37,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir = Join-Path $repoRoot "artifacts\publish\$Configuration"
+    $OutputDir = Join-Path $repoRoot "Publish\$Configuration"
 }
 else {
     $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)

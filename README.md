@@ -357,9 +357,9 @@ dotnet run --project src/FileSync.Host -- doctor
 # 启动桌面界面（默认连接本机宿主命名管道）
 dotnet run --project src/FileSync.Ui
 
-# ★ 双击即用：发布三个 exe 到同一目录（用户双击 FileSync.exe 就能用）
+# ★ 双击即用：发布三个 exe 到仓库根的 Publish/Release/（用户双击 FileSync.exe 就能用）
 pwsh -File tools/release/publish-local.ps1
-# 发布后在 artifacts/publish/Release/ 里双击 FileSync.exe：
+# 发布后在 Publish/Release/ 里双击 FileSync.exe：
 #   · 后台服务没在跑 → 自动拉起（带系统托盘图标）
 #   · 界面已开着 → 把老窗口叫到前台（不会开第二个窗口）
 #   · 托盘右键菜单 → 「打开主窗口」/「退出 FileSync 后台服务」（干净收尾，不是强杀）
@@ -368,7 +368,7 @@ pwsh -File tools/release/publish-local.ps1
 
 # ★ 给用户的包：自包含（自带 .NET 运行时，用户机器不用装）并压成 zip
 pwsh -File tools/release/publish-local.ps1 -SelfContained -Runtime win-x64 -Package
-# 产物：artifacts/publish/FileSync-<版本>-win-x64-self-contained.zip（实测 38 MB）
+# 产物：Publish/FileSync-<版本>-win-x64-self-contained.zip（实测 38 MB）
 # 升级：托盘右键退出后台服务 → 覆盖目录 → 重新双击；详见 docs/experiments/23-发布打包与升级路径.md
 
 # 实验工具示例：探测一个 SMB 共享的能力

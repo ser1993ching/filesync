@@ -3,6 +3,7 @@ bin/
 obj/
 artifacts/
 publish/
+Publish/
 out/
 *.user
 *.suo

@@ -34,7 +34,11 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-18，§97 用户文档 / 已知限制 / 恢复手册 = T5.5）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-18，§98 发布目录改到仓库根 `Publish/`）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
+  发布默认输出：`Publish/Release/`（三个 exe + 文档 + VERSION.txt）；`-Package` 的 zip 在 `Publish/`；
+  旧的 `artifacts/publish/` 已删。
+- 上一轮门禁（2026-12-18，§97 用户文档 / 已知限制 / 恢复手册 = T5.5）：Build 12 项目 0 警告 / 0 错误；
   Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
   新增 `docs/恢复手册.md`（按症状查的处置步骤：三条红线 + 12 类场景 + 诊断三连），
   发布包里 `docs\` 四份文档齐全；T5.4/T5.5 与待办清单 #1–#4、#6 均已收口。
@@ -2477,7 +2481,7 @@ row bands: 71 | 68 | 51 | 14 | 0 | 0 | 0 | 0
 
 | 项 | 结果 |
 |---|---|
-| 发布形态（`tools/release/publish-local.ps1` → `artifacts/publish/Release/`） | `FileSync.exe` 双击 → 后台服务起来（**托盘图标已就绪**）+ 界面窗口起来；退出码 0 |
+| 发布形态（`tools/release/publish-local.ps1` → 当时是 `artifacts/publish/Release/`；§98 起改为 `Publish/Release/`） | `FileSync.exe` 双击 → 后台服务起来（**托盘图标已就绪**）+ 界面窗口起来；退出码 0 |
 | 开发形态（`artifacts/bin/FileSync.Launcher/debug/FileSync.exe`） | 同上（走开发形态兜底路径找同级 exe） |
 | **第二次双击** | **不**再开第二个窗口（仍是同一个 UI 进程 PID），改为把老窗口叫到前台；退出码 0 |
 | 隐藏主窗口 | 后台服务进程里存在一个**不可见**窗口，标题「FileSync 后台同步服务（右键托盘可退出）」 |
@@ -2723,3 +2727,37 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - 没有截图教程 / 界面分步图解（界面本身右侧有「快捷键与操作说明」板块 + F1 帮助）；
 - 恢复手册里的「找人」没有具体联系方式（仓库没有维护者信息可写）；
 - §97 之后：待办清单 #5（同步历史台账）用户明确暂不做；阶段 5 的 T5.1/T5.2/T5.3（内存、长稳、兼容矩阵）是测量/长稳类，需单独排期。
+
+---
+
+## 98. 发布目录改到仓库根的 `Publish/`（2026-12-18）
+
+> 用户要求：「现在的程序发布是放在了 artifacts 这个文件夹下面的，我希望是在项目目录下单独创一个
+> Publish 文件夹，用来放发布的程序」。`artifacts/` 是构建中间产物（bin/obj/实验输出都在里面），
+> 发布程序混在里面不好找。
+
+### 98.1 改了什么
+
+- `tools/release/publish-local.ps1` 默认输出目录：`artifacts\publish\<Configuration>` → **`Publish\<Configuration>`**；
+  脚本帮助注释同步（含「默认发布到仓库根的 Publish\…，不是 artifacts\」）。
+  `-Package` 的 zip 落在 `Publish\`（OutputDir 的上一级），即 `Publish\FileSync-<版本>-win-x64-<kind>.zip`。
+- `.gitignore` 在既有的 `publish/` 旁边显式加上 `Publish/`（Windows 下本来就大小写不敏感能忽略，
+  显式写出来免得跨平台/看的人疑惑）。
+- `README.md` / `docs/使用手册.md` / `docs/experiments/23-发布打包与升级路径.md` 里的产物路径改成 `Publish/Release/`；
+  顺手把 `23` 的发布目录清单补上 `恢复手册.md`。
+- 重新跑了一遍发布：**`Publish/Release/`** 已生成（三个 exe + 全部 dll + `VERSION.txt` + `docs\` 四份文档）；
+  旧的 `artifacts/publish/`（§93 的旧产物，2.6 MB）已删除。
+  `Publish/Release/FileSync.exe version` → `FileSync 0.1.0+c854a0b…`。
+
+### 98.2 门禁
+
+| 项 | 结果 |
+|---|---|
+| Build | 12 项目 **0 错误 0 警告**（无代码改动） |
+| Test | **1661 项 = 1629 通过 / 32 跳过 / 0 失败**（无代码改动） |
+| Format | 干净 |
+| 发布脚本复跑 | 默认输出落到 `Publish/Release/`，`docs\` 四份齐，`VERSION.txt` 在 |
+
+> 诚实记录：本轮四次全量 `dotnet test` 里有**一次** 1 项失败（1628/1629），随后三次均全绿（1629/1629）。
+> 失败那次的详细输出被命令截断没留下用例名 —— 与本刀（纯文档/脚本改动）无关，疑似既有的时序敏感类 flake
+> （§73.8 / §77.8 记过同类）；若再复现需要抓用例名。
