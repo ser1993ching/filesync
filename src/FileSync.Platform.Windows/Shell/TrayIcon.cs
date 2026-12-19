@@ -315,7 +315,9 @@ public sealed class TrayIcon : IDisposable
             // 取不到就用系统图标（下面）。
         }
 
-        return ShellNative.LoadIcon(IntPtr.Zero, ShellNative.IdiApplication.ToString());
+        // ★ MAKEINTRESOURCE：资源 id 直接放指针位（不是字符串 "32512"）——
+        // 传字符串就当资源名查、查不到返回 NULL，托盘就变成空白一枚（WORKLOG §99）。
+        return ShellNative.LoadIcon(IntPtr.Zero, new IntPtr(ShellNative.IdiApplication));
     }
 
     /// <summary>窗口过程：只处理托盘相关消息，其余交给系统。</summary>

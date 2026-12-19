@@ -34,7 +34,12 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-18，§98 发布目录改到仓库根 `Publish/`）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§99 托盘图标修复）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1663 项 = 1631 通过 / 32 跳过 / 0 失败**；Format 干净。
+  修两处 P/Invoke 声明错：`ExtractIconExW` 写到 `user32.dll`（应在 `shell32.dll`）、
+  `LoadIconW` 兜底把 `MAKEINTRESOURCE` 传成了字符串 `"32512"` → 托盘槽位在但空白一枚。
+  新增 `Win32EntryPointTests`（反射所有 DllImport + `NativeLibrary.TryGetExport`）。
+- 上一轮门禁（2026-12-18，§98 发布目录改到仓库根 `Publish/`）：Build 12 项目 0 警告 / 0 错误；
   Test **1661 项 = 1629 通过 / 32 跳过 / 0 失败**；Format 干净。
   发布默认输出：`Publish/Release/`（三个 exe + 文档 + VERSION.txt）；`-Package` 的 zip 在 `Publish/`；
   旧的 `artifacts/publish/` 已删。
@@ -133,6 +138,11 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 **T5.4 已落（§96）**：发布包（zip：自包含 38 MB / 框架依赖 1.2 MB，含 docs\ 与 VERSION.txt）；
 `FileSync.exe version / doctor / task …` 可直接跑；升级路径与 .NET 8 生命周期决策见
 `docs/experiments/23-发布打包与升级路径.md`；**没做** MSI/Inno 安装程序、代码签名、自动更新。
+
+**托盘图标不显示修复（§99，2026-12-19）**：用户报「程序在托盘运行的时候，没有图标」——
+实测根因是两个 P/Invoke 声明错（`ExtractIconExW` 库名写成 user32、兜底 `LoadIconW` 传字符串）；
+`Shell_NotifyIcon` 一直返回成功、槽位也在（`Shell_NotifyIconGetRect` 有 rect），只是 hIcon = NULL 什么都不画。
+已修 + 新增 `Win32EntryPointTests` 门禁；重跑发布脚本，`Publish/Release/` 已更新。
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -2761,3 +2771,54 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 > 诚实记录：本轮四次全量 `dotnet test` 里有**一次** 1 项失败（1628/1629），随后三次均全绿（1629/1629）。
 > 失败那次的详细输出被命令截断没留下用例名 —— 与本刀（纯文档/脚本改动）无关，疑似既有的时序敏感类 flake
 > （§73.8 / §77.8 记过同类）；若再复现需要抓用例名。
+
+## 99. 托盘图标不显示修复（2026-12-19）
+
+> 用户原话：「程序在托盘运行的时候，没有图标」。
+
+### 99.1 症状与取证（真机实测）
+
+- 起 `Publish/Release/FileSync.Host.exe ipc serve --tray`：控制台报
+  「托盘图标：已就绪（右键图标可「打开主窗口 / 退出后台服务」）」→ 说明 `Shell_NotifyIcon(NIM_ADD)`
+  **返回了 TRUE**，`Start()` 也认为成功。
+- `HKCU\Control Panel\NotifyIconSettings` 里有 `FileSync.Host.exe` 的条目（Explorer 认了这个图标）。
+- 用 `Shell_NotifyIconGetRect(hwnd=FileSync.TrayHost, uID=1)` 返回 **S_OK**，rect=(1547,935)-(1587,975)
+  —— 位置就在 Windows 11 的「显示隐藏的图标」浮层里，但那一格**是空白**（放大截图对比确认）。
+- 结论：不是「没注册」，是 **hIcon == NULL**（槽位在了但没图可画）。
+  另外 Windows 11 默认会把新托盘图标收进溢出浮层，用户一眼看不到 —— 手册里补了说明。
+
+### 99.2 根因（两处 P/Invoke 声明）
+
+1. `ShellNative.ExtractIconEx` 声明成了 `[DllImport("user32.dll", EntryPoint="ExtractIconExW")]`
+   —— **`ExtractIconExW` 实际导出在 `shell32.dll`**。运行时 `EntryPointNotFoundException`
+   被 `TrayIcon.LoadTrayIcon()` 的兜底 `catch (Exception)` 吞掉 → 走 fallback。
+2. fallback `ShellNative.LoadIcon(IntPtr.Zero, ShellNative.IdiApplication.ToString())`
+   —— `LoadIconW` 第二参是 `MAKEINTRESOURCE`（指针位当整数用），传字符串 `"32512"` 会被当**资源名**
+   去查、查不到返回 `NULL`；签名写成 `string name` 本身就把这类错误变得「能编译」。
+
+（工程注释原本写着「库写错会 EntryPointNotFoundException，实测踩过（WORKLOG §93）」——那是
+`Shell_NotifyIconW` 写 user32 时踩过，修了那条但这条没一起核对。）
+
+### 99.3 修法
+
+- `src/FileSync.Platform.Windows/Shell/ShellNative.cs`：
+  - `ExtractIconEx` 的库改成 **`shell32.dll`**（注释写清）；
+  - `LoadIcon` 第二参改成 `IntPtr name`（`MAKEINTRESOURCE`），调用点改
+    `ShellNative.LoadIcon(IntPtr.Zero, new IntPtr(ShellNative.IdiApplication))`。
+- `src/FileSync.Platform.Windows/Shell/TrayIcon.cs`：fallback 调用改 `new IntPtr(IdiApplication)`。
+- `docs/使用手册.md`：补「Windows 11 默认把新托盘图标收进「显示隐藏的图标」（⌃），
+  可拖到任务栏或 设置→个性化→任务栏→其他系统托盘图标 打开」。
+- 新增 `tests/FileSync.Tests/Win32EntryPointTests.cs`（2 项 Theory，按程序集参数化）：
+  反射 `FileSync.Platform.Windows` 与 `FileSync.Ui` 里**每一个** `[DllImport]`，用
+  `NativeLibrary.TryLoad` + `TryGetExport` 校验「库 + 出口名」能解析到（`ExactSpelling=false`
+  时按 CharSet 试 `W/A` 后缀再试原名）。这类错误不崩溃不报错、只表现为「图标空白」，
+  靠跑一遍抓不住，这条门禁把它变成秒级红灯。
+
+### 99.4 门禁
+
+| 项 | 结果 |
+|---|---|
+| Build | 12 项目 **0 错误 0 警告** |
+| Test | **1663 项 = 1631 通过 / 32 跳过 / 0 失败**（新增 2 项 Theory 用例） |
+| Format | 干净 |
+| 真机复验 | 重跑 `publish-local.ps1` → `Publish/Release/` 更新；起 Host `ipc serve --tray` → 打开任务栏 ⌃ 浮层：**FileSync 深色双文件 + 橙箭头图标正常显示**（此前同位置是空白） |

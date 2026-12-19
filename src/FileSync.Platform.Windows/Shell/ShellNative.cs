@@ -238,10 +238,23 @@ internal static class ShellNative
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool ShowWindow(IntPtr window, int command);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "LoadIconW", ExactSpelling = true, SetLastError = true)]
-    internal static extern IntPtr LoadIcon(IntPtr instance, string name);
+    /// <summary>
+    /// <c>LoadIconW</c>。第二个参数是 <c>MAKEINTRESOURCE</c>（把整数塞进指针位），
+    /// 不是字符串 —— 传 <c>"32512"</c> 会被当成资源名去查、查不到返回 NULL。
+    /// 那种情况下 <c>Shell_NotifyIcon</c> 仍然返回成功、托盘槽位也在，但**什么都不画**
+    /// （看起来就是「托盘没有图标」，WORKLOG §99 实测踩过）。
+    /// </summary>
+    [DllImport("user32.dll", EntryPoint = "LoadIconW", ExactSpelling = true, SetLastError = true)]
+    internal static extern IntPtr LoadIcon(IntPtr instance, IntPtr name);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ExtractIconExW", ExactSpelling = true, SetLastError = true)]
+    /// <summary>
+    /// <c>ExtractIconExW</c>。
+    ///
+    /// ★ 它导出在 **shell32.dll**，不在 user32.dll —— 之前写成 user32 的结果是运行时
+    /// <c>EntryPointNotFoundException</c>，被 <c>LoadTrayIcon</c> 的兜底 catch 吞掉，
+    /// 一路退到「取不到图标」的路径（WORKLOG §99 实测踩过）。
+    /// </summary>
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "ExtractIconExW", ExactSpelling = true, SetLastError = true)]
     internal static extern uint ExtractIconEx(string file, int index, out IntPtr large, out IntPtr small, uint count);
 
     [DllImport("user32.dll", SetLastError = true)]
