@@ -197,17 +197,27 @@ public static class StatusCommand
     /// 规则与 <c>TaskLoader.ResolveEndpointStateRoot</c> 一致，但**没有副作用**：
     /// 那份实现会 <c>Directory.CreateDirectory</c>，而 status 是只读命令，
     /// 不能因为读一下状态就在用户的盘上留痕迹（也不能因为共享掉线而报错）。
+    ///
+    /// 路径畸形时**原样返回**（不抛）：status 的契约是「端点挂了、路径坏了也能用」，
+    /// 一个坏路径不该让整条命令崩掉 —— 至少用户还看得见「配的是个什么鬼」。
     /// </summary>
     private static string EffectiveStateRoot(string? configured, string syncRoot)
     {
-        if (string.IsNullOrWhiteSpace(configured))
+        try
         {
-            return Path.Combine(
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)),
-                ReservedPaths.TrashDirectoryName);
-        }
+            if (string.IsNullOrWhiteSpace(configured))
+            {
+                return Path.Combine(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)),
+                    ReservedPaths.TrashDirectoryName);
+            }
 
-        return Path.GetFullPath(configured);
+            return Path.GetFullPath(configured);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return string.IsNullOrWhiteSpace(configured) ? syncRoot : configured;
+        }
     }
 
     /// <summary>
