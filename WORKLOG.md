@@ -34,7 +34,13 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§102 UI 交互优化：新建任务简化 / 文件夹选择 / 顶部工具条）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§103 AOT 发布落地）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1655 项 = 1655 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净。
+  `tools/release/publish-local.ps1` 新增 `-NativeAot`：AOT 产物落到 `Publish\Release-aot\`，
+  zip `Publish\FileSync-0.1.0-win-x64-native-aot.zip` = **6,908,525 B（6.6 MB）**（自包含 zip 是 38 MB 的 1/5.8）；
+  产物冒烟（启动器 / Host CLI / task add / sync preview+run / status / journal / recover / autostart）全过。
+  **注意**：AOT 还不是默认分发形态 —— §7 对照实验未做（待办 #23 第 2 条）。
+- **上一轮门禁（2026-12-19，§102 UI 交互优化：新建任务简化 / 文件夹选择 / 顶部工具条）**：Build 12 项目 0 警告 / 0 错误；
   Test **1687 项 = 1655 通过 / 32 跳过 / 0 失败**；Format 干净；Ui AOT publish 0 告警；
   真机截图复核主界面 + 新建任务对话框布局正常。
 - **上一轮门禁（2026-12-19，§100 JSON 源生成 / NativeAOT 兼容）**：Build 12 项目 0 警告 / 0 错误；
@@ -3010,3 +3016,69 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - 新建任务框里任务名只读自动生成（创建后可在配置详情页改名）；未做「手动命名」开关。
 - 未做单文件同步（引擎只支持目录 root）。
 - 未给模态框加背景遮罩/阴影（沿用现有确认/输入浮层的风格）。
+
+## 103. AOT 发布落地：`publish-local.ps1 -NativeAot`（2026-12-19）
+
+### 103.1 背景与做法
+
+- **背景**：§100 把代码改成了可 AOT 发布（JSON 源生成 + 8 个 src 项目 `IsAotCompatible=true`），
+  但 `tools/release/publish-local.ps1` 没有 AOT 形态 —— 正式发布流程只能出框架依赖 / 自包含两种包
+  （= 待办清单 #23 第 1 条）。本轮补上这条开关，并产出第一个 AOT 分发包。
+- **`tools/release/publish-local.ps1` 新增 `-NativeAot`**：
+  - publish 参数 `-p:PublishAot=true -r <Runtime>`（Runtime 默认 `win-x64`）；
+    与 `-SelfContained` **互斥**（同时给直接抛错）—— AOT 产物本身就是自带运行时的原生 exe。
+  - AOT 模式默认输出目录 `Publish\<Configuration>-aot\`（**不与框架依赖/自包含旧产物混在一张目录**）。
+  - `VERSION.txt`：`kind: native-aot`、`runtime: win-x64 (NativeAOT 原生代码，自带运行时)`；
+    zip 名 `FileSync-0.1.0-win-x64-native-aot.zip`。
+  - **打包时排除 `*.pdb`**：AOT 的 .pdb 是 ILC 生成的完整符号文件（Host 一个就 42 MB，比 exe 还大 4 倍）；
+    做法 = 先把「除 pdb 外」的文件搬进暂存目录 `.stage-aot`，再 `Compress-Archive` 压（用完删）。
+    符号文件仍留在 `Publish\Release-aot\` 供本地分析。
+  - 新函数 `ConvertTo-ZipForwardSlash`：字节级**等长**替换条目名里的 `0x5C` → `0x2F`（只改本地头与中央目录的
+    「名字段」，不碰压缩数据；等长所以偏移量与 CRC 都不受影响）。原因见 103.3 坑 2。
+- **本机没有 pwsh（PowerShell 7）**，只有 Windows PowerShell 5.1；本轮所有发布/打包都在 5.1 下跑，
+  上面两个兼容处理就是为 5.1 做的（pwsh 下 `ConvertTo-ZipForwardSlash` 是空操作）。
+
+### 103.2 数字与验证（本轮自测）
+
+- **三个 exe**：Launcher `FileSync.exe` 2,378,752 B / UI `FileSync.Ui.exe` 5,097,472 B / Host `FileSync.Host.exe` 9,452,032 B
+  （合计 16,928,256 B ≈ 16.1 MB）；publish 全部 exit 0、**0 条告警**（`TreatWarningsAsErrors` 开着）。
+- **包**：`Publish\FileSync-0.1.0-win-x64-native-aot.zip` = **6,908,525 B（6.6 MB）**，8 个条目
+  （3 exe + VERSION.txt + docs\ 四份文档）。对照：自包含 zip 39,785,713 B（38 MB）⇒ **AOT 只有 1/5.8**；
+  框架依赖 zip 1.2 MB 但**要求用户机器预装 .NET 11 运行时**。
+  发布目录（含符号）合计 ≈ 94 MB。
+- **产物冒烟**（从 zip 解出来的副本跑，`--data-root` 指向临时目录，未碰用户真实数据）：
+  - 启动器 `version --json` exit 0；Host `version / doctor / task list / credential list` exit 0
+    （`doctor` 报 `runtime 11.0.1` / `net11.0`）；
+  - `task add` exit 0 → taskId `aot-smoke-c4e19b3d` → `sync --preview` exit 0（copyCount 2）
+    → `sync --run` exit 0（succeeded 2 / failed 0）→ **两个目录各拿到 2 个文件**（双向复制确认）；
+  - `status` exit 0（baseEntryCount 2）；`journal --compact` exit 0（18 条 → 1 条，9,408 B → 200 B）；
+    `recover` exit 0；`autostart show` exit 0（命令行与计划任务 XML 都正确指向 AOT exe）；
+  - `audit daemon --dry-run` 按契约拒绝（任务没配 audit-interval）→ exit 3 + 明确原因，不是崩溃；
+  - **UI 进程本轮没拉起**（会在桌面弹窗）；AOT UI 的 HostBridge 路径已在 §100.2 验过。
+- **门禁**（2026-12-19）：Build 12 项目 **0 错误 0 警告**；Test **1655 项 = 1655 通过 / 0 失败**（32 项 SMB 跳过）；
+  Format 干净。
+
+### 103.3 坑
+
+1. **Windows PowerShell 5.1 的 `System.IO.Compression.ZipArchive`（程序集版本 4.0.0.0）没有 `EntryNameEncoding` 属性**
+   （`Get-Member` 只有 `Entries` / `Mode`）⇒ 手工 `ZipFile.CreateEntryFromFile` 写出来的 zip，条目名走系统 ANSI 码页，
+   **中文文档名变乱码**。`Compress-Archive` 反而是对的（实测通用标志位 0x0800 = UTF-8 标志已置）。
+2. **5.1 的 `Compress-Archive` 条目名用反斜杠**（`docs\README.md`）——不符合 ZIP 规范；
+   Info-ZIP unzip 会警告「appears to use backslashes as path separators」，.NET 的 `ExtractToDirectory` 恰好能容忍。
+   → 用 `ConvertTo-ZipForwardSlash` 做等长字节替换修掉（pwsh/.NET Core 本来就写正斜杠，属幂等空操作）。
+3. **PowerShell 5.1 读 .ps1 按系统 ANSI 码页解码**：无 BOM 的 UTF-8 脚本里的中文会被当 GBK 解，
+   **中文注释可能把换行吃掉、连带把下一行也注释掉**（本轮 `$a = '...'` 就是这样被静默吞掉的）。
+   临时探针脚本要么纯 ASCII，要么带 UTF-8 BOM。
+4. `$host` 是 PowerShell 自动变量（只读）——脚本里别拿它当变量名。
+5. **AOT 的 .pdb 去不掉**：`-p:DebugType=none` 也没用（ILC 一定要生成），只能在打包阶段排除。
+6. **AOT 下 `doctor` 仍报 `runtime 11.0.1`**（来自 FrameworkDescription）：用户机器其实不需要装 .NET 11，
+   这个措辞有误导性 —— 但诊断文案写在规范文档里（只读），本轮没改。
+
+### 103.4 没做
+
+- **#23 第 2 条没做**：`docs/v3-低内存存储与扫描架构.md` §7 要求的「同功能同数据下 AOT vs 普通自包含」对照实验
+  （内存 / 启动 / 包体积 / 兼容性 / 诊断能力）还没落 `docs/experiments/`。
+  按该条门槛，**AOT 还不能当默认分发**；本轮的 AOT 包是「可选产物」，不是默认发布形态。
+- **#23 第 3 条没做**：AOT publish + 产物冒烟尚未进 CI（`.github/workflows/ci.yml` 只有 build/test/format）。
+- 没做 arm64 / 其他 RID 的 AOT 产物（只出了 win-x64）。
+- 没改诊断文案里的 runtime 表述（见 103.3 坑 6）。

@@ -371,6 +371,11 @@ pwsh -File tools/release/publish-local.ps1 -SelfContained -Runtime win-x64 -Pack
 # 产物：Publish/FileSync-<版本>-win-x64-self-contained.zip（实测 38 MB）
 # 升级：托盘右键退出后台服务 → 覆盖目录 → 重新双击；详见 docs/experiments/23-发布打包与升级路径.md
 
+# ★ 原生 AOT 包（编成本机原生 exe，同样自带运行时；体积最小）
+pwsh -File tools/release/publish-local.ps1 -NativeAot -Runtime win-x64 -Package
+# 产物：Publish/Release-aot/（三个 exe）+ Publish/FileSync-<版本>-win-x64-native-aot.zip（实测 6.6 MB）
+# 注意：AOT 目前是**可选形态**，默认分发形态还没切过去（对照实验未做，见 docs/待办清单.md #23）
+
 # 实验工具示例：探测一个 SMB 共享的能力
 dotnet run --project tools/FileSync.Experiments -c Release -- endpoint --unc-server 192.168.1.101 --unc-share filesync
 ```
