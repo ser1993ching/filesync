@@ -13,7 +13,7 @@
 | `UiConfigView` | 配置详情纯状态：字段展示、枚举/开关循环、文本编辑、同步目录选择、任务名自动生成、排除规则增删、构建保存请求 |
 | `UiNewTaskView` / `UiNewTaskLayout` | 新建任务快速对话框（只选 A/B 两个目录 + 自动任务名）的状态与几何 |
 | `UiTaskNaming` | 按两端目录自动生成任务名的纯函数 |
-| `Win32FolderPicker` | 系统文件夹选择框（`SHBrowseForFolderW`，只允许选目录） |
+| `Win32FolderPicker` | 系统文件夹选择框（现代 `IFileOpenDialog` 手写 COM vtable，只允许选目录；失败回退 `SHBrowseForFolderW`） |
 | `UiLogView` | 日志与完成项纯状态：日志文件选择、尾部滚动、完成项切换与滚动 |
 | `UiTextInput` / `UiConfirm` | 单行文本输入 / 二次确认浮层（Y 确认，N / Esc 取消） |
 | `HostBridge` | UI 唯一数据通路：命名管道行分隔 JSON，自写 4 KB 栈缓冲读行，不缓存全量清单 |

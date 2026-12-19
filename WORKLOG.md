@@ -34,7 +34,12 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§105 回收区落点进 root 内的 .filesync-trash）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§106 文件夹选择框换成现代 IFileDialog）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1714 项 = 1682 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿；
+  `-NativeAot` 三项目 publish 0 告警（Ui exe 5.16 MB）。
+  `Win32FolderPicker` 换成现代 `IFileOpenDialog`（手写 COM vtable 槽位 + GUI 线程 STA），
+  建不出来/配置失败回退旧 `SHBrowseForFolderW`；新增 `Win32FolderPickerTests`（3 项，含真 COM 不弹窗的配置读回）。
+- **上一轮门禁（2026-12-19，§105 回收区落点进 root 内的 .filesync-trash）**：Build 12 项目 0 警告 / 0 错误；
   Test **1711 项 = 1679 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿。
   端点级状态（回收区 / 隔离区）默认落在**各自同步 root 内**的 `.filesync-trash`（同卷 → 回收走原子改名）；
   F15 拆成两条（任务级仍禁重叠、端点级只许落在那个保留目录）；扫描器排除扩到任意层级（ScannerVersion 1.0→1.1）。
@@ -180,6 +185,11 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 任务名按路径自动生成，其余用产品默认值）；同步目录改为系统文件夹选择框（`SHBrowseForFolderW`，仅目录）——
 任务列表和配置页的 A/B 端目录都点开选择框；操作按钮从底栏搬到顶部工具条（标题下），底栏只留状态行。
 测试 1687 = 1655 通过 / 32 跳过 / 0 失败，真机截图复核主界面与新建对话框。
+
+**文件夹选择框换现代对话框（§106，2026-12-19，待办 #30）**：`SHBrowseForFolderW` → `IFileOpenDialog`
+（手写 COM vtable：GUID/槽位逐个对 SDK；`CoCreateInstance` → 选项 `FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST`
+→ `SHCreateItemFromParsingName` 设初始目录 → `GetResult`/`GetDisplayName` 取路径），失败回退旧实现。
+测试 1714 = 1682 通过 / 32 跳过 / 0 失败（新增 `Win32FolderPickerTests` 3 项，含真 COM 不弹窗的配置读回）。
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -3202,4 +3212,56 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
   `docs/已知限制.md` / `docs/使用手册.md` 里关于 `--state-root-a` 与跨卷报错的描述同样待更新。
 - `status --json` 的 `stateRoots` 仍显示**配置值**（null = 默认落点），未加「生效落点」字段。
 - `IFileDialog` 现代文件夹对话框（待办 #30）、任务状态目录膨胀修复（待办 #31）未做。
+
+
+## 106. 文件夹选择框换成现代 IFileDialog（待办 #30，2026-12-19）
+
+### 106.1 背景与做法
+
+- **背景**：产品 2026-12-19 拍板把 `SHBrowseForFolderW` 换成资源管理器风格现代对话框 `IFileDialog`（待办 #30）。
+  约束：自绘 Win32 + 纯 P/Invoke，NativeAOT 下**内置 COM 互操作不可用、也不能引 WinRT** → 手写 COM vtable。
+- **怎么调**（`src/FileSync.Ui/Win32FolderPicker.cs`）：
+  - `CoCreateInstance(CLSID_FileOpenDialog, IID_IFileOpenDialog)` 拿到接口指针；
+  - 读 vtable → 按槽位 `Marshal.GetDelegateForFunctionPointer<T>` 转委托调用（`[UnmanagedFunctionPointer(StdCall)]`）；
+  - GUID / 槽位逐个对过 Windows SDK（`ShObjIdl_core.idl` / `.h` 的 `IFileOpenDialogVtbl` / `IShellItemVtbl`）：
+    `Release=2`、`Show=3`、`SetOptions=9`、`GetOptions=10`、`SetDefaultFolder=11`、`SetFolder=12`、`SetTitle=17`、
+    `GetResult=20`、`IShellItem::GetDisplayName=5`；
+  - 选项 `FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST`；
+  - 初始目录：`SHCreateItemFromParsingName` → `IShellItem` → `SetFolder` + `SetDefaultFolder`；
+  - 取结果：`GetResult` → `IShellItem::GetDisplayName(SIGDN_FILESYSPATH)` → `CoTaskMemFree`；
+  - 用户取消（`HRESULT_FROM_WIN32(ERROR_CANCELLED) = 0x800704C7`）是正常结局，**不回退**；
+    建不出来 / 配置或显示失败 → **回退旧 `SHBrowseForFolderW`**（原实现整段保留为 `PickLegacy`）。
+- **线程**：文件对话框 COM 类是 Apartment 线程模型；UI 主线程本来就是 STA，`Pick` 开场仍
+  `CoInitializeEx(APARTMENTTHREADED)`（已初始化返回 `S_FALSE` 也照样计数）。
+
+### 106.2 数字与验证
+
+- **门禁**（2026-12-19）：Build 12 项目 **0 错误 0 警告**；
+  Test **1714 项 = 1682 通过 / 32 跳过 / 0 失败**（新增 3 项）；Format 干净；随机模型 40 种子全绿。
+- **AOT 复核**：`publish-local.ps1 -NativeAot -Runtime win-x64` 三个项目 **0 告警**
+  （`FileSync.Ui.exe` 5,155,328 B，上一轮 5.07 MB）。
+- **新增测试** `tests/FileSync.Tests/Win32FolderPickerTests.cs`（3 项）：
+  1. COM 槽位号常量 == SDK `IFileOpenDialogVtbl` 基准表（反射读 const）；
+  2. 三个 GUID == SDK 值；
+  3. **真 COM 不弹窗的集成用例**：在后台 STA 线程用生产代码建 `IFileOpenDialog` + 配置步骤，
+     再用**测试侧独立一份 vtable 走法**读回：`GetOptions` 含三个选项、`GetFolder` → `GetDisplayName`
+     == 临时目录路径。槽位错一格就会读错或崩 → 立刻红。
+- **没测到的一环**：`Show` 之后用户点选的路径取回（要弹模态框）—— 留给真机点一次。
+
+### 106.3 坑
+
+1. **`SHBrowseForFolderW` 不能删**：它是回退路径；`Win32UnicodeInteropTests` 的 A/W 门禁仍管着它
+   （必须 W 版本 + `ExactSpelling = true`）。
+2. **`CoCreateInstance` / `SHCreateItemFromParsingName` 没有 A/W 变体**（无后缀导出），仍要写
+   `EntryPoint + ExactSpelling = true`（沿用既有互操作门禁口径）。
+3. **测试里别开弹窗**：只测创建 + 配置 + 读回，不调 `Show`；文件对话框 COM 类要求 STA 线程
+   （`CoInitializeEx(APARTMENTTHREADED)`，用 `Thread.SetApartmentState` 会被 CA1416 拦）。
+4. 上一轮会话里手抄的 CLSID `{DC1C8A9B-…}` 是**错的**（没查 SDK 凭空写的）；正确的是 SDK 的
+   `DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7`（本机 `HKCR\CLSID\{DC1C5A9C-…}` 注册表也印证，
+   `InprocServer32` = `comdlg32.dll`，`ThreadingModel = Apartment`）。
+
+### 106.4 没做
+
+- 待办 #31（任务状态目录膨胀）、#29 剩余四条（旧回收区迁移 / 规范文档 / `stateRoots` 生效值 / 清理器边界）未做。
+- 现代对话框的真机点击验收（选目录 / 取消 / 新建文件夹）留给真机点一次。
 
