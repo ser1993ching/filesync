@@ -62,11 +62,22 @@ internal static class TaskLoader
     ///
     /// 只在真正要跑任务时创建（<c>task add</c> 不写用户目录，与能力探测同一原则）。
     /// </summary>
-    private static string ResolveEndpointStateRoot(string? configured, string taskStateRoot, string side)
+    /// <summary>
+    /// 解析某一侧的**端点级状态目录**（回收区 / 隔离区落点）。
+    ///
+    /// 默认 = <c>&lt;root&gt;\.filesync-trash</c>（同步 root 内的保留目录）：
+    /// 与被删文件**同卷** → 「移入回收区」是一次原子改名而不是复制 + 删除；
+    /// 用户也看得见旧版本在哪儿（像 git 的 <c>.git</c>）。
+    ///
+    /// 显式配置了 <c>--state-root-a|b</c> 时用配置值（同卷要求由 <c>TaskValidation</c> 把关）。
+    /// </summary>
+    private static string ResolveEndpointStateRoot(string? configured, string syncRoot, string side)
     {
         if (string.IsNullOrWhiteSpace(configured))
         {
-            return taskStateRoot;
+            // 默认落点：root 内的保留目录。不在这里建目录 ——
+            // 回收区目录等到真要回收时才建（那时才需要它存在，也不该在只读任务上写东西）。
+            return Path.Combine(Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)), ReservedPaths.TrashDirectoryName);
         }
 
         var full = Path.GetFullPath(configured);
@@ -178,8 +189,8 @@ internal static class TaskLoader
         // 端点数据目录（回收区/隔离区落点）逐侧解析：
         // 未配置时回落到任务数据目录（本地），配置了就用该侧自己的 ——
         // NAS 侧回收区必须落在同一个共享里，否则「移入回收区」是跨卷复制 + 删除（WORKLOG §34）。
-        var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, stateRoot, "A");
-        var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, stateRoot, "B");
+        var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, definition.RootA, "A");
+        var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, definition.RootB, "B");
 
         var endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTargetA);
         var endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTargetB);

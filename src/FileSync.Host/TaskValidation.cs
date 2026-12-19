@@ -101,11 +101,10 @@ public static class TaskValidation
                 $"两侧同步 root 互相重叠（A={rootA}，B={rootB}），拒绝配置。");
         }
 
-        // 逐侧端点数据目录（回收区落点）：不重叠 + 该侧走回收区时同卷。
-        // 未配置时回落到任务数据目录 —— 它通常在本机盘上，因此「远端 + 回收区 + 未配置」
-        // 会被判成跨卷并拒绝：这正是要求用户显式指定该侧数据目录的地方。
-        ValidateSideStateRoot(definition.StateRootA ?? stateRoot, rootA, definition.DeleteModeA, "A", resolver);
-        ValidateSideStateRoot(definition.StateRootB ?? stateRoot, rootB, definition.DeleteModeB, "B", resolver);
+        // 逐侧端点数据目录（回收区落点）：未配置 = 默认落点 <root>\.filesync-trash
+        // （在 root 内、天然同卷）；配置了才校验重叠与同卷。
+        ValidateSideStateRoot(definition.StateRootA, rootA, definition.DeleteModeA, "A", resolver);
+        ValidateSideStateRoot(definition.StateRootB, rootB, definition.DeleteModeB, "B", resolver);
 
         // F15：任务数据目录与任一同步 root 重叠必须拒绝运行。
         foreach (var root in new[] { rootA, rootB })
@@ -152,13 +151,15 @@ public static class TaskValidation
     }
 
     /// <summary>
-    /// 校验某一侧的端点数据目录。
+    /// 校验某一侧的**端点级**状态目录（回收区 / 隔离区落点）。
     ///
-    /// 三条规则：
+    /// 四条规则：
     /// <list type="number">
-    /// <item>不得与同步 root 重叠（F15：扫描器会把索引当用户文件同步出去）；</item>
-    /// <item>必须是绝对路径；</item>
-    /// <item>该侧删除走回收区时，**必须与同步 root 同卷** —— 跨卷回收等于「复制 + 删除」，
+    /// <item>**没配置 = 默认落点** = <c>&lt;root&gt;\.filesync-trash</c>（root 内的保留目录）：
+    /// 与被删文件同卷 → 回收是原子改名；此时无同卷要求；</item>
+    /// <item>配置了：必须是绝对路径；</item>
+    /// <item>配置了：不得与同步 root 重叠（**除非**就是那个保留目录）；</item>
+    /// <item>配置了且该侧删除走回收区时，**必须与同步 root 同卷** —— 跨卷回收等于「复制 + 删除」，
     /// 中途失败可能两头都不完整，这不是可恢复的删除事务。</item>
     /// </list>
     /// 该侧是 permanent 时不要求同卷：它不产生回收对象。
@@ -172,6 +173,7 @@ public static class TaskValidation
     {
         if (string.IsNullOrWhiteSpace(stateRoot))
         {
+            // 默认落点就在 root 内（保留目录），天然同卷 → 无需同卷校验。
             return;
         }
 
@@ -182,9 +184,18 @@ public static class TaskValidation
 
         if (StateRootGuard.IsOverlapping(stateRoot, syncRoot))
         {
-            throw new TaskConfigurationException(
-                $"{side} 侧端点数据目录「{stateRoot}」与同步 root「{syncRoot}」重叠，拒绝运行（F15）。"
-                + "请放到同步 root 之外（同一卷内的兄弟目录即可）。");
+            // root 内的保留目录是**我们自己**放的（默认落点），允许；root 内的其它位置是用户数据区，拒绝。
+            var reserved = Path.Combine(Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)), ReservedPaths.TrashDirectoryName);
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stateRoot));
+            var isReserved = string.Equals(full, Path.TrimEndingDirectorySeparator(reserved), StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(Path.TrimEndingDirectorySeparator(reserved) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+            if (!isReserved)
+            {
+                throw new TaskConfigurationException(
+                    $"{side} 侧端点数据目录「{stateRoot}」与同步 root「{syncRoot}」重叠，拒绝运行（F15-b）。"
+                    + $"端点数据目录默认在「{reserved}」（root 内的保留目录）；要放在别处请放到同步 root 之外。");
+            }
         }
 
         // 卷身份比较前先规范化路径：映射盘 Z:\ 与它背后的 \\nas\share 是同一个卷，
@@ -200,7 +211,8 @@ public static class TaskValidation
                 + "跨卷回收会退化成复制 + 删除（非原子、中途失败两头都不完整）。"
                 + $"请用 --state-root-{side.ToLowerInvariant()} 把该侧数据目录放到同一卷/共享内"
                 + @"（例如 NAS 上的 \\nas\share\.filesync-state），"
-                + "或把该侧删除改成 --recycle-b permanent。");
+                + $"或干脆删掉这个配置 —— 默认落点「{Path.Combine(Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)), ReservedPaths.TrashDirectoryName)}」"
+                + "就在 root 内，天然同卷。");
         }
     }
 

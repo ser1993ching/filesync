@@ -68,8 +68,10 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
         if (!string.IsNullOrEmpty(stateRootPath))
         {
-            // F15：任务数据目录误放在同步 root 内必须拒绝运行。
-            StateRootGuard.EnsureNotOverlapping(stateRootPath, report.ProbeRoot);
+            // F15（拆分后）：端点级状态目录**允许**落在 root 内的保留目录
+            // （默认就是 <root>\.filesync-trash —— 同卷，回收走原子改名），
+            // 但落在 root 内的其它位置（用户数据区）仍然拒绝。
+            StateRootGuard.EnsureEndpointStateRootAllowed(stateRootPath, report.ProbeRoot);
             descriptor = descriptor with { StateRootPath = Path.GetFullPath(stateRootPath) };
         }
 
@@ -756,6 +758,10 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
                 Directory.CreateDirectory(directory);
             }
 
+            // 回收区落在用户自己的同步 root 里 → 给它加隐藏属性（点开头只是命名约定，
+            // 隐藏属性才让资源管理器默认不显示）。失败无所谓：它只是「看不看得到」的事。
+            TryMarkHidden(Descriptor.StateRootPath);
+
             // 移动而不是删除：旧版本必须可恢复。
             // 同卷时这是一次改名；跨卷会退化成复制 + 删除，因此调用方必须保证同卷。
             File.Move(sourceAbsolute, recycleAbsolute);
@@ -765,6 +771,35 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw Translate(ex, source);
+        }
+    }
+
+    /// <summary>
+    /// 尽力给目录加隐藏属性（失败不影响任何语义）。
+    ///
+    /// 为什么：回收区目录落在**用户的同步 root 里**（默认 <c>&lt;root&gt;\.filesync-trash</c>），
+    /// 点开头只是命名约定，资源管理器照样显示；隐藏属性才让它默认不显示。
+    /// SMB 上服务端可能不支持 —— 那就当作没设上，不报错。
+    /// </summary>
+    private static void TryMarkHidden(string? directoryPath)
+    {
+        if (string.IsNullOrEmpty(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var info = new DirectoryInfo(directoryPath);
+
+            if ((info.Attributes & FileAttributes.Hidden) == 0)
+            {
+                info.Attributes |= FileAttributes.Hidden;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // 只是「看不看得到」，失败就算了。
         }
     }
 

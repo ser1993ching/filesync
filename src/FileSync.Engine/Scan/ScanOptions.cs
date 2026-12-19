@@ -50,8 +50,14 @@ public sealed record ScanOptions
     /// </summary>
     public ExcludeRuleSet Excludes { get; init; } = ExcludeRuleSet.Empty;
 
-    /// <summary>扫描器版本，写入 ScanEpoch 以便追溯。</summary>
-    public string ScannerVersion { get; init; } = "1.0";
+    /// <summary>
+    /// 扫描器版本，写入 ScanEpoch 以便追溯。
+    ///
+    /// 1.1：回收区目录（<c>.filesync-trash</c>）的排除从「只在 root 层」扩到「任意层级」
+    /// —— 回收区目录现在就在同步 root 里（默认落点），不扩就会把旧版本当用户文件同步出去。
+    /// 版本变了 → 旧 checkpoint 一律作废（整轮重扫），不会拿旧观察续扫。
+    /// </summary>
+    public string ScannerVersion { get; init; } = "1.1";
 
     /// <summary>
     /// 是否启用扫描 checkpoint 续扫（T1.8）。默认开启。

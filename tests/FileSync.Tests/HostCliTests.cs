@@ -199,19 +199,17 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
-    public void 远端root_默认回收区_因跨卷被拒绝并指出配置项()
+    public void 远端root_默认回收区落在共享内_可以建任务()
     {
-        // NAS（UNC）侧删除默认走回收区，但未配置该侧数据目录时回落成本机任务数据目录
-        // —— 跨卷回收 = 复制 + 删除，不是可恢复的删除事务，必须在配置期拒绝。
+        // 2026-12-19 起：端点级状态目录默认落在 **<root>\.filesync-trash**（共享内）——
+        // 天然同卷，回收走原子改名，不再出现「远端 + 未配置数据目录 → 跨卷被拒」。
         var result = Run(
             "task", "add",
-            "--name", "NAS跨卷",
+            "--name", "NAS默认",
             "--root-a", _rootA,
             "--root-b", @"\\nas\share\data");
 
-        Assert.Equal(ExitCodes.ConfigurationInvalid, result.Code);
-        Assert.Contains("--state-root-b", result.Error, StringComparison.Ordinal);
-        Assert.Contains("同一卷", result.Error, StringComparison.Ordinal);
+        Assert.Equal(ExitCodes.Success, result.Code);
     }
 
     [Fact]

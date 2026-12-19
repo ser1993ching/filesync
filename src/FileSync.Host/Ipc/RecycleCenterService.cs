@@ -151,7 +151,7 @@ public sealed class RecycleCenterService
             AvailableSides = sides,
             TotalCount = total,
             TotalBytes = totalBytes,
-            Note = BuildNote(sides, anyAvailable, total, totalBytes, scanned),
+            Note = BuildNote(sides, anyAvailable, total, totalBytes, scanned) + LegacyNote(taskId),
         });
     }
 
@@ -532,6 +532,42 @@ public sealed class RecycleCenterService
         }
 
         return note;
+    }
+
+    /// <summary>
+    /// 旧回收区位置的提示（2026-12-19 落点改造之后）。
+    ///
+    /// 改造前回收区在「任务状态目录」里（<c>&lt;data-root&gt;\tasks\&lt;id&gt;\recycle</c>），
+    /// 改造后落在**同步 root 内**的 <c>.filesync-trash</c>。旧位置里的旧版本**不会被自动搬**
+    /// （跨卷搬 = 复制 + 删除，正是要避免的事），也不会再被清理策略管到；
+    /// 但必须告诉用户它在哪 —— 否则会以为「文件凭空消失了」。
+    /// </summary>
+    private string LegacyNote(string taskId)
+    {
+        var legacyRoot = Path.Combine(TaskStateRoot(taskId), ReservedPaths.RecycleDirectoryName);
+
+        if (!Directory.Exists(legacyRoot))
+        {
+            return string.Empty;
+        }
+
+        var count = 0;
+
+        foreach (var _ in Directory.EnumerateFiles(legacyRoot, "*", SearchOption.AllDirectories))
+        {
+            if (++count >= 10_000)
+            {
+                break;
+            }
+        }
+
+        if (count == 0)
+        {
+            return string.Empty;
+        }
+
+        return $"（旧位置 {legacyRoot} 里还有 {count} 个旧版本：回收区已改到同步 root 内的 .filesync-trash，"
+            + "旧位置不再清理也不再生效，请自行取回或删除。）";
     }
 
     /// <summary>字节数的人话表示。</summary>

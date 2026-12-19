@@ -1306,9 +1306,15 @@ public sealed class Scanner
                     }
 
                     // 回收区目录不是用户文件：旧版本必须可恢复，但它不属于同步内容。
-                    if (directory.IsRoot && string.Equals(raw.Path.Name, ReservedPaths.TrashDirectoryName, StringComparison.Ordinal))
+                    // 排除**任意层级**：回收区目录就放在同步 root 里（默认 <root>\.filesync-trash），
+                    // 不排除就会把旧版本同步到对端（并在对端也长出一个回收区）。
+                    //
+                    // 这里**不能**记成「跳过的路径」：那会把本轮扫描标成不完整 → 同步拒绝运行
+                    // （而回收区目录恰恰在 root 里，不排除就跑不起来）。
+                    // 它是保留名、从来不会进索引也不会进基线，
+                    // 所以「本轮没观察它」不会产生任何删除结论 —— 与临时文件同一种处理。
+                    if (string.Equals(raw.Path.Name, ReservedPaths.TrashDirectoryName, StringComparison.Ordinal))
                     {
-                        _state.OnSkippedPath(raw.Path);
                         continue;
                     }
 
