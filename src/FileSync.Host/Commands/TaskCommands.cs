@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Platform.Windows.Credentials;
@@ -20,6 +21,9 @@ public static class TaskCommands
         [
             "name", "root-a", "root-b", "task-id", "direction", "conflict", "concurrency",
             "recycle-a", "recycle-b", "state-root-a", "state-root-b",
+            "recycle-max-mb-a", "recycle-max-mb-b",
+            "recycle-days-a", "recycle-days-b",
+            "recycle-max-entries-a", "recycle-max-entries-b",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
         ],
         ["no-recycle", "i-accept-unrecoverable-deletes", "lease"])
@@ -227,6 +231,18 @@ public static class TaskCommands
                 $"--credential-b 只能用于远端共享，B 侧「{rootB}」是本地路径（本地卷没有 SMB 会话）。");
         }
 
+        // 回收区保留策略（逐侧）：三个值都可以不给，不给的那一项用默认值。
+        // 全部不给 → 整个字段留 null（落盘也是 null），这样「未配置」与「显式配成默认值」能区分开。
+        if (!TryParseRecyclePolicy(parsed, "a", out var recycleA, out var recycleError))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, recycleError!);
+        }
+
+        if (!TryParseRecyclePolicy(parsed, "b", out var recycleB, out var recycleErrorB))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, recycleErrorB!);
+        }
+
         var definition = new TaskDefinition
         {
             TaskId = taskId,
@@ -239,6 +255,8 @@ public static class TaskCommands
             StateRootB = NormalizeOptionalPath(parsed.Value("state-root-b")),
             DeleteModeA = deleteModeA,
             DeleteModeB = deleteModeB,
+            RecycleCleanupA = recycleA,
+            RecycleCleanupB = recycleB,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
@@ -399,6 +417,13 @@ public static class TaskCommands
                     ["b"] = task.DeleteModeB.ToString(),
                 },
                 ["maxTransferConcurrency"] = task.MaxTransferConcurrency,
+
+                // 回收区保留策略（逐侧）：null = 未配置（用默认 2 GB / 120 天 / 1000 条）。
+                ["recycleCleanup"] = new JsonObject
+                {
+                    ["a"] = RecyclePolicyJson(task.RecycleCleanupA),
+                    ["b"] = RecyclePolicyJson(task.RecycleCleanupB),
+                },
                 ["auditInterval"] = task.AuditIntervalText,
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
                 ["credentialA"] = task.CredentialTargetA,
@@ -561,6 +586,25 @@ public static class TaskCommands
             : WindowsCredentialStore.TargetForEndpoint(trimmed);
     }
 
+    /// <summary>
+    /// 某一侧的回收区策略 → JSON。
+    ///
+    /// null（未配置）时回填**生效值**（默认 2 GB / 120 天 / 1000 条），
+    /// 但用 <c>configured: false</c> 标出来 —— 用户要能看出「这是默认值，不是我配的」。
+    /// </summary>
+    private static JsonNode? RecyclePolicyJson(RecycleCleanupPolicy? policy)
+    {
+        var effective = policy ?? new RecycleCleanupPolicy();
+
+        return new JsonObject
+        {
+            ["configured"] = policy is not null,
+            ["maxBytes"] = effective.MaxBytes,
+            ["retentionDays"] = effective.RetentionDays,
+            ["maxEntriesPerRun"] = effective.MaxEntriesPerRun,
+        };
+    }
+
     private static JsonObject DeleteModeJson(TaskDefinition definition) => new()
     {
         ["a"] = definition.DeleteModeA.ToString(),
@@ -590,6 +634,88 @@ public static class TaskCommands
 
         mode = DeleteMode.Recycle;
         return false;
+    }
+
+    /// <summary>
+    /// 解析某一侧的回收区保留策略（<c>--recycle-max-mb-*</c> / <c>--recycle-days-*</c> / <c>--recycle-max-entries-*</c>）。
+    ///
+    /// 三项都没给 → 输出 null（表示「未配置」，用默认值）；
+    /// 给了任意一项 → 其余用默认值补齐。
+    ///
+    /// 字节上限在 CLI 上用 **MB 整数**（UI 同）：用户看的是 MB，
+    /// 落盘的是字节；0 表示不限。
+    /// </summary>
+    private static bool TryParseRecyclePolicy(
+        CliParseResult parsed,
+        string side,
+        out RecycleCleanupPolicy? policy,
+        out string? error)
+    {
+        var defaults = new RecycleCleanupPolicy();
+        policy = null;
+        error = null;
+
+        var maxMbText = parsed.Value($"recycle-max-mb-{side}");
+        var daysText = parsed.Value($"recycle-days-{side}");
+        var entriesText = parsed.Value($"recycle-max-entries-{side}");
+
+        if (maxMbText is null && daysText is null && entriesText is null)
+        {
+            return true;
+        }
+
+        long maxBytes = defaults.MaxBytes;
+        var days = defaults.RetentionDays;
+        var entries = defaults.MaxEntriesPerRun;
+
+        if (maxMbText is not null)
+        {
+            if (!long.TryParse(maxMbText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mb) || mb < 0)
+            {
+                error = $"--recycle-max-mb-{side} 必须是 ≥ 0 的整数（单位 MB；0 表示不限）。当前值：「{maxMbText}」。";
+                return false;
+            }
+
+            if (mb > long.MaxValue / (1024 * 1024))
+            {
+                error = $"--recycle-max-mb-{side} 太大（{mb} MB）—— 换算成字节会溢出。";
+                return false;
+            }
+
+            maxBytes = mb * 1024 * 1024;
+        }
+
+        if (daysText is not null)
+        {
+            if (!int.TryParse(daysText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDays) || parsedDays < 0)
+            {
+                error = $"--recycle-days-{side} 必须是 ≥ 0 的整数（0 表示不按时间清理）。当前值：「{daysText}」。";
+                return false;
+            }
+
+            days = parsedDays;
+        }
+
+        if (entriesText is not null)
+        {
+            if (!int.TryParse(entriesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedEntries) || parsedEntries < 1)
+            {
+                error = $"--recycle-max-entries-{side} 必须是 ≥ 1 的整数（单轮最多清几条）。当前值：「{entriesText}」。";
+                return false;
+            }
+
+            entries = parsedEntries;
+        }
+
+        policy = new RecycleCleanupPolicy
+        {
+            Enabled = defaults.Enabled,
+            MaxBytes = maxBytes,
+            RetentionDays = days,
+            MaxEntriesPerRun = entries,
+        };
+
+        return true;
     }
 
     internal static string GenerateTaskId(string name)

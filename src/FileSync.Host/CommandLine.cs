@@ -425,6 +425,9 @@ public static class CommandLine
         writer.WriteLine("              [--recycle-a recycle|permanent] [--recycle-b recycle|permanent]");
         writer.WriteLine("              [--i-accept-unrecoverable-deletes] [--concurrency <n>]");
         writer.WriteLine("              [--state-root-a <目录>] [--state-root-b <目录>]  该侧数据目录（回收区落点，须与 root 同卷）");
+        writer.WriteLine("              [--recycle-max-mb-a <MB>] [--recycle-max-mb-b <MB>]  该侧回收区字节上限（默认 2048 MB = 2 GB；0 = 不限）");
+        writer.WriteLine("              [--recycle-days-a <n>] [--recycle-days-b <n>]  该侧回收区保留天数（默认 120；0 = 不按时间清）");
+        writer.WriteLine("              [--recycle-max-entries-a <n>] [--recycle-max-entries-b <n>]  该侧回收区单轮最多清几条（默认 1000）");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭，写进任务定义）");
         writer.WriteLine("              [--credential <共享路径>]  用凭据管理器里的凭据访问远端（只存目标名，不存密钥）");
         writer.WriteLine("              [--lease]  多客户端任务租约（抢不到 lease.json 的客户端整轮不启动；需两侧端点支持可靠租约）");

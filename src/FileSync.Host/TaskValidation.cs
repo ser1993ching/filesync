@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
 using FileSync.Platform.Windows.Endpoints;
@@ -87,6 +88,10 @@ public static class TaskValidation
             throw new TaskConfigurationException(auditError!);
         }
 
+        // 回收区保留策略：同样要挡住手改 tasks.json 造出的非法形状。
+        ValidateRecyclePolicy(definition.RecycleCleanupA, "A");
+        ValidateRecyclePolicy(definition.RecycleCleanupB, "B");
+
         var rootA = NormalizeRoot(definition.RootA, "A", resolver);
         var rootB = NormalizeRoot(definition.RootB, "B", resolver);
 
@@ -110,6 +115,39 @@ public static class TaskValidation
                 throw new TaskConfigurationException(
                     $"任务数据目录「{Path.GetFullPath(stateRoot)}」与同步 root「{root}」重叠，拒绝运行（F15）。");
             }
+        }
+    }
+
+    /// <summary>
+    /// 校验某一侧的回收区保留策略。
+    ///
+    /// 三条：字节上限 ≥ 0（0 = 不限）；保留天数 ≥ 0（0 = 不按时间清）；
+    /// 单轮条数 ≥ 1（0 会让清理一轮都不做 —— 那是「静默不清理」，不许）。
+    /// </summary>
+    private static void ValidateRecyclePolicy(RecycleCleanupPolicy? policy, string side)
+    {
+        if (policy is null)
+        {
+            return;
+        }
+
+        if (policy.MaxBytes < 0)
+        {
+            throw new TaskConfigurationException(
+                $"{side} 侧回收区字节上限不能为负（当前 {policy.MaxBytes}）；0 表示不限。");
+        }
+
+        if (policy.RetentionDays < 0)
+        {
+            throw new TaskConfigurationException(
+                $"{side} 侧回收区保留天数不能为负（当前 {policy.RetentionDays}）；0 表示不按时间清理。");
+        }
+
+        if (policy.MaxEntriesPerRun < 1)
+        {
+            throw new TaskConfigurationException(
+                $"{side} 侧回收区单轮清理条数必须 ≥ 1（当前 {policy.MaxEntriesPerRun}）；"
+                + "0 会让回收区永远不清理，不接受。");
         }
     }
 

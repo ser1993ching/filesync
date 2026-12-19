@@ -1,4 +1,5 @@
 using System.Globalization;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
@@ -149,6 +150,8 @@ public sealed class TaskConfigService
             AcknowledgeUnrecoverableDeletes = config.AcknowledgeUnrecoverableDeletes,
             StateRootA = NormalizeOptionalPath(config.StateRootA),
             StateRootB = NormalizeOptionalPath(config.StateRootB),
+            RecycleCleanupA = config.RecycleCleanupA,
+            RecycleCleanupB = config.RecycleCleanupB,
             MaxTransferConcurrency = config.MaxTransferConcurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
             AuditIntervalText = auditInterval is { } parsedInterval
@@ -230,6 +233,8 @@ public sealed class TaskConfigService
             AcknowledgeUnrecoverableDeletes = definition.AcknowledgeUnrecoverableDeletes,
             StateRootA = definition.StateRootA,
             StateRootB = definition.StateRootB,
+            RecycleCleanupA = definition.RecycleCleanupA,
+            RecycleCleanupB = definition.RecycleCleanupB,
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
             AuditIntervalText = definition.AuditIntervalText,
             AuditMaxRuns = definition.AuditMaxRuns,
@@ -267,6 +272,20 @@ public sealed class TaskConfigService
     private static string? NormalizeOptionalPath(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : Path.GetFullPath(value.Trim());
 
+    /// <summary>回收区策略比较：两个都空 = 相同；一个空一个不空 = 不同（null = 用默认值）。</summary>
+    private static bool SameRecyclePolicy(RecycleCleanupPolicy? left, RecycleCleanupPolicy? right)
+    {
+        if (left is null || right is null)
+        {
+            return left is null && right is null;
+        }
+
+        return left.Enabled == right.Enabled
+            && left.MaxBytes == right.MaxBytes
+            && left.RetentionDays == right.RetentionDays
+            && left.MaxEntriesPerRun == right.MaxEntriesPerRun;
+    }
+
     private static bool SameConfig(TaskConfig left, TaskConfig right) =>
         string.Equals(left.TaskId, right.TaskId, StringComparison.Ordinal)
         && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
@@ -279,6 +298,8 @@ public sealed class TaskConfigService
         && left.AcknowledgeUnrecoverableDeletes == right.AcknowledgeUnrecoverableDeletes
         && string.Equals(left.StateRootA, right.StateRootA, StringComparison.Ordinal)
         && string.Equals(left.StateRootB, right.StateRootB, StringComparison.Ordinal)
+        && SameRecyclePolicy(left.RecycleCleanupA, right.RecycleCleanupA)
+        && SameRecyclePolicy(left.RecycleCleanupB, right.RecycleCleanupB)
         && left.MaxTransferConcurrency == right.MaxTransferConcurrency
         && string.Equals(left.AuditIntervalText, right.AuditIntervalText, StringComparison.Ordinal)
         && left.AuditMaxRuns == right.AuditMaxRuns

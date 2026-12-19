@@ -1,4 +1,5 @@
 using System.Globalization;
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Tasks;
 
@@ -59,6 +60,15 @@ public sealed class UiConfigView
     private readonly List<string> _excludes = [];
     private string _maxConcurrencyText = "1";
     private string _auditMaxRunsText = string.Empty;
+
+    // 回收区保留策略（逐侧各一份）：上限 MB / 保留天数 / 单轮条数。
+    // 三项都留空 = 未配置（用默认值）；改任何一项 = 整份策略显式化。
+    private string _recycleMaxMbA = string.Empty;
+    private string _recycleDaysA = string.Empty;
+    private string _recycleEntriesA = string.Empty;
+    private string _recycleMaxMbB = string.Empty;
+    private string _recycleDaysB = string.Empty;
+    private string _recycleEntriesB = string.Empty;
 
     private string? _editKey;
     private bool _addingRule;
@@ -361,6 +371,30 @@ public sealed class UiConfigView
                 _editKey = field.Key;
                 return _maxConcurrencyText;
 
+            case "recycleMaxMbA":
+                _editKey = field.Key;
+                return _recycleMaxMbA;
+
+            case "recycleDaysA":
+                _editKey = field.Key;
+                return _recycleDaysA;
+
+            case "recycleEntriesA":
+                _editKey = field.Key;
+                return _recycleEntriesA;
+
+            case "recycleMaxMbB":
+                _editKey = field.Key;
+                return _recycleMaxMbB;
+
+            case "recycleDaysB":
+                _editKey = field.Key;
+                return _recycleDaysB;
+
+            case "recycleEntriesB":
+                _editKey = field.Key;
+                return _recycleEntriesB;
+
             case "auditInterval":
                 _editKey = field.Key;
                 return _draft.AuditIntervalText ?? string.Empty;
@@ -450,6 +484,30 @@ public sealed class UiConfigView
 
             case "maxConcurrency":
                 _maxConcurrencyText = text;
+                break;
+
+            case "recycleMaxMbA":
+                _recycleMaxMbA = text;
+                break;
+
+            case "recycleDaysA":
+                _recycleDaysA = text;
+                break;
+
+            case "recycleEntriesA":
+                _recycleEntriesA = text;
+                break;
+
+            case "recycleMaxMbB":
+                _recycleMaxMbB = text;
+                break;
+
+            case "recycleDaysB":
+                _recycleDaysB = text;
+                break;
+
+            case "recycleEntriesB":
+                _recycleEntriesB = text;
                 break;
 
             case "auditInterval":
@@ -609,6 +667,19 @@ public sealed class UiConfigView
             auditMaxRuns = parsed;
         }
 
+        // 回收区策略（逐侧）：三项都空 = 未配置（用默认）；改一项 = 整份显式化。
+        if (!TryBuildRecyclePolicy(_recycleMaxMbA, _recycleDaysA, _recycleEntriesA, "A", out var recycleA, out var recycleError))
+        {
+            error = recycleError;
+            return false;
+        }
+
+        if (!TryBuildRecyclePolicy(_recycleMaxMbB, _recycleDaysB, _recycleEntriesB, "B", out var recycleB, out var recycleErrorB))
+        {
+            error = recycleErrorB;
+            return false;
+        }
+
         config = _draft with
         {
             TaskId = (_draft.TaskId ?? string.Empty).Trim(),
@@ -622,11 +693,103 @@ public sealed class UiConfigView
             AuditMaxRuns = auditMaxRuns,
             CredentialTargetA = NullIfBlank(_draft.CredentialTargetA),
             CredentialTargetB = NullIfBlank(_draft.CredentialTargetB),
+            RecycleCleanupA = recycleA,
+            RecycleCleanupB = recycleB,
             Exclude = [.. _excludes],
         };
 
         return true;
     }
+
+    /// <summary>
+    /// 把三个输入框拼成某一侧的回收区策略。
+    ///
+    /// 三项都空 → 输出 null（未配置，Host 侧用默认值）；
+    /// 只填一项 → 其余用默认值补齐（默认 2 GB / 120 天 / 1000 条）。
+    /// </summary>
+    private static bool TryBuildRecyclePolicy(
+        string maxMbText,
+        string daysText,
+        string entriesText,
+        string side,
+        out RecycleCleanupPolicy? policy,
+        out string? error)
+    {
+        policy = null;
+        error = null;
+
+        var defaults = new RecycleCleanupPolicy();
+
+        if (string.IsNullOrWhiteSpace(maxMbText)
+            && string.IsNullOrWhiteSpace(daysText)
+            && string.IsNullOrWhiteSpace(entriesText))
+        {
+            return true;
+        }
+
+        const long oneMb = 1024 * 1024;
+        var maxBytes = defaults.MaxBytes;
+        var days = defaults.RetentionDays;
+        var entries = defaults.MaxEntriesPerRun;
+
+        if (!string.IsNullOrWhiteSpace(maxMbText))
+        {
+            if (!long.TryParse(maxMbText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var mb) || mb < 0)
+            {
+                error = $"{side} 侧回收区上限必须是 ≥ 0 的整数（单位 MB；0 表示不限）。当前输入「{maxMbText.Trim()}」。";
+                return false;
+            }
+
+            if (mb > long.MaxValue / oneMb)
+            {
+                error = $"{side} 侧回收区上限太大（{mb} MB）—— 换算成字节会溢出。";
+                return false;
+            }
+
+            maxBytes = mb * oneMb;
+        }
+
+        if (!string.IsNullOrWhiteSpace(daysText))
+        {
+            if (!int.TryParse(daysText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedDays) || parsedDays < 0)
+            {
+                error = $"{side} 侧回收区保留天数必须是 ≥ 0 的整数（0 表示不按时间清理）。当前输入「{daysText.Trim()}」。";
+                return false;
+            }
+
+            days = parsedDays;
+        }
+
+        if (!string.IsNullOrWhiteSpace(entriesText))
+        {
+            if (!int.TryParse(entriesText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedEntries) || parsedEntries < 1)
+            {
+                error = $"{side} 侧回收区单轮条数必须是 ≥ 1 的整数。当前输入「{entriesText.Trim()}」。";
+                return false;
+            }
+
+            entries = parsedEntries;
+        }
+
+        policy = new RecycleCleanupPolicy
+        {
+            Enabled = defaults.Enabled,
+            MaxBytes = maxBytes,
+            RetentionDays = days,
+            MaxEntriesPerRun = entries,
+        };
+
+        return true;
+    }
+
+    private static string DisplayRecycleMb(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 2048）" : text.Trim();
+
+    private static string DisplayRecycleDays(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 120）" : text.Trim();
+
+    private static string DisplayRecycleEntries(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 1000）" : text.Trim();
 
     /// <summary>取字段的说明文字（给右下详情区显示）。</summary>
     /// <param name="field">字段。</param>
@@ -653,6 +816,12 @@ public sealed class UiConfigView
             "stateRootA" => "A 侧端点数据目录；留空 = 使用任务状态目录。",
             "stateRootB" => "B 侧端点数据目录；留空 = 使用任务状态目录。",
             "maxConcurrency" => "传输并发上限（≥ 1）。",
+            "recycleMaxMbA" => "A 侧回收区字节上限（MB）；0 = 不限。留空 = 默认 2048 MB（2 GB）。",
+            "recycleDaysA" => "A 侧回收区条目保留天数；0 = 不按时间清理。留空 = 默认 120 天。",
+            "recycleEntriesA" => "A 侧回收区单轮最多清理几条（≥ 1）。留空 = 默认 1000。",
+            "recycleMaxMbB" => "B 侧回收区字节上限（MB）；0 = 不限。留空 = 默认 2048 MB（2 GB）。",
+            "recycleDaysB" => "B 侧回收区条目保留天数；0 = 不按时间清理。留空 = 默认 120 天。",
+            "recycleEntriesB" => "B 侧回收区单轮最多清理几条（≥ 1）。留空 = 默认 1000。",
             "auditInterval" => "周期对账间隔（如 24h / 90m / 7d）；留空 = 不启用。",
             "auditMaxRuns" => "距上次审计最多允许跑多少轮；留空 = 默认 24。",
             "credentialA" => "A 侧凭据目标名（仅远端共享可设；只存目标名，不存密钥）。",
@@ -688,10 +857,39 @@ public sealed class UiConfigView
 
         _maxConcurrencyText = Math.Max(1, config.MaxTransferConcurrency).ToString(CultureInfo.InvariantCulture);
         _auditMaxRunsText = config.AuditMaxRuns?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+
+        LoadRecycleTexts(ref _recycleMaxMbA, ref _recycleDaysA, ref _recycleEntriesA, config.RecycleCleanupA);
+        LoadRecycleTexts(ref _recycleMaxMbB, ref _recycleDaysB, ref _recycleEntriesB, config.RecycleCleanupB);
+    }
+
+    /// <summary>
+    /// 把某一侧的回收区策略灌进三个输入框（null = 未配置 → 三个框都空）。
+    /// </summary>
+    private static void LoadRecycleTexts(
+        ref string maxMbText,
+        ref string daysText,
+        ref string entriesText,
+        RecycleCleanupPolicy? policy)
+    {
+        if (policy is null)
+        {
+            maxMbText = string.Empty;
+            daysText = string.Empty;
+            entriesText = string.Empty;
+            return;
+        }
+
+        // 上限以 MB 编辑（用户看的是 MB）；向上取整，不让已配的上限因为显示而变小。
+        const long oneMb = 1024 * 1024;
+        var mb = policy.MaxBytes <= 0 ? 0 : (policy.MaxBytes + oneMb - 1) / oneMb;
+
+        maxMbText = mb.ToString(CultureInfo.InvariantCulture);
+        daysText = policy.RetentionDays.ToString(CultureInfo.InvariantCulture);
+        entriesText = policy.MaxEntriesPerRun.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>主字段数（不含排除规则）。</summary>
-    private const int MainFieldCountValue = 17;
+    private const int MainFieldCountValue = 23;
 
     private int MainFieldCount => MainFieldCountValue;
 
@@ -711,6 +909,12 @@ public sealed class UiConfigView
             new("stateRootA", "A 端状态目录", _draft.StateRootA ?? "（默认：任务状态目录）", UiConfigFieldKind.Text),
             new("stateRootB", "B 端状态目录", _draft.StateRootB ?? "（默认：任务状态目录）", UiConfigFieldKind.Text),
             new("maxConcurrency", "传输并发上限", _maxConcurrencyText, UiConfigFieldKind.Text),
+            new("recycleMaxMbA", "A 侧回收区上限（MB）", DisplayRecycleMb(_recycleMaxMbA), UiConfigFieldKind.Text),
+            new("recycleDaysA", "A 侧回收区保留天数", DisplayRecycleDays(_recycleDaysA), UiConfigFieldKind.Text),
+            new("recycleEntriesA", "A 侧回收区单轮条数", DisplayRecycleEntries(_recycleEntriesA), UiConfigFieldKind.Text),
+            new("recycleMaxMbB", "B 侧回收区上限（MB）", DisplayRecycleMb(_recycleMaxMbB), UiConfigFieldKind.Text),
+            new("recycleDaysB", "B 侧回收区保留天数", DisplayRecycleDays(_recycleDaysB), UiConfigFieldKind.Text),
+            new("recycleEntriesB", "B 侧回收区单轮条数", DisplayRecycleEntries(_recycleEntriesB), UiConfigFieldKind.Text),
             new("auditInterval", "审计间隔", _draft.AuditIntervalText ?? "（不启用）", UiConfigFieldKind.Text),
             new("auditMaxRuns", "审计最多轮数", string.IsNullOrEmpty(_auditMaxRunsText) ? "（默认 24）" : _auditMaxRunsText, UiConfigFieldKind.Text),
             new("credentialA", "A 端凭据目标", _draft.CredentialTargetA ?? "（未设置）", UiConfigFieldKind.Text),

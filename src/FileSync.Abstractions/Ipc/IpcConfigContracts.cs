@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Abstractions.Ipc;
@@ -45,6 +46,16 @@ public sealed record TaskConfig
 
     /// <summary>B 侧端点数据目录。</summary>
     public string? StateRootB { get; init; }
+
+    /// <summary>
+    /// A 侧回收区保留策略（字节上限 / 保留天数 / 单轮清理条数）。
+    ///
+    /// 空 = 用默认值（2 GB / 120 天 / 1000 条）。**逐侧各一份**。
+    /// </summary>
+    public RecycleCleanupPolicy? RecycleCleanupA { get; init; }
+
+    /// <summary>B 侧回收区保留策略；语义同 <see cref="RecycleCleanupA"/>。</summary>
+    public RecycleCleanupPolicy? RecycleCleanupB { get; init; }
 
     /// <summary>传输并发上限。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;

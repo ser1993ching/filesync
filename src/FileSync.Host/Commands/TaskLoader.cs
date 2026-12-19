@@ -194,6 +194,10 @@ internal static class TaskLoader
             ConflictPolicy = definition.ConflictPolicy,
             DeleteModeA = definition.DeleteModeA,
             DeleteModeB = definition.DeleteModeB,
+
+            // 回收区保留策略逐侧传递：未配置时用默认（2 GB / 120 天 / 1000 条）。
+            RecycleCleanupA = definition.RecycleCleanupA ?? new RecycleCleanupPolicy(),
+            RecycleCleanupB = definition.RecycleCleanupB ?? new RecycleCleanupPolicy(),
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
 
             // 排除规则（T4.5）：走**任务自己的**路径比较规则

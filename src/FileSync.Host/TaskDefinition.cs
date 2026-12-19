@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Host;
@@ -57,6 +58,17 @@ public sealed record TaskDefinition
 
     /// <summary>B 侧端点数据目录；语义同 <see cref="StateRootA"/>。</summary>
     public string? StateRootB { get; init; }
+
+    /// <summary>
+    /// A 侧回收区保留策略（字节上限 / 保留天数 / 单轮清理条数）。
+    ///
+    /// 为空时用默认值（2 GB / 120 天 / 1000 条）。**逐侧各一份**：
+    /// 两个端点可能落在不同的卷（本地盘 vs NAS 共享），容量占用互不相干。
+    /// </summary>
+    public RecycleCleanupPolicy? RecycleCleanupA { get; init; }
+
+    /// <summary>B 侧回收区保留策略；语义同 <see cref="RecycleCleanupA"/>。</summary>
+    public RecycleCleanupPolicy? RecycleCleanupB { get; init; }
 
     /// <summary>
     /// 旧版字段（保留只为识别与拒绝）。

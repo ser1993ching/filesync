@@ -1279,7 +1279,7 @@ public sealed class ExecutorTests
                     new OperationJournalPayload { OperationId = liveItem.OperationId, Path = liveItem.RelativePath.Value }),
                 CancellationToken.None);
 
-            var reports = await new Executor(new ExecutionOptions { RecycleCleanup = new RecycleCleanupPolicy { RetentionDays = 30 } })
+            var reports = await new Executor(new ExecutionOptions { RecycleCleanupA = new RecycleCleanupPolicy { RetentionDays = 30 } })
                 .CleanupRecycleAreaAsync(
                     CreateTask(endpoint, new FakeEndpoint()),
                     journal,

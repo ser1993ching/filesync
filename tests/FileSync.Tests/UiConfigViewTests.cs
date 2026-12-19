@@ -44,7 +44,7 @@ public sealed class UiConfigViewTests
         Assert.Equal("t1", view.TaskId);
         Assert.False(view.IsNew);
         Assert.False(view.Dirty);
-        Assert.Equal(17 + 2, view.Fields.Count);
+        Assert.Equal(23 + 2, view.Fields.Count);
         Assert.Equal("任务一", view.SelectedField!.Value);
         Assert.Contains("*.tmp", view.Fields.Select(f => f.Value));
         Assert.Contains("build/", view.Fields.Select(f => f.Value));

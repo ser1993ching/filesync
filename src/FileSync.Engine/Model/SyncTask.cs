@@ -27,6 +27,17 @@ public sealed record SyncTask
     /// <summary>B 侧删除落点策略；默认进回收区（可恢复）。</summary>
     public DeleteMode DeleteModeB { get; init; } = DeleteMode.Recycle;
 
+    /// <summary>
+    /// A 侧回收区保留策略（字节上限 / 保留天数 / 单轮条数）。
+    ///
+    /// 逐侧各一份：两个端点可能落在不同的卷（本地盘 vs NAS 共享），
+    /// 容量占用与清理节奏互不相干。
+    /// </summary>
+    public RecycleCleanupPolicy RecycleCleanupA { get; init; } = new();
+
+    /// <summary>B 侧回收区保留策略；语义同 <see cref="RecycleCleanupA"/>。</summary>
+    public RecycleCleanupPolicy RecycleCleanupB { get; init; } = new();
+
     /// <summary>单次运行的传输并发上限；默认 1。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;
 

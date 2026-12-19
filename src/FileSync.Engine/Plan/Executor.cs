@@ -49,8 +49,16 @@ public sealed record ExecutionOptions
     /// </summary>
     public bool DeleteFuseConfirmed { get; init; }
 
-    /// <summary>回收区保留策略（字节上限 + 保留天数）。</summary>
-    public RecycleCleanupPolicy RecycleCleanup { get; init; } = new();
+    /// <summary>
+    /// A 侧回收区保留策略（字节上限 + 保留天数 + 单轮条数）。
+    ///
+    /// 逐侧各一份：两个端点可以落在**不同的卷**（本地盘 vs NAS 共享），
+    /// 容量占用与清理节奏互不相干，用一份策略管两侧会让「谁先满」说不清。
+    /// </summary>
+    public RecycleCleanupPolicy RecycleCleanupA { get; init; } = new();
+
+    /// <summary>B 侧回收区保留策略；语义同 <see cref="RecycleCleanupA"/>。</summary>
+    public RecycleCleanupPolicy RecycleCleanupB { get; init; } = new();
 
     /// <summary>
     /// 基线变更外部排序时在内存里最多保留多少条目。
@@ -534,7 +542,11 @@ public sealed class Executor
         var referenced = await CollectReferencedOperationIdsAsync(journal, ct).ConfigureAwait(false);
         var reports = new List<RecycleCleanupReport>();
 
-        foreach (var endpoint in new[] { task.EndpointA, task.EndpointB })
+        foreach (var (endpoint, policy) in new[]
+        {
+            (task.EndpointA, _options.RecycleCleanupA),
+            (task.EndpointB, _options.RecycleCleanupB),
+        })
         {
             ct.ThrowIfCancellationRequested();
 
@@ -545,7 +557,7 @@ public sealed class Executor
             }
 
             var report = await area.CleanupAsync(
-                _options.RecycleCleanup,
+                policy,
                 referenced,
                 async (entry, token) =>
                 {

@@ -34,7 +34,12 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§103 AOT 发布落地）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§104 回收区策略逐侧可配）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1703 项 = 1671 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿。
+  回收区三个阀（字节上限 / 保留天数 / 单轮条数）改成**逐侧可配**：UI 配置页六个字段 + CLI 六个选项，
+  默认 **2 GB / 120 天 / 1000 条**（原 10 GB / 30 天，老任务也按新默认生效 = 行为变更）。
+  新增 `RecyclePolicyTests`（16 项，含引擎逐侧生效）；`RecycleCleanupPolicy` 搬到 Abstractions（配置与运行时共用一个类型）。
+- **上一轮门禁（2026-12-19，§103 AOT 发布落地）**：Build 12 项目 0 警告 / 0 错误；
   Test **1655 项 = 1655 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净。
   `tools/release/publish-local.ps1` 新增 `-NativeAot`：AOT 产物落到 `Publish\Release-aot\`，
   zip `Publish\FileSync-0.1.0-win-x64-native-aot.zip` = **6,908,525 B（6.6 MB）**（自包含 zip 是 38 MB 的 1/5.8）；
@@ -3082,3 +3087,57 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - **#23 第 3 条没做**：AOT publish + 产物冒烟尚未进 CI（`.github/workflows/ci.yml` 只有 build/test/format）。
 - 没做 arm64 / 其他 RID 的 AOT 产物（只出了 win-x64）。
 - 没改诊断文案里的 runtime 表述（见 103.3 坑 6）。
+
+## 104. 回收区保留策略逐侧可配（UI + CLI）（2026-12-19）
+
+### 104.1 背景与做法
+
+- **背景**：回收区的三个阀（字节上限 / 保留天数 / 单轮条数）一直是**代码常量**
+  （`RecycleCleanupPolicy`：10 GB / 30 天 / 1000 条），用户改不了；待办清单 #24 第 4 条。
+  本轮产品拍板：**做成 UI 可配**，**默认上限 2 GB**、保留 **120 天**、单轮 **1000 条**，
+  **逐侧各一份**（A 侧 / B 侧），**老任务也按新默认生效**（= 行为变更，如实记账）。
+- **类型搬家**：`RecycleCleanupPolicy` 从 `FileSync.Storage.Recycle` 移到 **`FileSync.Abstractions.Endpoints`**
+  （与 `RecycleEntry` 同居）。理由：它同时是**用户配置**（UI / CLI / 落盘的任务定义）与
+  **运行时策略**（引擎执行清理），两层共用一个类型，才不会出现「UI 显示一套、引擎执行另一套」。
+  `RecycleCleanupReport` 是运行时结果，留在 Storage。
+- **数据链路**：`RecycleCleanupPolicy` → `TaskDefinition.RecycleCleanupA/B`（可空 = 未配置）
+  → `TaskLoader` → `SyncTask.RecycleCleanupA/B` → `TaskWorkspace` → `ExecutionOptions.RecycleCleanupA/B`
+  → `Executor.CleanupRecycleAreaAsync` **逐侧取策略**。
+  UI 侧：`IpcConfigContracts.TaskConfig.RecycleCleanupA/B` → `TaskConfigService`（读写 + `SameConfig` 比较）
+  → `UiConfigView` 六个输入框（`recycleMaxMbA/DaysA/EntriesA` + B 侧同款）。
+- **CLI**：`task add` 新增六个选项
+  `--recycle-max-mb-a|-b`（**单位 MB 整数**）、`--recycle-days-a|-b`、`--recycle-max-entries-a|-b`。
+  非法值 = **用法错误**（退出码 2），不静默忽略；三项都不给 = 未配置（落盘 null，用默认值）。
+- **校验**：`TaskValidation.ValidateRecyclePolicy` —— 字节上限 ≥ 0（0 = 不限）、
+  保留天数 ≥ 0（0 = 不按时间清）、单轮条数 ≥ 1（0 会让回收区**永远不清理**，不许）。
+- **可观测**：`task list --json` 新增 `recycleCleanup.a|b`，其中 `configured` 区分
+  「未配置（用默认）」与「显式配成默认值」—— 用户要能看出哪个是默认值。
+
+### 104.2 数字与验证
+
+- **门禁**（2026-12-19）：Build 12 项目 **0 错误 0 警告**；
+  Test **1703 项 = 1671 通过 / 32 跳过 / 0 失败**（新增 16 项）；Format 干净；
+  随机模型 40 种子 **40/40 通过**。
+- **新增测试** `tests/FileSync.Tests/RecyclePolicyTests.cs`（16 项）：默认值、CLI 逐侧配置、
+  只给一项其余补默认、非法值退出码 2、策略落盘、手改 tasks.json 造非法形状被校验挡住、
+  **引擎逐侧生效**（A 侧清、B 侧不清）、UI 三项空 = 未配置 / 只填上限 / 非法输入被挡 / 已有策略回显。
+- **行为变更**：回收区默认上限 **10 GB → 2 GB**、保留 **30 天 → 120 天**。
+  老任务没配过 → 直接吃新默认（产品 2026-12-19 拍板「是」）。
+
+### 104.3 坑
+
+1. **UI 主字段数是硬编码的**：`UiConfigView.MainFieldCountValue`（原 17）与 `UiConfigViewTests` 的
+   `17 + 2` 断言都要跟着改 —— 少改一处，配置页就多一行错位的字段（或直接一条用例红）。
+2. **上限以 MB 编辑、以字节落盘**：显示时**向上取整**（`(MaxBytes + 1MB - 1) / 1MB`），
+   否则手改 tasks.json 造出的非整 MB 值会在 UI 里被抹掉一点上限。
+3. **`Ref` 参数不能省**：`LoadRecycleTexts(ref a, ref b, ref c, policy)` ——
+   字段传 `ref` 是允许的，但漏写 `ref` 编译期就报 CS1620。
+
+### 104.4 没做
+
+- **回收区落点改成 root 内 `.filesync-trash`**（产品已拍板，待办 #29）：本轮只做策略化，
+  落点改造要动 F15 表述（规范只读）与扫描器排除。
+- **路径选择控件换 `IFileDialog`**（待办 #30）。
+- **任务状态目录膨胀修复**（待办 #31：`scan-*.idx` 无人清理）。
+- 审计报告保留阈值（30 份 / 90 天）仍不可配（待办 #24 剩余一条）。
+

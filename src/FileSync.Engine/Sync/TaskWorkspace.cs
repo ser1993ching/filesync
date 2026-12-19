@@ -30,13 +30,23 @@ public sealed class TaskWorkspace : IDisposable
         StateLayout layout,
         BaseStore baseStore,
         JournalStateStore journal,
-        SnapshotStore snapshots)
+        SnapshotStore snapshots,
+        RecycleCleanupPolicy recycleCleanupA,
+        RecycleCleanupPolicy recycleCleanupB)
     {
         Layout = layout;
         BaseStore = baseStore;
         _journal = journal;
         _snapshots = snapshots;
+        RecycleCleanupA = recycleCleanupA;
+        RecycleCleanupB = recycleCleanupB;
     }
+
+    /// <summary>A 侧回收区保留策略（来自任务定义，逐侧各一份）。</summary>
+    public RecycleCleanupPolicy RecycleCleanupA { get; }
+
+    /// <summary>B 侧回收区保留策略（来自任务定义，逐侧各一份）。</summary>
+    public RecycleCleanupPolicy RecycleCleanupB { get; }
 
     /// <summary>任务数据布局（数据根、扫描目录、计划目录等）。</summary>
     public StateLayout Layout { get; }
@@ -93,7 +103,7 @@ public sealed class TaskWorkspace : IDisposable
         var journal = new JournalStateStore(Path.Combine(layout.JournalDirectory, "state.log"), snapshots);
         var baseStore = new BaseStore(Path.Combine(layout.SnapshotDirectory, "base.idx"), comparison);
 
-        return new TaskWorkspace(layout, baseStore, journal, snapshots)
+        return new TaskWorkspace(layout, baseStore, journal, snapshots, task.RecycleCleanupA, task.RecycleCleanupB)
         {
             Comparison = comparison,
         };
@@ -139,7 +149,14 @@ public sealed class TaskWorkspace : IDisposable
             },
             Reconcile = new ReconcileOptions { NameComparison = comparison },
             Planner = new PlannerOptions(),
-            Executor = executor ?? new ExecutionOptions(),
+
+            // 回收区策略**来自任务**（逐侧）：调用方注入的 ExecutorOptions 不覆盖它，
+            // 否则「UI 显示的策略」与「引擎实际执行的策略」会分家。
+            Executor = (executor ?? new ExecutionOptions()) with
+            {
+                RecycleCleanupA = RecycleCleanupA,
+                RecycleCleanupB = RecycleCleanupB,
+            },
             RunStartupSequence = runStartupSequence,
             PreviewOnly = previewOnly,
             PlanDirectory = PlanDirectory,
