@@ -141,7 +141,7 @@ public static class CredentialCommand
         var rows = new JsonArray();
         foreach (var summary in summaries)
         {
-            rows.Add(new JsonObject
+            rows.AddNode(new JsonObject
             {
                 ["target"] = summary.Target,
                 ["userName"] = summary.UserName,

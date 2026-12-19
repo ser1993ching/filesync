@@ -9,6 +9,25 @@ using FileSync.Storage;
 namespace FileSync.Host;
 
 /// <summary>
+/// 「一份旧报告被清理」的审计载荷（<see cref="StateRecordType.AuditReportPurged"/>）。
+///
+/// 原来是匿名对象 + 默认选项（反射式序列化）；改成具名记录 + 源生成上下文，
+/// 字段名与顺序保持原样（小编：PascalCase 原名，不缩进）。
+/// </summary>
+internal sealed record AuditReportPurgedPayload
+{
+    public required string FileName { get; init; }
+
+    public required string Reason { get; init; }
+
+    public required DateTimeOffset ReportTimeUtc { get; init; }
+
+    public required long Length { get; init; }
+
+    public required DateTimeOffset PurgedAtUtc { get; init; }
+}
+
+/// <summary>
 /// 周期对账（T2.6）的可复核报告 —— 到期强制全量的那一轮留下的一份 Markdown。
 ///
 /// 为什么必须留下文件而不是只打日志：审计的价值在于「事后有人能复核」。
@@ -186,14 +205,16 @@ public static partial class AuditReportWriter
                 continue;
             }
 
-            var payload = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                FileName = candidate.FileName,
-                Reason = candidate.Reason,
-                ReportTimeUtc = candidate.ReportTimeUtc,
-                Length = candidate.Length,
-                PurgedAtUtc = options.NowUtc,
-            });
+            var payload = JsonSerializer.SerializeToUtf8Bytes(
+                new AuditReportPurgedPayload
+                {
+                    FileName = candidate.FileName,
+                    Reason = candidate.Reason,
+                    ReportTimeUtc = candidate.ReportTimeUtc,
+                    Length = candidate.Length,
+                    PurgedAtUtc = options.NowUtc,
+                },
+                HostAuditJsonContext.Default.AuditReportPurgedPayload);
 
             try
             {

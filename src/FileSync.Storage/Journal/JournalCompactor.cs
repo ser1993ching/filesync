@@ -151,7 +151,7 @@ public static class JournalCompactor
                 await writer.AppendAsync(
                     StateRecordType.JournalCompacted,
                     taskId,
-                    JsonSerializer.SerializeToUtf8Bytes(header),
+                    JsonSerializer.SerializeToUtf8Bytes(header, StorageJsonContext.Default.CompactedHeaderPayload),
                     ct).ConfigureAwait(false);
                 recordsAfter++;
 
@@ -284,7 +284,7 @@ public static class JournalCompactor
         }
     }
 
-    private sealed record CompactedHeaderPayload
+    internal sealed record CompactedHeaderPayload
     {
         public required string TaskId { get; init; }
 

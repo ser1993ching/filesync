@@ -294,7 +294,7 @@ public static class CommandLine
 
             foreach (var decision in policy.Describe())
             {
-                rows.Add(new JsonObject
+                rows.AddNode(new JsonObject
                 {
                     ["behavior"] = decision.Behavior.ToString(),
                     ["verdict"] = decision.Verdict.ToString(),

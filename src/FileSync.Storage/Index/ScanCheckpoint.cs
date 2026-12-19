@@ -161,11 +161,6 @@ public sealed record ScanCheckpointFrame
 /// </summary>
 public static class ScanCheckpoint
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = false,
-    };
-
     /// <summary>checkpoint 文件的后缀（<c>&lt;index&gt;.ckpt</c>）。</summary>
     public const string FileExtension = ScanCheckpointData.FileExtension;
 
@@ -195,7 +190,7 @@ public static class ScanCheckpoint
         }
 
         var tempPath = path + ".write-tmp";
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(data, JsonOptions);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(data, StorageJsonContext.Default.ScanCheckpointData);
 
         await using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.None))
         {
@@ -232,7 +227,7 @@ public static class ScanCheckpoint
         try
         {
             await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var data = await JsonSerializer.DeserializeAsync<ScanCheckpointData>(stream, JsonOptions, ct).ConfigureAwait(false);
+            var data = await JsonSerializer.DeserializeAsync(stream, StorageJsonContext.Default.ScanCheckpointData, ct).ConfigureAwait(false);
 
             if (data is null || data.SchemaVersion > ScanCheckpointData.CurrentSchemaVersion)
             {
@@ -375,7 +370,7 @@ public static class ScanCheckpoint
     public static byte[] Serialize(ScanCheckpointData data)
     {
         ArgumentNullException.ThrowIfNull(data);
-        return JsonSerializer.SerializeToUtf8Bytes(data, JsonOptions);
+        return JsonSerializer.SerializeToUtf8Bytes(data, StorageJsonContext.Default.ScanCheckpointData);
     }
 
     /// <summary>从 UTF-8 字节反序列化（诊断与测试辅助）。</summary>
@@ -383,7 +378,7 @@ public static class ScanCheckpoint
     {
         try
         {
-            return JsonSerializer.Deserialize<ScanCheckpointData>(Encoding.UTF8.GetString(utf8), JsonOptions);
+            return JsonSerializer.Deserialize(Encoding.UTF8.GetString(utf8), StorageJsonContext.Default.ScanCheckpointData);
         }
         catch (JsonException)
         {

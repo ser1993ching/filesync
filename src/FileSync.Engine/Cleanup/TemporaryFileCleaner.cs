@@ -55,8 +55,6 @@ public sealed class TemporaryFileCleaner
 {
     private const int MaxReportedPaths = 256;
 
-    private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
-
     private readonly TemporaryFileCleanupOptions _options;
 
     private readonly Func<DateTimeOffset> _clock;
@@ -518,7 +516,7 @@ public sealed class TemporaryFileCleaner
 
         try
         {
-            var parsed = JsonSerializer.Deserialize<RecoveryOperationPayload>(payload.Span);
+            var parsed = JsonSerializer.Deserialize(payload.Span, EngineJsonContext.Default.RecoveryOperationPayload);
             return string.IsNullOrEmpty(parsed?.OperationId) ? null : parsed!.OperationId;
         }
         catch (JsonException)
@@ -800,7 +798,7 @@ public sealed class TemporaryFileCleaner
             Length = candidate.Length,
         };
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.TemporaryFileCleanupPayload);
         await journal.AppendAsync(type, "cleanup", bytes, ct).ConfigureAwait(false);
     }
 

@@ -1,5 +1,5 @@
 using System.Globalization;
-using System.Text.Json;
+using System.Text.Json.Nodes;
 using FileSync.Abstractions.State;
 using FileSync.Engine.Audit;
 using FileSync.Engine.Monitoring;
@@ -292,12 +292,16 @@ public sealed record AuditDaemonReport(int Ticks, int DueCount, IReadOnlyList<st
             $"周期对账闹钟：共 {Ticks} 拍，到期 {DueCount} 次，错误 {Errors.Count} 次。");
 
     /// <summary>JSON 表示（Host 的信封里用）。</summary>
-    public static JsonElement ToJson(AuditDaemonReport report) =>
-        JsonSerializer.SerializeToElement(new
+    public static JsonObject ToJson(AuditDaemonReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        return new JsonObject
         {
-            ticks = report.Ticks,
-            dueCount = report.DueCount,
-            errorCount = report.Errors.Count,
-            errors = report.Errors,
-        });
+            ["ticks"] = report.Ticks,
+            ["dueCount"] = report.DueCount,
+            ["errorCount"] = report.Errors.Count,
+            ["errors"] = JsonEnvelope.ToArray(report.Errors),
+        };
+    }
 }

@@ -175,8 +175,6 @@ public sealed class Executor
 {
     private const int MaxReportedFailures = 256;
 
-    private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
-
     private readonly ExecutionOptions _options;
 
     /// <summary>
@@ -558,7 +556,7 @@ public sealed class Executor
                             RecyclePath = entry.Path.Value,
                             Length = entry.Length,
                         },
-                        PayloadJson);
+                        EngineJsonContext.Default.RecycleCleanupPayload);
 
                     await journal.AppendAsync(StateRecordType.RecycleEntryPurged, task.TaskId, payload, token)
                         .ConfigureAwait(false);
@@ -625,7 +623,7 @@ public sealed class Executor
     }
 
     /// <summary>回收区清理的审计载荷。</summary>
-    private sealed record RecycleCleanupPayload
+    internal sealed record RecycleCleanupPayload
     {
         public required string OperationId { get; init; }
 
@@ -1393,7 +1391,7 @@ public sealed class Executor
             RecordedAtUtc = DateTimeOffset.UtcNow,
         };
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.PermanentDeleteAuditPayload);
         await journal.AppendAsync(StateRecordType.PermanentDeleteRecorded, taskId, bytes, ct).ConfigureAwait(false);
     }
 
@@ -1803,12 +1801,12 @@ public sealed class Executor
             Side = side,
         };
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.OperationJournalPayload);
         await journal.AppendAsync(type, taskId, bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>永久删除审计载荷（StateRecordType.PermanentDeleteRecorded）。</summary>
-    private sealed record PermanentDeleteAuditPayload
+    internal sealed record PermanentDeleteAuditPayload
     {
         public required string OperationId { get; init; }
 

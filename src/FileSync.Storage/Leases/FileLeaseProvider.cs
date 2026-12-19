@@ -111,13 +111,6 @@ public sealed class FileLeaseProvider : ILeaseProvider
     private static readonly string ProcessInstance =
         Guid.NewGuid().ToString("N");
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Converters = { new JsonStringEnumConverter(), new LeaseIdJsonConverter() },
-    };
-
     private readonly string _leasePath;
     private readonly string _lockPath;
     private readonly TimeSpan _skewTolerance;
@@ -872,7 +865,7 @@ public sealed class FileLeaseProvider : ILeaseProvider
 
     private static void WriteJson(FileStream stream, TaskLease lease)
     {
-        JsonSerializer.Serialize(stream, lease, JsonOptions);
+        JsonSerializer.Serialize(stream, lease, LeaseJsonContext.Default.TaskLease);
 
         // 写到磁盘而不是只到 OS 缓存：租约是互斥的唯一依据，
         // 「写了一半就断电」在重开机后会变成一个读不懂的文件（安全），
@@ -934,7 +927,7 @@ public sealed class FileLeaseProvider : ILeaseProvider
 
         try
         {
-            lease = JsonSerializer.Deserialize<TaskLease>(text, JsonOptions);
+            lease = JsonSerializer.Deserialize(text, LeaseJsonContext.Default.TaskLease);
         }
         catch (JsonException ex)
         {
@@ -1006,7 +999,7 @@ public sealed class FileLeaseProvider : ILeaseProvider
 /// 为什么不改 <see cref="LeaseId"/> 本身去加 <c>[JsonConverter]</c>：
 /// 它在 <c>FileSync.Abstractions</c>（契约层），加序列化特性会让「契约」依赖一种具体的
 /// 落盘格式 —— 而落盘格式是本实现的选择，将来换成数据库/注册表实现时那个特性就变成噪声。
-/// 契约不动，转换器只注册在<strong>本实现自己的</strong> <see cref="JsonSerializerOptions"/> 里。
+/// 契约不动，转换器只注册在<strong>本实现自己的</strong> <see cref="LeaseJsonContext"/> 里。
 ///
 /// 为什么值得折腾：<c>lease.json</c> 是排障时要人眼看的第一手证据
 /// （「谁占着、哪个租约」），嵌套成对象只是噪声。

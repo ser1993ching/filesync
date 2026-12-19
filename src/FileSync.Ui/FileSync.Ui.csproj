@@ -8,6 +8,8 @@
     <UseWPF>false</UseWPF>
     <!-- 可执行文件图标（资源管理器 / Alt-Tab / 文件属性）。矢量源见 assets/filesync.svg。 -->
     <ApplicationIcon>..\..\assets\filesync.ico</ApplicationIcon>
+    <!-- NativeAOT 可发布性门禁：反射式 JSON / 动态代码在普通 build 就报错（见 WORKLOG §…）。 -->
+    <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
   <ItemGroup>

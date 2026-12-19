@@ -1,7 +1,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace FileSync.Host;
 
@@ -26,8 +26,6 @@ public static class JsonEnvelope
     private static readonly JsonSerializerOptions Options = new()
     {
         WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Converters = { new JsonStringEnumConverter() },
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
@@ -80,16 +78,22 @@ public static class JsonEnvelope
         return envelope.ToJsonString(Options);
     }
 
-    /// <summary>把任意对象转成 JSON 对象节点（用于拼装稳定字段）。</summary>
-    public static JsonObject ToObject(object value)
+    /// <summary>
+    /// 把强类型对象转成 JSON 对象节点（用于拼装稳定字段）。
+    ///
+    /// 必须传源生成的 <see cref="JsonTypeInfo{T}"/>：NativeAOT 下反射式序列化被禁用
+    /// （<c>SerializeToNode(object, options)</c> 会直接抛「Reflection-based serialization has been disabled」）。
+    /// </summary>
+    public static JsonObject ToObject<T>(T value, JsonTypeInfo<T> typeInfo)
     {
         ArgumentNullException.ThrowIfNull(value);
+        ArgumentNullException.ThrowIfNull(typeInfo);
 
-        return JsonSerializer.SerializeToNode(value, Options) as JsonObject
-               ?? throw new InvalidOperationException($"对象无法序列化为 JSON 对象：{value.GetType().Name}");
+        return JsonSerializer.SerializeToNode(value, typeInfo) as JsonObject
+               ?? throw new InvalidOperationException($"对象无法序列化为 JSON 对象：{typeof(T).Name}");
     }
 
-    /// <summary>把序列转成 JSON 数组节点。</summary>
+    /// <summary>把字符串序列转成 JSON 数组节点。</summary>
     public static JsonArray ToArray(IEnumerable<string> values)
     {
         ArgumentNullException.ThrowIfNull(values);
@@ -98,7 +102,8 @@ public static class JsonEnvelope
 
         foreach (var value in values)
         {
-            array.Add(value);
+            // 不能写 array.Add(string)：泛型 Add<T> 内部走序列化器造 JsonValue，AOT 下告警且不可用。
+            array.AddValue(value);
         }
 
         return array;

@@ -53,8 +53,6 @@ public sealed class QuarantineArea
     /// <summary>隔离记录 sidecar 的后缀。</summary>
     public const string RecordSuffix = ".quarantine-meta.json";
 
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-
     private readonly IFileSystemEndpoint _endpoint;
     private readonly Func<DateTimeOffset> _clock;
 
@@ -111,7 +109,7 @@ public sealed class QuarantineArea
                 Directory.CreateDirectory(directory);
             }
 
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(record, StorageIndentedJsonContext.Default.QuarantineRecord);
             await File.WriteAllBytesAsync(absolute + RecordSuffix, bytes, ct).ConfigureAwait(false);
             return true;
         }
@@ -146,7 +144,7 @@ public sealed class QuarantineArea
             }
 
             await using var stream = new FileStream(recordPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return await JsonSerializer.DeserializeAsync<QuarantineRecord>(stream, JsonOptions, ct).ConfigureAwait(false);
+            return await JsonSerializer.DeserializeAsync(stream, StorageIndentedJsonContext.Default.QuarantineRecord, ct).ConfigureAwait(false);
         }
         catch (IOException)
         {

@@ -21,8 +21,6 @@ namespace FileSync.Engine.Audit;
 /// </summary>
 public static class AuditMarker
 {
-    private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
-
     /// <summary>读出当前审计状态（重放整本 journal，取最后一条相关记录）。</summary>
     public static async Task<AuditState> ReadStateAsync(IStateStore journal, CancellationToken ct)
     {
@@ -99,14 +97,14 @@ public static class AuditMarker
         AuditPayload payload,
         CancellationToken ct) =>
         await journal
-            .AppendAsync(type, taskId, JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson), ct)
+            .AppendAsync(type, taskId, JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.AuditPayload), ct)
             .ConfigureAwait(false);
 
     private static AuditPayload? Deserialize(StateRecord record)
     {
         try
         {
-            return JsonSerializer.Deserialize<AuditPayload>(record.Payload.Span, PayloadJson);
+            return JsonSerializer.Deserialize(record.Payload.Span, EngineJsonContext.Default.AuditPayload);
         }
         catch (JsonException)
         {
@@ -117,5 +115,5 @@ public static class AuditMarker
     }
 
     /// <summary>标记载荷（审计用：什么时候、隔了几轮、为什么）。</summary>
-    private sealed record AuditPayload(DateTimeOffset At, int Runs, string? Reason);
+    internal sealed record AuditPayload(DateTimeOffset At, int Runs, string? Reason);
 }

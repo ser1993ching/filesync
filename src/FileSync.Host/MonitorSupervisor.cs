@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace FileSync.Host;
@@ -290,8 +289,8 @@ public sealed record MonitorSupervisorReport(
             CultureInfo.InvariantCulture,
             $"共运行 {Runs} 次，重启 {Restarts} 次，停止原因：{StopReason}。");
 
-    /// <summary>转成 JSON。</summary>
-    public static JsonElement ToJson(MonitorSupervisorReport report)
+    /// <summary>转成 JSON 对象（可以直接嵌进信封的 <c>result</c>）。</summary>
+    public static JsonObject ToJson(MonitorSupervisorReport report)
     {
         ArgumentNullException.ThrowIfNull(report);
 
@@ -299,7 +298,7 @@ public sealed record MonitorSupervisorReport(
 
         foreach (var run in report.History)
         {
-            history.Add(new JsonObject
+            history.AddNode(new JsonObject
             {
                 ["attempt"] = run.Attempt,
                 ["exitCode"] = run.ExitCode,
@@ -307,14 +306,12 @@ public sealed record MonitorSupervisorReport(
             });
         }
 
-        var node = new JsonObject
+        return new JsonObject
         {
             ["runs"] = report.Runs,
             ["restarts"] = report.Restarts,
             ["stopReason"] = report.StopReason,
             ["history"] = history,
         };
-
-        return JsonSerializer.SerializeToElement(node);
     }
 }

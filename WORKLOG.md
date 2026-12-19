@@ -34,7 +34,11 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-19，§99 托盘图标修复）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-19，§100 JSON 源生成 / NativeAOT 兼容）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1663 项 = 1631 通过 / 32 跳过 / 0 失败**；Format 干净；随机模型 40 种子全绿；
+  src 8 个项目开 `IsAotCompatible=true`（反射式 JSON 回归直接变编译错）；AOT publish 三个 exe
+  0 告警（Host 9.45 MB / Ui 5.07 MB / Launcher 2.38 MB）且产物 CLI + IPC + UI HostBridge 冒烟全过。
+- **上一轮门禁（2026-12-19，§99 托盘图标修复）**：Build 12 项目 0 警告 / 0 错误；
   Test **1663 项 = 1631 通过 / 32 跳过 / 0 失败**；Format 干净。
   修两处 P/Invoke 声明错：`ExtractIconExW` 写到 `user32.dll`（应在 `shell32.dll`）、
   `LoadIconW` 兜底把 `MAKEINTRESOURCE` 传成了字符串 `"32512"` → 托盘槽位在但空白一枚。
@@ -143,6 +147,15 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 实测根因是两个 P/Invoke 声明错（`ExtractIconExW` 库名写成 user32、兜底 `LoadIconW` 传字符串）；
 `Shell_NotifyIcon` 一直返回成功、槽位也在（`Shell_NotifyIconGetRect` 有 rect），只是 hIcon = NULL 什么都不画。
 已修 + 新增 `Win32EntryPointTests` 门禁；重跑发布脚本，`Publish/Release/` 已更新。
+
+**JSON 源生成 / NativeAOT 兼容（§100，2026-12-19）**：System.Text.Json 反射用法全部迁到源生成上下文
+（`IpcJsonContext` 在 Abstractions 供 Host/UI 共用 + 各模块私有上下文），`JsonArray.Add<T>` 改
+`JsonValue.Create` + 非泛型 `Add(JsonNode?)`，匿名载荷改具名 record；8 个 src 项目加
+`<IsAotCompatible>true</IsAotCompatible>` 把反射式 JSON 变成编译错误。AOT publish 三 exe 0 告警，
+实测 CLI（task/sync/journal/recover/monitor/audit/credential）、IPC 12 条应答、UI 侧 HostBridge
+（Send / HostPreview）全通。**默认分发形态未改**（仍框架依赖/自包含）；`publish-local.ps1` 还没加
+`-NativeAot` 开关，`docs/v3-低内存存储与扫描架构.md` §7 要求的「AOT vs 自包含对照实验」也还没落
+`docs/experiments/`（采用 AOT 前必须先补）。
 
 **精简版 UI 已做真机验收（§77，2026-12-18）**：起真进程 + 真 Host 走完整配置流程，
 挖出并修掉**三个只有真机能暴露的缺陷** —— 原生标题栏只显示首字母 `F`
@@ -2822,3 +2835,80 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 | Test | **1663 项 = 1631 通过 / 32 跳过 / 0 失败**（新增 2 项 Theory 用例） |
 | Format | 干净 |
 | 真机复验 | 重跑 `publish-local.ps1` → `Publish/Release/` 更新；起 Host `ipc serve --tray` → 打开任务栏 ⌃ 浮层：**FileSync 深色双文件 + 橙箭头图标正常显示**（此前同位置是空白） |
+
+## 100. JSON 去反射：System.Text.Json 源生成 + NativeAOT 兼容（2026-12-19）
+
+**背景**：为 NativeAOT 发布做条件核查时发现：环境齐（SDK 11.0.101 + ILCompiler 11.0.1 + MSVC 14.44 + WinSDK 10.0.26100），
+但 `src` 里 23 个文件全走反射式 `System.Text.Json`，AOT 分析告警 **184 条**（IL2026 ×87 / IL3050 ×97），
+且 AOT 产物运行期直接崩：`task add` → `Reflection-based serialization has been disabled`；
+`doctor --json` → `No metadata for type 'System.String'`。本轮把 JSON 全部迁到源生成（AOT 干净），
+**不改默认分发形态**（仍框架依赖 / 自包含）。
+
+### 100.1 做法
+
+- **源生成上下文**（12 个，除 `IpcJsonContext` 外都 `internal` —— 生成器给每类型的 `JsonTypeInfo` 属性是 public，
+  public 上下文里放 internal 载荷类型会 CS0053）：
+  - `FileSync.Abstractions/Ipc/IpcJsonContext.cs`：IPC 全部具体契约（45 个请求/应答/事件根类型 + 传递闭包），
+    camelCase + 枚举写字符串 + `DefaultIgnoreCondition.Never`；Host 与 Ui 共用（Ui 只依赖 Abstractions，分层门禁不动）。
+  - Host：`HostIpcJsonContext`（`IpcRequestEnvelope` / `ErrorResponse`）、`HostEnvelopeJsonContext`（`RecoveryReport`）、
+    `TaskStoreJsonContext`（`TaskStoreDocument`，camelCase + 枚举字符串 + 缩进）、`HostAuditJsonContext`
+    （`AuditReportPurgedPayload`，默认 PascalCase 命名 —— 原来匿名对象 + 默认 options 的字节格式不变）。
+  - Storage：`StorageJsonContext`（checkpoint / 快照记录 / 压缩头，默认命名不缩进）、
+    `StorageIndentedJsonContext`（`StateManifest` / `QuarantineRecord`，缩进）、
+    `LeaseJsonContext`（`TaskLease`，camelCase + 枚举字符串 + 缩进 + `Converters = [LeaseIdJsonConverter]`）。
+  - Engine：`EngineJsonContext`（journal 各类载荷，默认命名不缩进）、`EngineIndentedJsonContext`（永久失败台账，缩进）、
+    `DirtyFlagJsonContext`（camelCase + 读取大小写不敏感）。
+- **中文不转义（Relaxed 变体）**：`JsonSourceGenerationOptions` 没有 Encoder 这一项 → 从 `Default.Options` 拷一份
+  只改 `Encoder = UnsafeRelaxedJsonEscaping`。**必须懒加载**（`Relaxed => s ??= new(...)`）：写成同类静态字段初始化器
+  会先于生成的静态构造器运行，实测 NRE（`Default.Options` 还是 null）。
+- **运行时类型多态**（`IpcResponse` / `IpcRequest` 是抽象基类，按声明类型序列化会丢派生字段）：
+  `IpcProtocol.Serialize(response/request)` 和 `HostBridge.Call(request)` 改成
+  「按运行时类型查上下文的 `GetTypeInfo(type)` → `JsonSerializer.Serialize(obj, jsonTypeInfo)`」（非泛型重载，AOT 安全、不加判别字段）；
+  `HostBridge.Send<TResponse>` 保持签名不变，内部取 `GetTypeInfo(typeof(TResponse))` 强转 `JsonTypeInfo<TResponse>`（UI 与测试不用改）。
+  `JsonEnvelope.ToObject(object)` → 泛型 `ToObject<T>(T, JsonTypeInfo<T>)`（两处调用传 `HostEnvelopeJsonContext.Default.RecoveryReport`）。
+- **匿名类型改具名 record**：`AuditReportWriter` 的清理载荷 → `AuditReportPurgedPayload`；
+  `AuditDaemonReport.ToJson` / `MonitorSupervisorReport.ToJson` 改返回 `JsonObject`（手搭节点，不再过序列化器）。
+- **`JsonArray.Add(value)` 清除**：泛型 `Add<T>` 无论 T 都被标 RequiresDynamicCode/RequiresUnreferencedCode（内部要经序列化器造 JsonValue）。
+  10 处（CommandLine / TaskCommands / CredentialCommand / AuditDaemonCommand / AutostartPlan / AutostartCommand /
+  MonitorCommand / MonitorSupervisor / JsonEnvelope.ToArray）改成 `JsonArrayAdditions.AddValue/AddNode`：
+  显式 `JsonValue.Create` + 非泛型 `Add(JsonNode?)`。注意 `JsonObject["x"] = 字符串/数字` 的隐式转换是安全的，不用改。
+- **裸默认 options 的 3 处**（`JournalCompactor` 头载荷、`RecoveryJournalIndex`/`TemporaryFileCleaner` 解 `RecoveryOperationPayload`）
+  补上上下文 `JsonTypeInfo`。
+- **门禁**：8 个 `src` 项目 csproj 加 `<IsAotCompatible>true</IsAotCompatible>`（EnableAotAnalyzer/EnableTrimAnalyzer/
+  EnableSingleFileAnalyzer 在普通 `dotnet build` 生效，配合 `TreatWarningsAsErrors=true`，反射式 JSON 回归直接编译失败）。
+  `tests` / `tools/FileSync.Experiments` / `CrashWorker` 不开（测试跑在 CoreCLR，反射用例保持原样）。
+- `IpcProtocol.Options` / `HostBridge.Json` 保留给测试与 `JsonNode.ToJsonString`：解析器只含源生成上下文（无反射），
+  其中 `IpcProtocol.Options = new(IpcJsonContext.Relaxed.Options!) { TypeInfoResolver = Combine(HostIpcJsonContext.Relaxed, IpcJsonContext.Relaxed) }`。
+
+### 100.2 验证
+
+- **门禁**（2026-12-19）：Build 12 项目 **0 错误 0 警告**（`--no-incremental` 也 0/0）；
+  Test **1663 项 = 1631 通过 / 32 跳过 / 0 失败**；Format 干净；随机模型 40 种子 **40/40 通过**。
+  （`MonitorSupervisorTests` 里 `ToJson(...).GetRawText()` 改为 `.ToJsonString()`，断言未改。）
+- **AOT publish**（`-p:PublishAot=true -r win-x64`，`TreatWarningsAsErrors` 开着）：Host / Ui / Launcher 全部 exit 0、**0 条 IL 告警**；
+  单 exe 大小 **Host 9.45 MB / Ui 5.07 MB / Launcher 2.38 MB**（对照自包含目录 87 MB / zip 38 MB；比迁移前
+  带反射的 AOT 估算略大是源生成元数据进来了）。
+- **AOT 产物冒烟**（临时目录 `work-aot-probe/`，报告自带数字后已删除）：Host 上
+  `version --json`、`doctor --json --probe`、`task add/list`、`autostart show`、`status`、`sync --preview`、
+  `sync --run`、`journal --compact`、`recover`、`monitor --max-rounds 1`（含改文件触发 `dirty.json` 读写）、
+  `audit daemon --dry-run`、`credential list` 全部退出码 0 且 JSON 结构正常；
+  `ipc serve` + 自写管道客户端 **12 条应答**全通（`ListTasks`/`GetTaskConfig`/`GetTaskStatus`/`StartPreview`→
+  `GetRunProgress`→`GetPreviewPage` 走 `PreviewIndex` JSONL 写读、`ErrorResponse` 错误路径、`Shutdown`）；
+  另起 AOT 控制台引用 `FileSync.Ui` 冒烟 `HostBridge.Send<...>` / 缺任务错误 / `HostPreview.Start` / `LoadPage` 全通。
+- **没做（如实记录）**：
+  - `tools/release/publish-local.ps1` 还没加 `-NativeAot` 开关；默认发布仍是框架依赖 / 自包含；
+  - `docs/v3-低内存存储与扫描架构.md` §7 要求的「同功能同数据下 AOT vs 普通自包含对照实验」未落
+    `docs/experiments/`（目前只有 AOT 侧体积与一次快速冒烟，没有正式内存 / 启动 / 长稳对比）；
+    按该条决策门槛，**采用 AOT 作为分发默认之前必须先补这份对照实验**；
+  - 没有为 AOT 产物加持续 CI 门禁（本轮是手工 publish + 冒烟）。
+
+### 100.3 坑
+
+1. 源生成上下文里写静态字段初始化器会在生成的静态构造器之前跑 → `Default.Options` 为 null（NRE）；变异步懒加载属性。
+2. `JsonArray.Add<T>` 只要走到泛型重载就会被标 RUC/IL3050（哪怕 T 是 string / JsonObject）；要显式 `JsonValue.Create` + `(JsonNode?)` 走非泛型 `Add(JsonNode?)`。
+3. `JsonSerializer.SerializeToNode(value, options)` / `SerializeToElement(node)` 在 AOT 下会因「反射被禁用」抛 `InvalidOperationException`；
+   `JsonNode.ToJsonString(options)` 写已建好的树不需要 typeinfo（`version --json` 迁移前就能跑）。
+4. 给 context 传 `new JsonSerializerOptions { Encoder = ... }` 会丢掉设计期命名策略（PascalCase 输出）——
+   必须从 `Default.Options` 拷一份再只改 Encoder。
+5. `JsonSerializerContext.GetTypeInfo(Type)` 查到的元数据绑定在该上下文实例的 options 上（Relaxed 实例 → 中文不转义），
+   用 `Default` 实例做 resolver、`Relaxed` 实例做生产序列化时别混。

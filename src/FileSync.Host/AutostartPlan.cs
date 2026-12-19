@@ -71,11 +71,12 @@ public static class AutostartPlan
         /// <summary>JSON 数组形态（任务计划的 XML 用不到，但报告里给人看）。</summary>
         public JsonArray ToJsonArray()
         {
-            var array = new JsonArray { FileName };
+            var array = new JsonArray();
+            array.AddValue(FileName);
 
             foreach (var argument in Arguments)
             {
-                array.Add(argument);
+                array.AddValue(argument);
             }
 
             return array;

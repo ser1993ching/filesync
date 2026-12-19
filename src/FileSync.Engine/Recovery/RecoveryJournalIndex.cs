@@ -251,7 +251,7 @@ public sealed class RecoveryJournalIndex
 
         try
         {
-            return JsonSerializer.Deserialize<RecoveryOperationPayload>(payload.Span);
+            return JsonSerializer.Deserialize(payload.Span, EngineJsonContext.Default.RecoveryOperationPayload);
         }
         catch (JsonException)
         {

@@ -14,8 +14,6 @@ namespace FileSync.Storage.Journal;
 /// </summary>
 public sealed class JournalStateStore : IStateStore, IDisposable
 {
-    private static readonly JsonSerializerOptions SnapshotJson = new() { WriteIndented = false };
-
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private readonly SnapshotStore? _snapshots;
@@ -144,7 +142,7 @@ public sealed class JournalStateStore : IStateStore, IDisposable
                                 Checksum = record.Checksum,
                                 WrittenAtUtc = record.WrittenAtUtc,
                             },
-                            SnapshotJson);
+                            StorageJsonContext.Default.SnapshotRecord);
 
                         await stream.WriteAsync(line, ct).ConfigureAwait(false);
                         await stream.WriteAsync("\n"u8.ToArray(), ct).ConfigureAwait(false);
@@ -271,7 +269,7 @@ public sealed class JournalStateStore : IStateStore, IDisposable
     }
 
     /// <summary>快照里的一条记录。</summary>
-    private sealed class SnapshotRecord
+    internal sealed class SnapshotRecord
     {
         public long Sequence { get; init; }
 

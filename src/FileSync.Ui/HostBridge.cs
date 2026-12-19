@@ -3,7 +3,7 @@ using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using FileSync.Abstractions.Ipc;
 
 namespace FileSync.Ui;
@@ -46,15 +46,13 @@ public static class HostBridge
     /// </summary>
     public const int DefaultReadTimeoutMs = 3000;
 
-    /// <summary>协议序列化选项：与 Host 的 <c>IpcProtocol.Options</c> 保持同一套习惯。</summary>
-    public static readonly JsonSerializerOptions Json = new()
-    {
-        WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-        Converters = { new JsonStringEnumConverter() },
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-    };
+    /// <summary>
+    /// 协议序列化选项：与 Host 的 <c>IpcProtocol.Options</c> 保持同一套习惯。
+    ///
+    /// 它就是 <see cref="IpcJsonContext.Relaxed"/> 的选项（源生成、无反射），
+    /// 生产代码不走反射式重载，只用上下文里的 <c>JsonTypeInfo</c>；这个属性留给测试与 <c>JsonNode</c> 输出。
+    /// </summary>
+    public static JsonSerializerOptions Json => IpcJsonContext.Relaxed.Options!;
 
     /// <summary>
     /// 本机默认管道名：<c>FileSync.Host.&lt;用户 SID&gt;</c>。
@@ -155,8 +153,8 @@ public static class HostBridge
 
         try
         {
-            // ★ 用**运行时类型**序列化：请求是抽象基类，按声明类型序列化会丢掉派生类的字段。
-            var line = JsonSerializer.Serialize(request, request.GetType(), Json);
+            // ★ 按**运行时类型**取源生成元数据：请求是抽象基类，按声明类型序列化会丢掉派生类的字段。
+            var line = JsonSerializer.Serialize(request, ResolveRequest(request.GetType()));
 
             WriteLine(pipe, line);
 
@@ -210,11 +208,15 @@ public static class HostBridge
             return (null, call.Error ?? "Host 没有应答。");
         }
 
+        var typeInfo = IpcJsonContext.Default.GetTypeInfo(typeof(TResponse)) as JsonTypeInfo<TResponse>
+            ?? throw new InvalidOperationException(
+                $"应答类型没有登记到 IPC 的 JSON 源生成上下文：{typeof(TResponse).FullName}");
+
         TResponse? response;
 
         try
         {
-            response = JsonSerializer.Deserialize<TResponse>(call.Line, Json);
+            response = JsonSerializer.Deserialize(call.Line, typeInfo);
         }
         catch (JsonException ex)
         {
@@ -239,7 +241,7 @@ public static class HostBridge
     {
         ArgumentNullException.ThrowIfNull(line);
 
-        var response = JsonSerializer.Deserialize<ListTasksResponse>(line, Json);
+        var response = JsonSerializer.Deserialize(line, IpcJsonContext.Default.ListTasksResponse);
 
         if (response is null)
         {
@@ -260,6 +262,13 @@ public static class HostBridge
             Limit = response.Page.Limit == 0 ? limit : response.Page.Limit,
         };
     }
+
+    /// <summary>
+    /// 按运行时类型取请求的源生成元数据（<see cref="IpcJsonContext"/> 已登记全部具体请求类型）。
+    /// </summary>
+    private static JsonTypeInfo ResolveRequest(Type type) =>
+        IpcJsonContext.Relaxed.GetTypeInfo(type)
+        ?? throw new InvalidOperationException($"请求类型没有登记到 IPC 的 JSON 源生成上下文：{type.FullName}");
 
     private static string? ReadLineForTimeout(Stream stream)
     {
@@ -386,7 +395,7 @@ public static class HostPreview
 
         try
         {
-            response = JsonSerializer.Deserialize<StartPreviewResponse>(call.Line, HostBridge.Json);
+            response = JsonSerializer.Deserialize(call.Line, IpcJsonContext.Default.StartPreviewResponse);
         }
         catch (JsonException ex)
         {
@@ -428,7 +437,7 @@ public static class HostPreview
 
         try
         {
-            response = JsonSerializer.Deserialize<GetPreviewPageResponse>(call.Line, HostBridge.Json);
+            response = JsonSerializer.Deserialize(call.Line, IpcJsonContext.Default.GetPreviewPageResponse);
         }
         catch (JsonException ex)
         {

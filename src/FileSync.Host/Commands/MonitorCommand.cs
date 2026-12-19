@@ -158,7 +158,7 @@ public static class MonitorCommand
                     "monitor",
                     ExitCodes.ManualInterventionRequired,
                     "启动恢复未收敛（journal 损坏或存在需人工恢复的操作），持续监控已拒绝启动。",
-                    new JsonObject { ["recoveryReport"] = JsonEnvelope.ToObject(startup.Recovery) });
+                    new JsonObject { ["recoveryReport"] = JsonEnvelope.ToObject(startup.Recovery, HostEnvelopeJsonContext.Default.RecoveryReport) });
             }
 
             // 2. 事件源：本地卷用 FSW；远端（SMB）侧暂时没有事件源（T3.3）。
@@ -488,7 +488,7 @@ public static class MonitorCommand
 
             sources.Add(source);
 
-            rows.Add(new JsonObject
+            rows.AddNode(new JsonObject
             {
                 ["side"] = side,
                 ["kind"] = "fsw",
@@ -535,7 +535,7 @@ public static class MonitorCommand
 
             sources.Add(source);
 
-            rows.Add(new JsonObject
+            rows.AddNode(new JsonObject
             {
                 ["side"] = side,
                 ["kind"] = "smbcn",
@@ -801,7 +801,7 @@ public static class MonitorCommand
             CommandOutput.Succeed(
                 context,
                 "monitor",
-                new JsonObject { ["supervisor"] = JsonNode.Parse(MonitorSupervisorReport.ToJson(report).GetRawText()) },
+                new JsonObject { ["supervisor"] = MonitorSupervisorReport.ToJson(report) },
                 lines: [report.Summary]);
 
             // 监管的退出码：跑满次数或被取消 → 0；最后一次是「需人工处理」就如实上报 5。

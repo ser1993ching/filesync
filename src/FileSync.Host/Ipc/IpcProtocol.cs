@@ -1,6 +1,5 @@
-using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using FileSync.Abstractions.Ipc;
 
 namespace FileSync.Host.Ipc;
@@ -34,25 +33,41 @@ public static class IpcProtocol
     /// </remarks>
     public const int SchemaVersion = 4;
 
-    /// <summary>序列化选项（单行、不缩进）。</summary>
-    public static readonly JsonSerializerOptions Options = new()
+    /// <summary>
+    /// 序列化选项（单行、不缩进）。
+    ///
+    /// 生产代码不走这里，而是直接用源生成上下文的 <c>JsonTypeInfo</c>（见 <see cref="Serialize(IpcResponse)"/>）；
+    /// 这个实例主要给测试与 <c>JsonNode.ToJsonString</c> 用，其解析器只包含源生成上下文（无反射）。
+    /// </summary>
+    public static readonly JsonSerializerOptions Options = new(IpcJsonContext.Relaxed.Options!)
     {
-        WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-        Converters = { new JsonStringEnumConverter() },
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        TypeInfoResolver = JsonTypeInfoResolver.Combine(HostIpcJsonContext.Relaxed, IpcJsonContext.Relaxed),
     };
 
     /// <summary>把应答序列化成一行（不含换行符；由写方补）。</summary>
     public static string Serialize(IpcResponse response)
     {
         ArgumentNullException.ThrowIfNull(response);
-        return JsonSerializer.Serialize(response, response.GetType(), Options);
+        return JsonSerializer.Serialize(response, Resolve(response.GetType()));
     }
 
-    /// <summary>把任意对象序列化成一行（测试与事件推送用）。</summary>
-    public static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
+    /// <summary>把请求序列化成一行（不含换行符；测试与事件推送用）。</summary>
+    public static string Serialize(IpcRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return JsonSerializer.Serialize(request, Resolve(request.GetType()));
+    }
+
+    /// <summary>
+    /// 按运行时类型取源生成的元数据。
+    ///
+    /// IPC 契约是抽象基类 + 具体记录（按声明类型序列化会丢派生字段），
+    /// 所以先按运行时类型查到已登记的 <c>JsonTypeInfo</c> 再序列化 —— 全程不靠反射。
+    /// </summary>
+    private static JsonTypeInfo Resolve(Type type) =>
+        HostIpcJsonContext.Relaxed.GetTypeInfo(type)
+        ?? IpcJsonContext.Relaxed.GetTypeInfo(type)
+        ?? throw new InvalidOperationException($"类型没有登记到 IPC 的 JSON 源生成上下文：{type.FullName}");
 }
 
 /// <summary>

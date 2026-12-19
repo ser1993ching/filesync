@@ -258,7 +258,7 @@ public sealed class MonitorSupervisorTests
             (_, _) => Task.FromResult(ExitCodes.SyncFailed),
             maxRestarts: 1);
 
-        var json = MonitorSupervisorReport.ToJson(report).GetRawText();
+        var json = MonitorSupervisorReport.ToJson(report).ToJsonString();
 
         Assert.Contains("\"runs\"", json, StringComparison.Ordinal);
         Assert.Contains("\"restarts\"", json, StringComparison.Ordinal);

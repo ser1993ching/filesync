@@ -51,8 +51,6 @@ public sealed class RecoveryJournalPayload
 /// </summary>
 public sealed class StartupRecovery
 {
-    private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
-
     private readonly RecoveryOptions _options;
 
     public StartupRecovery(RecoveryOptions? options = null)
@@ -794,7 +792,7 @@ public sealed class StartupRecovery
             Side = operation.Side,
         };
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.RecoveryJournalPayload);
         await journal.AppendAsync(type, operation.TaskId, bytes, ct).ConfigureAwait(false);
     }
 

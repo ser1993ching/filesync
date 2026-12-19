@@ -13,8 +13,6 @@ namespace FileSync.Storage.Snapshots;
 /// </summary>
 public sealed class SnapshotStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-
     private readonly StateLayout _layout;
 
     public SnapshotStore(StateLayout layout)
@@ -33,7 +31,7 @@ public sealed class SnapshotStore
         }
 
         await using var stream = new FileStream(ManifestPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        var manifest = await JsonSerializer.DeserializeAsync<StateManifest>(stream, JsonOptions, ct).ConfigureAwait(false);
+        var manifest = await JsonSerializer.DeserializeAsync(stream, StorageIndentedJsonContext.Default.StateManifest, ct).ConfigureAwait(false);
 
         if (manifest is null)
         {
@@ -136,7 +134,7 @@ public sealed class SnapshotStore
         Directory.CreateDirectory(_layout.DataRoot);
 
         var tempPath = ManifestPath + ".tmp";
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest, StorageIndentedJsonContext.Default.StateManifest);
 
         await WriteAndFlushAsync(tempPath, bytes, ct).ConfigureAwait(false);
 

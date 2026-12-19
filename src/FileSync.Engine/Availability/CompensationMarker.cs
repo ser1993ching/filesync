@@ -26,8 +26,6 @@ namespace FileSync.Engine.Availability;
 /// </summary>
 internal static class CompensationMarker
 {
-    private static readonly JsonSerializerOptions PayloadJson = new() { WriteIndented = false };
-
     /// <summary>是否有一笔待收口的可用性丢失（= 上一轮或更早因不可达而放弃过）。</summary>
     public static async Task<bool> IsPendingAsync(IStateStore journal, CancellationToken ct)
     {
@@ -86,9 +84,9 @@ internal static class CompensationMarker
         MarkerPayload payload,
         CancellationToken ct) =>
         await journal
-            .AppendAsync(type, taskId, JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJson), ct)
+            .AppendAsync(type, taskId, JsonSerializer.SerializeToUtf8Bytes(payload, EngineJsonContext.Default.MarkerPayload), ct)
             .ConfigureAwait(false);
 
     /// <summary>标记载荷（审计用：哪一侧、什么错误、什么时候）。</summary>
-    private sealed record MarkerPayload(string? Side, string? Kind, DateTimeOffset At);
+    internal sealed record MarkerPayload(string? Side, string? Kind, DateTimeOffset At);
 }

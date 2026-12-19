@@ -167,7 +167,7 @@ public static class AutostartCommand
 
         foreach (var value in values)
         {
-            array.Add(value);
+            array.AddValue(value);
         }
 
         return array;

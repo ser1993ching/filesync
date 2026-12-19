@@ -63,8 +63,6 @@ public sealed class PermanentFailureLedger
     /// </summary>
     public const int DefaultMaxConsecutiveFailures = 3;
 
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-
     private readonly string _path;
 
     private readonly Dictionary<string, PermanentFailureEntry> _entries;
@@ -176,7 +174,7 @@ public sealed class PermanentFailureLedger
         }
 
         var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(file, JsonOptions));
+        File.WriteAllText(temporary, JsonSerializer.Serialize(file, EngineIndentedJsonContext.Default.PermanentFailureLedgerFile));
         AtomicFileReplace.Move(temporary, _path, overwrite: true);
     }
 
@@ -196,7 +194,7 @@ public sealed class PermanentFailureLedger
         try
         {
             var json = File.ReadAllText(path);
-            var file = JsonSerializer.Deserialize<PermanentFailureLedgerFile>(json, JsonOptions);
+            var file = JsonSerializer.Deserialize(json, EngineIndentedJsonContext.Default.PermanentFailureLedgerFile);
 
             if (file is null || file.Version != CurrentVersion)
             {

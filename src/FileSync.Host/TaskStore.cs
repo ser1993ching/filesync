@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using FileSync.Storage;
 
 namespace FileSync.Host;
@@ -37,13 +36,6 @@ public sealed class TaskStore
 {
     /// <summary>当前落盘格式版本。</summary>
     public const int SchemaVersion = 1;
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Converters = { new JsonStringEnumConverter() },
-    };
 
     private readonly string _path;
 
@@ -87,7 +79,7 @@ public sealed class TaskStore
                 bufferSize: 64 * 1024,
                 FileOptions.SequentialScan);
 
-            document = JsonSerializer.Deserialize<TaskStoreDocument>(stream, JsonOptions);
+            document = JsonSerializer.Deserialize(stream, TaskStoreJsonContext.Default.TaskStoreDocument);
         }
         catch (JsonException ex)
         {
@@ -234,7 +226,7 @@ public sealed class TaskStore
         Directory.CreateDirectory(directory);
 
         var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(document, JsonOptions));
+        File.WriteAllText(temporary, JsonSerializer.Serialize(document, TaskStoreJsonContext.Default.TaskStoreDocument));
 
         // 同卷内的覆盖替换是原子的：不会出现「写了一半的 JSON」。
         AtomicFileReplace.Move(temporary, _path, overwrite: true);

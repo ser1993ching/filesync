@@ -3,6 +3,8 @@
   <PropertyGroup>
     <RootNamespace>FileSync.Abstractions</RootNamespace>
     <AssemblyName>FileSync.Abstractions</AssemblyName>
+    <!-- NativeAOT 可发布性门禁：反射式 JSON / 动态代码在普通 build 就报错（见 WORKLOG §…）。 -->
+    <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
 </Project>

@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using FileSync.Abstractions.Ipc;
 
 namespace FileSync.Host.Ipc;
@@ -29,16 +28,6 @@ namespace FileSync.Host.Ipc;
 /// </summary>
 public static class PreviewIndex
 {
-    /// <summary>序列化选项（与 IPC 同一套习惯：camelCase、枚举写字符串、中文不转义）。</summary>
-    private static readonly JsonSerializerOptions Options = new()
-    {
-        WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-        Converters = { new JsonStringEnumConverter() },
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-    };
-
     /// <summary>写预览索引（流式；一行一个差异项）。</summary>
     public sealed class Writer : IDisposable
     {
@@ -77,7 +66,7 @@ public static class PreviewIndex
 
             ct.ThrowIfCancellationRequested();
 
-            var line = JsonSerializer.Serialize(entry, Options);
+            var line = JsonSerializer.Serialize(entry, IpcJsonContext.Relaxed.PreviewEntry);
 
             await _writer.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
 
@@ -149,7 +138,7 @@ public static class PreviewIndex
                 continue;
             }
 
-            var entry = JsonSerializer.Deserialize<PreviewEntry>(line, Options);
+            var entry = JsonSerializer.Deserialize(line, IpcJsonContext.Default.PreviewEntry);
 
             if (entry is not null)
             {

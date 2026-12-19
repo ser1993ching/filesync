@@ -166,7 +166,7 @@ public static class AuditDaemonCommand
                 MaxTicks = maxCycles,
                 OnTick = evt =>
                 {
-                    tickRows.Add(new JsonObject
+                    tickRows.AddNode(new JsonObject
                     {
                         ["tick"] = evt.Tick,
                         ["due"] = evt.Due,

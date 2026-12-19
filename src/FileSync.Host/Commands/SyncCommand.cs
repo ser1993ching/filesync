@@ -132,7 +132,7 @@ public static class SyncCommand
                     "sync",
                     ExitCodes.ManualInterventionRequired,
                     ex.Message,
-                    new JsonObject { ["recoveryReport"] = JsonEnvelope.ToObject(ex.Report) });
+                    new JsonObject { ["recoveryReport"] = JsonEnvelope.ToObject(ex.Report, HostEnvelopeJsonContext.Default.RecoveryReport) });
             }
             catch (FileSync.Abstractions.Endpoints.EndpointException ex)
             {

@@ -49,12 +49,7 @@ public static class DirtyFlag
 {
     // 落盘格式用 camelCase（小写开头），读的时候大小写不敏感：
     // 这个文件是**跨进程、跨版本**的约定，格式必须显式定死，不能跟着 C# 属性名漂移。
-    private static readonly JsonSerializerOptions Json = new()
-    {
-        WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-    };
+    // 这两条都钉在 <see cref="DirtyFlagJsonContext"/> 的源生成选项里。
 
     /// <summary>
     /// 读当前状态。文件不存在 = 从来没脏过（返回 null）。
@@ -76,7 +71,7 @@ public static class DirtyFlag
 
             var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
 
-            var state = JsonSerializer.Deserialize<FlagPayload>(bytes, Json);
+            var state = JsonSerializer.Deserialize(bytes, DirtyFlagJsonContext.Default.FlagPayload);
 
             if (state is null)
             {
@@ -196,7 +191,7 @@ public static class DirtyFlag
             SinceUtc = state.SinceUtc ?? DateTimeOffset.UtcNow,
         };
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, Json);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, DirtyFlagJsonContext.Default.FlagPayload);
         var temp = Path.Combine(directory, $"dirty-{Guid.NewGuid():N}.tmp");
 
         try
@@ -233,7 +228,7 @@ public static class DirtyFlag
     };
 
     /// <summary>落盘格式。</summary>
-    private sealed class FlagPayload
+    internal sealed class FlagPayload
     {
         public bool Dirty { get; set; }
 

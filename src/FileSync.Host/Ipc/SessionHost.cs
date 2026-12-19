@@ -455,7 +455,7 @@ public sealed class SessionHost
 
         try
         {
-            envelope = JsonSerializer.Deserialize<IpcRequestEnvelope>(line, IpcProtocol.Options);
+            envelope = JsonSerializer.Deserialize(line, HostIpcJsonContext.Default.IpcRequestEnvelope);
         }
         catch (JsonException ex)
         {

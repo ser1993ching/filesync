@@ -385,7 +385,7 @@ public static class TaskCommands
         var array = new JsonArray();
         foreach (var task in tasks.OrderBy(task => task.TaskId, StringComparer.Ordinal))
         {
-            array.Add(new JsonObject
+            array.AddNode(new JsonObject
             {
                 ["taskId"] = task.TaskId,
                 ["name"] = task.Name,
