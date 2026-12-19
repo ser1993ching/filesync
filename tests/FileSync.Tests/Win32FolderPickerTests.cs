@@ -138,10 +138,14 @@ public sealed class Win32FolderPickerTests
                     const uint FosPickFolders = 0x20;
                     const uint FosForceFileSystem = 0x40;
                     const uint FosPathMustExist = 0x800;
+                    const uint FosNoChangeDir = 0x8;
 
                     Assert.True((options & FosPickFolders) != 0, $"没设上 FOS_PICKFOLDERS（GetOptions=0x{options:X}）");
                     Assert.True((options & FosForceFileSystem) != 0, $"没设上 FOS_FORCEFILESYSTEM（GetOptions=0x{options:X}）");
                     Assert.True((options & FosPathMustExist) != 0, $"没设上 FOS_PATHMUSTEXIST（GetOptions=0x{options:X}）");
+
+                    // 选完不许改进程当前目录：Host 后台还跑着同步，工作目录跳了会带偏一整串相对路径。
+                    Assert.True((options & FosNoChangeDir) != 0, $"没设上 FOS_NOCHANGEDIR（GetOptions=0x{options:X}）");
 
                     var folder = ProbeGetFolder(dialog);
 

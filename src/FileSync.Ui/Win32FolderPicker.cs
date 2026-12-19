@@ -61,6 +61,15 @@ internal static class Win32FolderPicker
     /// <summary><c>FOS_PATHMUSTEXIST</c>：路径必须存在。</summary>
     private const uint FosPathMustExist = 0x00000800;
 
+    /// <summary>
+    /// <c>FOS_NOCHANGEDIR</c>：选完之后**不许改进程的当前目录**。
+    ///
+    /// 不加这一条时，选一个文件夹会让进程的工作目录跳到那个文件夹 ——
+    /// 对一个后台还跑着同步的 Host 来说，这意味着后续所有相对路径解析的基准变了
+    /// （日志、临时文件、相对配置的落点全跟着跑偏）。
+    /// </summary>
+    private const uint FosNoChangeDir = 0x00000008;
+
     /// <summary><c>SIGDN_FILESYSPATH</c>：取文件系统绝对路径。</summary>
     private const uint SigdnFilesysPath = 0x80058000;
 
@@ -245,7 +254,7 @@ internal static class Win32FolderPicker
             return hr;
         }
 
-        options |= FosPickFolders | FosForceFileSystem | FosPathMustExist;
+        options |= FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir;
 
         var setOptions = Slot<SetOptionsFn>(dialog, SlotSetOptions);
         hr = setOptions(dialog, options);

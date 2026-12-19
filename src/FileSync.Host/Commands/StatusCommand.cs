@@ -68,6 +68,16 @@ public static class StatusCommand
         var journalPath = Path.Combine(stateRoot, "journal", "state.log");
         var journalBytes = File.Exists(journalPath) ? new FileInfo(journalPath).Length : 0;
 
+        // 生效落点（待办 #29 第 3 条）：stateRoots 显示的是**配置值**（null = 用默认落点），
+        // effectiveStateRoots 显示**实际生效**的路径（默认 = <root>\.filesync-trash）。
+        //
+        // 两个字段都要在：只看配置值，用户会以为「没配 = 没有落点」；
+        // 只看生效值，就分不清「显式配的」与「默认的」（后者在 root 内、跟着 root 搬家）。
+        //
+        // 刻意**不建目录**：status 是只读命令，读一下不该在用户的盘上留痕迹。
+        var effectiveStateRootA = EffectiveStateRoot(definition.StateRootA, definition.RootA);
+        var effectiveStateRootB = EffectiveStateRoot(definition.StateRootB, definition.RootB);
+
         // 分端点 journal（Card J）：
         // null 一律表示「这一侧没有这份 journal」（没配数据目录，或配了但引擎还没写过）。
         // **不是 0**：0 会跟「有这份 journal 且它是空文件」混成一囘事，两者处置不同
@@ -109,6 +119,12 @@ public static class StatusCommand
             {
                 ["a"] = definition.StateRootA,
                 ["b"] = definition.StateRootB,
+            },
+            // 生效落点：只加不改（既有字段不动，--json 兼容）。
+            ["effectiveStateRoots"] = new JsonObject
+            {
+                ["a"] = effectiveStateRootA,
+                ["b"] = effectiveStateRootB,
             },
             ["baseExists"] = baseExists,
             ["baseEntryCount"] = baseEntryCount,
@@ -165,6 +181,7 @@ public static class StatusCommand
                 $"  A: {definition.RootA}",
                 $"  B: {definition.RootB}",
                 .. DescribeExcludeLines(definition),
+                .. DescribeStateRootLines(definition, effectiveStateRootA, effectiveStateRootB),
                 $"  基线：{(baseExists ? $"{baseEntryCount} 条" : "尚未建立")}",
                 $"  计划文件：{planFileCount} 个",
                 $"  连续失败台账：{failureCount} 条",
@@ -172,6 +189,49 @@ public static class StatusCommand
                 .. DescribeJournalLines(definition, journalBytesA, journalBytesB),
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
             ]);
+    }
+
+    /// <summary>
+    /// 某一侧的**生效**回收区落点（不建目录、不碰端点）。
+    ///
+    /// 规则与 <c>TaskLoader.ResolveEndpointStateRoot</c> 一致，但**没有副作用**：
+    /// 那份实现会 <c>Directory.CreateDirectory</c>，而 status 是只读命令，
+    /// 不能因为读一下状态就在用户的盘上留痕迹（也不能因为共享掉线而报错）。
+    /// </summary>
+    private static string EffectiveStateRoot(string? configured, string syncRoot)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return Path.Combine(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRoot)),
+                ReservedPaths.TrashDirectoryName);
+        }
+
+        return Path.GetFullPath(configured);
+    }
+
+    /// <summary>
+    /// 回收区落点的文本展示：说清楚是「默认落点（跟着 root 走）」还是「显式配置」。
+    /// </summary>
+    private static List<string> DescribeStateRootLines(
+        TaskDefinition definition,
+        string effectiveA,
+        string effectiveB)
+    {
+        string Line(string side, string? configured, string effective)
+        {
+            var label = side.ToUpperInvariant();
+
+            return string.IsNullOrWhiteSpace(configured)
+                ? $"  回收区落点({label})：{effective}（默认：root 内的 {ReservedPaths.TrashDirectoryName}，跟着 root 走）"
+                : $"  回收区落点({label})：{effective}（显式配置）";
+        }
+
+        return
+        [
+            Line("a", definition.StateRootA, effectiveA),
+            Line("b", definition.StateRootB, effectiveB),
+        ];
     }
 
     /// <summary>

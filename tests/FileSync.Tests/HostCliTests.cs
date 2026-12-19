@@ -233,6 +233,58 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void status_json_给出回收区的生效落点_默认落在_root_内的保留目录()
+    {
+        // 待办 #29 第 3 条：stateRoots 只显示**配置值**（null = 用默认落点），
+        // 用户看到 null 会以为「没落点」。必须另给一个「生效落点」字段。
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "effective-root", "--name", "生效落点",
+            "--root-a", _rootA, "--root-b", _rootB).Code);
+
+        var status = Run("--json", "status", "--task-id", "effective-root");
+        Assert.Equal(ExitCodes.Success, status.Code);
+
+        var result = JsonNode.Parse(status.Output)!["result"]!;
+
+        // 既有字段不动（--json 兼容）：配置值仍然是 null。
+        Assert.Null(result["stateRoots"]!["a"]);
+
+        var effective = result["effectiveStateRoots"]!;
+        var effectiveA = effective["a"]!.GetValue<string>();
+        var effectiveB = effective["b"]!.GetValue<string>();
+
+        // 默认落点 = <root>\.filesync-trash（§105 的产品决定）。
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(_rootA), ".filesync-trash"),
+            effectiveA);
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(_rootB), ".filesync-trash"),
+            effectiveB);
+    }
+
+    [Fact]
+    public void status_json_生效落点_显式配置时就是配置值()
+    {
+        // 显式配置必须落在同步 root 之外（F15-b：root 内只许落在保留目录里）。
+        var configured = Path.Combine(_root, "explicit-state");
+
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "explicit-root", "--name", "显式落点",
+            "--root-a", _rootA, "--root-b", _rootB,
+            "--state-root-a", configured).Code);
+
+        var status = Run("--json", "status", "--task-id", "explicit-root");
+        Assert.Equal(ExitCodes.Success, status.Code);
+
+        var result = JsonNode.Parse(status.Output)!["result"]!;
+
+        Assert.Equal(configured, result["stateRoots"]!["a"]!.GetValue<string>());
+        Assert.Equal(
+            Path.GetFullPath(configured),
+            result["effectiveStateRoots"]!["a"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void 远端root_永久删除_不要求同卷()
     {
         // permanent 不产生回收对象，跨卷没有额外风险。

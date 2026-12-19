@@ -34,7 +34,14 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-20，§107 任务状态目录瘦身 = 待办 #31）**：Build 12 项目 0 警告 / 0 错误；
+- **最新本地门禁（2026-12-20，§108 回收区生效落点 + 清理器边界 + FOS_NOCHANGEDIR）**：Build 12 项目 0 警告 / 0 错误；
+  Test **1731 项 = 1699 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿；
+  `-NativeAot` 三项目 publish 0 告警（Host 9.58 MB / Ui 5.16 MB / Launcher 2.38 MB）。
+  `status --json` 新增 `effectiveStateRoots`（**只加不改**）：`stateRoots` 仍显示配置值（null = 默认落点），
+  新字段显示**实际生效**的回收区落点（默认 `<root>\.filesync-trash`）；文本多两行说明是「默认」还是「显式配置」。
+  回收区清理器边界补两条真文件系统用例：只删台账登记的条目，用户 / 第三方放进去的文件一律不动。
+  `IFileOpenDialog` 补 `FOS_NOCHANGEDIR`（选完不许改进程当前目录）。
+- **上一轮门禁（2026-12-20，§107 任务状态目录瘦身 = 待办 #31）**：Build 12 项目 0 警告 / 0 错误；
   Test **1727 项 = 1695 通过 / 0 失败**（32 项 SMB 跳过）；Format 干净；随机模型 40 种子全绿。
   新增 `StateArtifactPruner`（Storage 层）：每轮开头删掉不再被使用的旧扫描索引，
   状态目录总量超上限（默认 4 GB）时按最旧继续清自己生成的产物（计划文件 / 溢写段）；
@@ -196,6 +203,13 @@ checkpoint 带规则签名（规则变了整轮重扫），观察指纹含排除
 （手写 COM vtable：GUID/槽位逐个对 SDK；`CoCreateInstance` → 选项 `FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST`
 → `SHCreateItemFromParsingName` 设初始目录 → `GetResult`/`GetDisplayName` 取路径），失败回退旧实现。
 测试 1714 = 1682 通过 / 32 跳过 / 0 失败（新增 `Win32FolderPickerTests` 3 项，含真 COM 不弹窗的配置读回）。
+
+**回收区生效落点可见 + 清理器边界已落（§108，2026-12-20，待办 #29 剩余）**：`status --json` 新增
+`effectiveStateRoots`（**只加不改**；`stateRoots` 仍是配置值），文本多两行说明落点是「默认（跟着 root 走）」
+还是「显式配置」；回收区清理器补真文件系统边界用例（只删台账登记的条目，用户 / 第三方放的文件不动）；
+`IFileOpenDialog` 补 `FOS_NOCHANGEDIR`（选完不许改进程当前目录）。
+测试 1731 = 1699 通过 / 32 跳过 / 0 失败。**规范文档同步仍未做**（`docs/` 只读，§108.4 列了要改的点，待监督者拍板）；
+**`IFileDialog` 真机点选验收仍未做**（本轮没有桌面会话，如实记「未验过」）。
 
 **任务状态目录瘦身已落（§107，2026-12-20，待办 #31）**：每轮开头删掉不再被使用的旧扫描索引
 （`scans/<侧>/scan-<epoch>.idx` 从此不再无限堆积），状态目录总量超上限（默认 4 GB）时按最旧继续清
@@ -3367,3 +3381,67 @@ Base 里那条记录原样保留；两侧都被剪掉的子树在判定时仍按
 - **预览索引（`preview/*.jsonl`）不由本清理器管**：Host 侧自己只留最新一份
   （`DeleteOtherPreviewIndexes`）；它们计入总量，但不进候选集（正在被 UI 读）。
 - **状态目录总量没有暴露到 `status --json`**：现在只能看到 `planFileCount` 等分项，看不到总量与上限。
+
+
+## 108. 回收区生效落点可见 + 清理器边界 + FOS_NOCHANGEDIR（待办 #29 剩余，2026-12-20）
+
+### 108.1 背景与做法
+
+- **背景**：待办 #29 还剩三条能编码的 + 一条已决定不做的。
+- **`status --json` 加「生效落点」字段**（`effectiveStateRoots`）：
+  - `stateRoots` 显示的是**配置值**（null = 用默认落点），用户看到 null 会以为「没落点」；
+  - 新字段显示**实际生效**的路径（默认 = `<root>\.filesync-trash`，§105 的产品决定）；
+  - **只加不改**：既有字段一个没动（`--json` 兼容是契约）。
+  - 文本输出多两行，明确说这是「默认（跟着 root 走）」还是「显式配置」。
+  - **刻意不建目录**：`status` 是只读命令，读一下状态不该在用户的盘上留痕迹，
+    所以另写了一份**无副作用**的落点解析，没有复用 `TaskLoader.ResolveEndpointStateRoot`
+    （那份会 `Directory.CreateDirectory`）。
+- **回收区清理器边界**（补用例，行为本来就对）：
+  - 回收区目录在**用户的同步 root 里**（`<root>\.filesync-trash`），用户 / 第三方工具完全可能往里放东西；
+  - 清理器只删**台账登记的条目**（三段式 `<yyyyMMdd>/<OperationId>/<原名>`）；
+  - **认不出来时的默认动作是「不动」，不是猜** —— 猜错一次就是「用户的文件被工具删了」，
+    而工具没有权利替用户做这个决定。
+- **`IFileOpenDialog` 补 `FOS_NOCHANGEDIR`（0x8）**：
+  不加这一条时，选一个文件夹会让进程的工作目录跳过去 ——
+  对一个后台还跑着同步的 Host 来说，后续所有相对路径解析的基准都变了。
+- **旧回收区自动迁移**：**不搬**（跨卷搬 = 复制 + 删除），只保留 UI 提示 → 无需编码，本轮只记档。
+
+### 108.2 数字与验证
+
+- **门禁**（2026-12-20）：Build 12 项目 **0 错误 0 警告**；
+  Test **1731 项 = 1699 通过 / 32 跳过 / 0 失败**（新增 4 项）；Format 干净；随机模型 40 种子全绿。
+- **新增测试**：
+  - `tests/FileSync.Tests/RecycleCleanupBoundaryTests.cs`（2 项，真文件系统 + 真 `WindowsFileSystemEndpoint`）：
+    ① 过期的台账条目被删，而**用户直接放在回收区根下的文件**与
+    **日期桶不合规的目录下的文件**都不动；② 没过期的条目不被删。
+  - `tests/FileSync.Tests/HostCliTests.cs`（2 项）：`status --json` 的 `effectiveStateRoots` ——
+    默认落点 = `<root>\.filesync-trash`（且既有 `stateRoots.a` 仍是 null = 配置未改）；
+    显式配置时生效落点 = 配置值。
+  - `tests/FileSync.Tests/Win32FolderPickerTests.cs`：补一条断言 —— 真 COM 读回 `GetOptions`
+    必须含 `FOS_NOCHANGEDIR`（0x8）。
+- **AOT 复核**：`publish-local.ps1 -NativeAot -Runtime win-x64` 三项目 **0 告警**，产物 `version` 冒烟通过。
+
+### 108.3 坑
+
+1. **回收区条目的「创建时间」取的是文件最后写入时间**，不是日期桶 ——
+   造「过期条目」必须显式设 mtime，否则条目看起来是新的（用例第一次就是这么红的）。
+2. **显式 `--state-root-a` 不能配到同步 root 里的非保留目录**：F15-b 会拒（退出码 3）。
+   写「显式配置生效落点」的用例时，别把配置值配到 root 里。
+3. **`status` 不能直接调 `TaskLoader.ResolveEndpointStateRoot`**：那会建目录（只读命令不许留痕迹），
+   而且共享掉线时它会抛端点异常 —— `status` 的契约是「端点挂了也能用」。
+4. **`FOS_NOCHANGEDIR` = 0x8**：它是标志位里最小的一位，容易写成 0x80（那是 `FOS_PATHMUSTEXIST`）。
+
+### 108.4 没做（**规范文档同步：`docs/` 只读，待监督者拍板**）
+
+- **要改的文档点**（逐条列出，供监督者决定）：
+  1. `docs/v3-低内存存储与扫描架构.md` §2.1：**F15 已拆两条** ——
+     任务级状态目录仍禁止与任一同步 root 重叠；端点级状态目录**允许**落在 `<root>\.filesync-trash`（或其下），
+     落在 root 内其它位置仍拒绝。
+  2. `docs/使用手册.md` §2.2 / §2.3 / §2.4 / 附录第 3 行：
+     ① 默认落点已改成 root 内 `.filesync-trash` → 「远端 root 必须配 `--state-root-b` 才同卷」的老表述要改成
+     **「默认就同卷」**；② 只有**显式配置**时才校验同卷（跨卷报错文案要补「或干脆删掉这个配置」）；
+     ③ F15 的表述要拆两条；④ 回收区默认阈值 **10 GB / 30 天 → 2 GB / 120 天**（§104 已落）。
+  3. `docs/已知限制.md`（回收区默认阈值那段）：10 GB / 30 天 → 2 GB / 120 天。
+- **真机验收未做**：`IFileOpenDialog` 的真机点选（选目录 / 取消 / 新建文件夹 / 初始目录定位）
+  **本轮没有桌面会话，未做** —— 如实记「未验过」，不假称验过（§106.4 已记过一次，仍未做）。
+- **状态目录上限 / 门槛仍不可配**（拆到待办 #32）；状态目录总量仍未暴露到 `status --json`。
