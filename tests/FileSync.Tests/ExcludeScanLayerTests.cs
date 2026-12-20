@@ -344,6 +344,90 @@ public sealed class ExcludeScanLayerTests : IDisposable
         Assert.Empty(result.Plan.AttentionPaths);
     }
 
+    /// <summary>
+    /// ★ 已同步过的目录被排除后，**清单里只应该看到目录本身一行**，
+    /// 而不是基线里那堆深层文件各自一行。
+    ///
+    /// 背景：扫描层剪枝后子树不再被观察，但基线里还有 <c>build/out.txt</c>、
+    /// <c>build/deep/in.txt</c> 的记录。判定器是拿「A/B/Base 路径并集」迭代的，
+    /// 这些 Base-only 路径会被逐条判成 Excluded —— 于是用户看到一坨「已排除」。
+    ///
+    /// 用户要的是「只看目录本身」（原话：「要改成只显示目录本身」）。
+    /// </summary>
+    [Fact]
+    public async Task 已同步的目录被排除后_清单里只报目录本身不报子项()
+    {
+        WriteFile(_rootA, "build/out.txt", "out");
+        WriteFile(_rootA, "build/deep/in.txt", "in");
+        WriteFile(_rootA, "keep.txt", "keep");
+
+        // 第一轮：正常同步，基线里就有 build 整棵子树。
+        await RunAsync(ExcludeRuleSet.Empty);
+        Assert.True(FileExistsB("build/out.txt"));
+        Assert.True(FileExistsB("build/deep/in.txt"));
+
+        // 第二轮：整目录排掉。
+        var result = await RunAsync(new ExcludeRuleSet(["build/"]));
+
+        // ★ 只报目录本身 —— 不是 1（build）+ 2（out.txt、deep/in.txt）
+        //   也不是 3（build、deep、各文件）。深层文件被剪枝后不再单独立计。
+        Assert.Equal(1, result.Plan.ExcludedCount);
+
+        // 排除仍然绝不变成删除。
+        Assert.Equal(0, result.Plan.DeleteCount);
+        Assert.True(FileExistsA("build/out.txt"));
+        Assert.True(FileExistsB("build/out.txt"));
+    }
+
+    /// <summary>
+    /// 子树被剪掉之后，深层文件的排除行不再上报，但**基线不能被改** ——
+    /// 不然摘掉规则后文件就回不来了。
+    /// </summary>
+    [Fact]
+    public async Task 只报目录本身之后_摘掉规则文件仍能回来()
+    {
+        WriteFile(_rootA, "build/out.txt", "out");
+
+        await RunAsync(ExcludeRuleSet.Empty);
+        await RunAsync(new ExcludeRuleSet(["build/"]));
+
+        var third = await RunAsync(ExcludeRuleSet.Empty);
+
+        // 两边都在、内容一致 → 不需要任何动作。
+        Assert.Equal(0, third.Plan.DeleteCount);
+        Assert.Empty(third.Plan.AttentionPaths);
+        Assert.True(FileExistsB("build/out.txt"));
+    }
+
+    /// <summary>
+    /// ★ 只有「整棵子树被排除」的目录才能压下子项。
+    ///
+    /// 反例（非目录前缀规则 <c>node_modules</c>）：它只匹配根层那一个名字，
+    /// 子项**本来就不在排除范围内** —— 如果也被当成「已剪枝祖先」压下，
+    /// 就会让子项从预览清单里凭空消失，用户以为没差异了。
+    /// 这条钉住「只压 CoversSubtree 为真的目录」。
+    /// </summary>
+    [Fact]
+    public async Task 非目录前缀规则命中的目录_子项照常进清单()
+    {
+        WriteFile(_rootA, "node_modules/x.js", "x");
+        WriteFile(_rootA, "keep.txt", "keep");
+
+        await RunAsync(ExcludeRuleSet.Empty);
+
+        var result = await RunAsync(new ExcludeRuleSet(["node_modules"]));
+
+        // node_modules 目录本身 1 项；x.js **不是**被排除的（规则只匹配那一个路径），
+        // 两侧一致 → 普通条目，不算排除项。
+        Assert.Equal(1, result.Plan.ExcludedCount);
+
+        // 两侧都在、内容没变 → 不该产生任何删除或冲突。
+        Assert.Equal(0, result.Plan.DeleteCount);
+        Assert.Empty(result.Plan.AttentionPaths);
+        Assert.True(FileExistsA("node_modules/x.js"));
+        Assert.True(FileExistsB("node_modules/x.js"));
+    }
+
     // ---------------------------------------------------------------- 夹具
 
     private WindowsFileSystemEndpoint Endpoint(string root) =>

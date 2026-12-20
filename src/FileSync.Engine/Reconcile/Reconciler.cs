@@ -176,6 +176,16 @@ public sealed class Reconciler
         await using var baseline = new Head<ScanEntry>(baseReader?.ReadEntriesAsync(ct));
         RelativePath? blockedSubtreeRoot = null;
 
+        // ★ 「已被剪枝的排除目录」栈（路径字典序升序迭代 → 祖先一定先于后代出现）。
+        //
+        // 扫描层对目录前缀规则命中的目录**不再枚举子树**，所以那些深层文件本轮根本没被观察；
+        // 但基线里还有它们的记录，而这里的迭代是拿「A/B/Base 路径并集」走的 ——
+        // 不拦的话，用户会在预览清单里看到整棵旧子树的每一层都单独刷一行「已排除」。
+        //
+        // 用户要的是「只看目录本身」（原话：“要改成只显示目录本身”）。
+        // 因此：只对**被排除且覆盖整棵子树**的目录本身报一行，它下面的后代一律不报。
+        var prunedExcludedRoots = new List<RelativePath>();
+
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -232,6 +242,18 @@ public sealed class Reconciler
             // 否则用户会以为「这些文件不存在」而不是「这些我跳过了」。
             if (_options.Excludes.Matches(path))
             {
+                // 祖先已被剪枝：这一行不再单独报。子树整体是一行，不是每层一行。
+                if (IsUnderAnyRoot(path, prunedExcludedRoots, comparison))
+                {
+                    continue;
+                }
+
+                // 当前路径本身就是「整棵子树都被排除」的目录 → 记下它，后代一律跳过。
+                if (_options.Excludes.CoversSubtree(path))
+                {
+                    prunedExcludedRoots.Add(path);
+                }
+
                 yield return new PathDecision
                 {
                     Path = path,
@@ -528,6 +550,25 @@ public sealed class Reconciler
         }
 
         return path.Value.StartsWith(root.Value + RelativePath.Separator, comparison);
+    }
+
+    /// <summary>
+    /// 路径是否落在任意一个给定根**之下**（不含根本身）。
+    ///
+    /// 与 <see cref="IsUnderAny"/> 的区别：这里都是已经解析好的 <see cref="RelativePath"/>，
+    /// 无需再尝试解析，而且只算「真后代」—— 根自己已经被报过了。
+    /// </summary>
+    private static bool IsUnderAnyRoot(RelativePath path, List<RelativePath> roots, StringComparison comparison)
+    {
+        for (var i = 0; i < roots.Count; i++)
+        {
+            if (path.Value.StartsWith(roots[i].Value + RelativePath.Separator, comparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsUnderAny(RelativePath path, IReadOnlyList<string> roots)

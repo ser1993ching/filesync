@@ -4045,3 +4045,94 @@ UI 侧的判断用 `field.Value.Contains('（')` 跳过 `（空）` 占位，避
 - `UiConfigViewTests`：新增 `排除规则提示回显实际生效范围`（漏 `/` 有 ⚠ 且给正确写法、
   写对了不带 ⚠、`*.log` 说「任意层级」）；
 - `HostCliTests`：新增 `排除规则_漏写末尾斜杠_写入时给出警告与正确写法`。
+
+## 116. 被排除目录在清单里只报目录本身，不再逐层刷「已排除」（2026-12-20）
+
+### 116.1 背景：用户明确要求「要改成只显示目录本身」
+
+§115 留下的待定问题：**已同步过**的目录加排除规则后，文件双列清单里
+`build`、`build/out.txt`、`build/deep`、`build/deep/in.txt` **各刷一行「已排除」**，
+而新基线只报 `build` 一行。
+
+根因不是扫描层（扫描层已经剪枝，那些文件本轮根本没被观察），而是**判定层的迭代口径**：
+
+```
+Reconciler.DecideAsync 是拿「A/B/Base 路径并集」按字典序走的
+```
+
+基线里仍有 `build/out.txt`、`build/deep/in.txt` 的记录，于是这些 Base-only 路径
+逐条走 `Excludes.Matches` → 逐条报 `Excluded = true`。目录被剪枝了，**基线里子项的账还在**。
+
+写测试确认现状：断言 `ExcludedCount == 1`，实测 **4**。
+
+### 116.2 改法：判定流维护「已剪枝排除目录」栈
+
+`Reconciler.DecideAsync` 里新增：
+
+```csharp
+var prunedExcludedRoots = new List<RelativePath>();
+```
+
+排除分支先看祖先：
+
+```csharp
+if (_options.Excludes.Matches(path))
+{
+    // 祖先已被剪枝：这一行不再单独报。子树整体是一行，不是每层一行。
+    if (IsUnderAnyRoot(path, prunedExcludedRoots, comparison))
+    {
+        continue;
+    }
+
+    // 当前路径本身就是「整棵子树都被排除」的目录 → 记下它，后代一律跳过。
+    if (_options.Excludes.CoversSubtree(path))
+    {
+        prunedExcludedRoots.Add(path);
+    }
+
+    yield return new PathDecision { ... Excluded = true };
+    continue;
+}
+```
+
+**为什么用一个栈而不是每行往上找祖先**：迭代是**路径字典序升序**的，
+祖先一定先于所有后代出现。所以只需记住「已经报过的剪枝根」，每个后代做一次前缀比较；
+整个判定流仍然是与文件数无关的流式处理（无数级祖先查找、无额外索引）。
+
+### 116.3 ★ 关键：只压 `CoversSubtree` 为真的目录
+
+非目录前缀规则（`node_modules` 没有末尾 `/`）命中的目录**不能**压子项 ——
+它只匹配根层那一个名字，子项**本来就不在排除范围内**。压掉会让子项从预览里凭空消失，
+用户以为「没差异了」，比刷屏更危险。
+
+所以记入栈的条件是 `Excludes.CoversSubtree(path)`，与扫描层剪枝**同一个判据**，
+两处口径必须一致：扫描层剪了谁，判定层就压谁。
+
+### 116.4 未变的部分（明确记录）
+
+- **基线和动作完全不受影响**：跳过的是「上报一条 Excluded 决策」，不是判定本身；
+  排除仍然 ≡ 判定表里不存在，绝不产生删除。新增测试 `只报目录本身之后_摘掉规则文件仍能回来`
+  钉住这一点。
+- `ExcludedCount` 口径跟着变小（4 → 1），`PreviewIndex` 的 `excluded` 计数直接来自判定流，
+  自动一致。
+- 内存：`prunedExcludedRoots` 只在「有多个互不嵌套的排除目录」时才有多个元素，
+  典型情况 1~3 个。
+
+### 116.5 门禁
+
+- `dotnet build FileSync.sln`：12 项目，0 error，0 warning；
+- `dotnet test FileSync.sln`：**1757 通过 / 32 跳过 / 0 失败**（总 1789）；
+- `dotnet format --verify-no-changes`：干净。
+
+> 全量第一次跑时 `MemoryAcceptanceToolTests.采样器_单点样本的六口径齐全_句柄与线程为正`
+> 红了一次；单跑该组 8 项全绿，复跑全量也全绿 —— 它与本次改动无关，
+> 是并发下句柄/线程采样的既有 flake（采样在机器忙时拿不到正数）。
+
+### 116.6 新增测试
+
+`tests/FileSync.Tests/ExcludeScanLayerTests.cs`：
+
+- `已同步的目录被排除后_清单里只报目录本身不报子项` ——
+  两轮（先同步建基线 → 再排除），断言 `ExcludedCount == 1`、`DeleteCount == 0`、两侧文件都还在；
+- `只报目录本身之后_摘掉规则文件仍能回来` —— 三轮，钉住「基线没被改」；
+- `非目录前缀规则命中的目录_子项照常进清单` —— 反例，钉住 116.3。
