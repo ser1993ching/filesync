@@ -197,7 +197,32 @@ public static class StatusCommand
                 $"  journal：{journalBytes / 1024d:0.0} KB（只增不减；可用 journal --compact 压缩）",
                 .. DescribeJournalLines(definition, journalBytesA, journalBytesB),
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
+                .. DescribeAutoSyncLines(definition),
             ]);
+    }
+
+    /// <summary>
+    /// 自动同步的文本展示（#40）。
+    ///
+    /// 要说清两件事：**配置上开没开**、**间隔多少**。
+    /// 「开没开」用**生效值**（老任务字段缺失 → 按开算），
+    /// 不能把 null 说成「关」—— 那是会让人以为「升级后不会自动同步」的错话。
+    ///
+    /// ⚠ 这里**不说**「后台服务现在有没有在跑」：status 是独立进程，
+    /// 它不知道常驻服务的循环状态（那个在界面里看）。
+    /// </summary>
+    private static List<string> DescribeAutoSyncLines(TaskDefinition definition)
+    {
+        if (!definition.AutoSyncEffective)
+        {
+            return ["  自动同步：关（可用 --auto-sync 开启；开启后文件变化会自动同步）"];
+        }
+
+        var interval = definition.AutoSyncIntervalTicks is { } ticks
+            ? AuditOptions.FormatDuration(TimeSpan.FromTicks(ticks))
+            : "15m";
+
+        return [$"  自动同步：开（无变化时每 {interval} 对账一次；关掉用 --no-auto-sync）"];
     }
 
     /// <summary>

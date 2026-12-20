@@ -1234,6 +1234,37 @@ public sealed class HostCliTests : IDisposable
     }
 
     [Fact]
+    public void status回显自动同步的生效值_老任务算开()
+    {
+        var add = Run(
+            "--json", "task", "add", "--task-id", "as-status", "--name", "自动同步",
+            "--root-a", _rootA, "--root-b", _rootB);
+
+        Assert.Equal(ExitCodes.Success, add.Code);
+
+        var status = Run("status", "--task-id", "as-status");
+
+        Assert.Equal(ExitCodes.Success, status.Code);
+
+        // 默认开：文本必须说清楚，否则用户以为「升级后不会自动同步」。
+        Assert.Contains("自动同步：开", status.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void status回显自动同步关闭_并给出开启方法()
+    {
+        Assert.Equal(ExitCodes.Success, Run(
+            "task", "add", "--task-id", "as-off", "--name", "关掉",
+            "--root-a", _rootA, "--root-b", _rootB, "--no-auto-sync").Code);
+
+        var status = Run("status", "--task-id", "as-off");
+
+        Assert.Equal(ExitCodes.Success, status.Code);
+        Assert.Contains("自动同步：关", status.Output, StringComparison.Ordinal);
+        Assert.Contains("--auto-sync", status.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 任务定义里的审计配置在sync时生效_不需要命令行再给()
     {
         File.WriteAllText(Path.Combine(_rootA, "a.txt"), "x");
