@@ -72,7 +72,7 @@ public sealed class UiNewTaskView
         RootB = string.Empty;
         SelectedRow = UiNewTaskRow.RootA;
         Problem = null;
-        Status = "选择 A、B 两个目录，任务名称会按目录自动生成。";
+        Status = "选择 A、B 两个目录，任务名称会按目录自动生成。创建后会自动同步（可在配置页关闭）。";
     }
 
     /// <summary>关闭对话框（内容作废）。</summary>
@@ -192,6 +192,10 @@ public sealed class UiNewTaskView
             Name = name,
             RootA = rootA,
             RootB = rootB,
+
+            // 自动同步默认开（#40 产品决策）：AutoSync = null 就是生效值 true。
+            // 不写成显式 true：留住「用户从未选择」这个信息，
+            // 与升级前老任务的语义保持一致。
         };
 
         return true;

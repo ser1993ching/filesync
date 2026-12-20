@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Tasks;
 
@@ -74,6 +75,21 @@ public sealed record TaskConfig
 
     /// <summary>多客户端任务租约开关。</summary>
     public bool Lease { get; init; }
+
+    /// <summary>
+    /// 是否加入常驻自动同步（#40）。
+    ///
+    /// ★ <c>bool?</c> 三态：<c>null</c> = 老任务（按开启处理），
+    /// <c>true</c>/<c>false</c> = 用户显式选择。与 <c>TaskDefinition.AutoSync</c> 语义完全一致。
+    /// </summary>
+    public bool? AutoSync { get; init; }
+
+    /// <summary>
+    /// 自动同步的**生效值**（<c>AutoSync ?? true</c>）。
+    /// 配置页的勾选框读这个，而不是读可能为 <c>null</c> 的原始字段。
+    /// </summary>
+    [JsonIgnore]
+    public bool AutoSyncEffective => AutoSync ?? true;
 
     /// <summary>排除规则（原始写法，按写入顺序）。</summary>
     public IReadOnlyList<string> Exclude { get; init; } = [];

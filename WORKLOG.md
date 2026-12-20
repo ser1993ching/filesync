@@ -4385,3 +4385,87 @@ CLI 默认开且**落盘仍是 null**、`--no-auto-sync` / `--auto-sync`、两�
 ### 119.7 剩余
 
 第 7 步（UI 勾选 + 新建向导默认勾）、第 9 步（状态可见性）、第 10 步（升级提示）、第 11 步（文档）。
+
+## 120. #40 第 7/9/10 步：UI 勾选 + 状态可见 + 首次升级提示（2026-12-20）
+
+### 120.1 第 7 步：UI 勾选 + 新建向导默认勾
+
+- `TaskConfig`（IPC DTO）加 `bool? AutoSync` + `[JsonIgnore] AutoSyncEffective`；
+  `TaskConfigService` 的 `ToConfig` / `Save` / `SameConfig` 三处同步映射；
+- `UiConfigView`：字段表加一项「自动同步」（`UiConfigFieldKind.Bool`），
+  `MainFieldCountValue` 23 → 24；按 Enter 切换时读写 **生效值**
+  （`!_draft.AutoSyncEffective`）——直接取反 `_draft.AutoSync` 会在 null 上翻车；
+- `UiNewTaskView.TryBuildConfig`：**不写** `AutoSync`（保持 null = 生效值 true），
+  留住「用户从未选择」这个信息，与升级前老任务语义一致；
+  对话框提示语加一句「创建后会自动同步（可在配置页关闭）」。
+
+### 120.2 第 9 步：状态可见
+
+`TaskSummary` 加三个字段：`AutoSyncEnabled`（配置说开没开）、
+`AutoSyncState`（`running` / `stopped` / `over-limit`）、
+`AutoSyncReason`（为什么没跑）、`AutoSyncWaitingSinceUtc`（端点不可达的开始时间）。
+
+**为什么要「等待端点恢复（已等多久）」这个数据**：退避后的模式很安静，
+安静到用户可能忘了这个任务已经几小时没同步。只说「在跑」在端点掉了的时候是误导。
+
+- `SessionHost.OverlayAutoSync` 把循环管理器的状态叠到列表页与单任务查询上；
+- UI 任务详情加一行「自动同步：开（正在运行）/ 开但**已停** —— 原因 / 开但**未启用** —— 原因 /
+  开（等待端点恢复，已等 2 小时）」；
+- **长期不可达提醒**：管理器加一个 1 分钟粒度的监视器，
+  端点不可达超过 **30 分钟**就提醒一次（每次掉线只提醒一次，否则每分钟一条 = 新刷屏）。
+  ★ 靠轮次回调发现不了「等了很久」——不可达时 `MonitorLoop` 会退避，那期间不再跑轮次。
+
+### 120.3 第 10 步：首次升级提示
+
+`AutoSyncUpgradeNotice`（`src/FileSync.Host/Monitoring/`）：
+
+- **只提示一次**（标记文件 `<dataRoot>/autosync-upgrade-notice.json`，原子写）；
+- **只托盘气泡，不弹系统窗**（系统窗抢焦点、阻断操作）；
+- **只在「真的有老任务」时提示**（`AutoSync == null` 的任务才算老任务）；
+- 没有托盘（非交互式会话）就静默跳过；
+- 判定为要提示时**先写标记再提示**：宁可漏提示一次，也不要反复弹；
+- 标记文件用**纯文本**而不是 JSON —— 本项目要过 NativeAOT，
+  JSON 必须走源生成上下文（IL2026/IL3050 直接编译错）。
+
+托盘侧新增 `TrayIcon.ShowBalloon`（`NIF_INFO` + `NimModify`）与
+`BackgroundShell.ShowBalloon` 转发。
+
+### 120.4 真机端到端验证
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| `task add --no-auto-sync` | 不起循环，B 侧为空 | ✅「没有需要自动同步的任务」，B 侧空 |
+| `autoSync: true` | 起循环并同步 | ✅「已启用 1 个任务的常驻循环」，B 侧有 `seed.txt`，**进程数 1** |
+| **删掉 `autoSync` 字段**（老任务） | **仍起循环** | ✅「已启用 1 个任务的常驻循环」 |
+
+第三条是决策 #2 的核心验证：**若 `AutoSync` 写成 `bool`，老任务这里会是 0 个循环**。
+
+### 120.5 测试
+
+新增 `AutoSyncUpgradeNoticeTests`（6 项）、`AutoSyncIpcTests`（4 项）；
+`UiConfigViewTests` 补 2 项（老任务显示「是」、切换后变显式否；新建默认开），
+`UiConfigViewTests` 的字段数断言 23 → 24。
+
+### 120.6 踩坑：测试让 32 个任务共用一对目录 → 互相踩
+
+第一版 `TaskSyncLoopManagerTests` 让 33 个任务指向**同一对**目录，
+于是 32 个循环并发做端点能力探测（探测会在 root 里建了再删文件）→
+互相踩，报 `UnauthorizedAccessException`，还拖垮了另一个 FSW 监控用例（超时 62 秒）。
+
+**修法**：让任务的 root 指向**不存在的目录** —— 端点立刻不可达 = 循环快速失败收工，
+既不碰磁盘也不抢别的用例的资源（用例耗时从数秒降到 209 ms）。
+
+> `AutoSyncIpcTests` 例外：那里的 root 必须是**真实目录** ——
+> 任务配置校验要求同步目录存在，否则直接拒绝保存。每个用例一套自己的目录，
+> 每例只有 1 个任务，不会互相踩。
+
+### 120.7 门禁
+
+- build 12 项目 0 错误 0 警告；
+- test **1796 通过 / 32 跳过 / 0 失败**（1828 总）；
+- `dotnet format --verify-no-changes` 干净。
+
+### 120.8 剩余
+
+第 11 步（文档：`docs/使用手册.md` 补 `auto-sync`、`docs/已知限制.md` 更新「常驻形态」）。
+`docs/` 是只读规范文档，需要走流程授权。

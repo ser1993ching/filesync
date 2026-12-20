@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using FileSync.Abstractions.Ipc;
+using FileSync.Host.Monitoring;
 
 namespace FileSync.Host.Ipc;
 
@@ -561,7 +562,7 @@ public sealed class SessionHost
         {
             var page = await _query.QueryAsync(request.Offset, request.Limit, ct).ConfigureAwait(false);
 
-            return new ListTasksResponse { Page = page };
+            return new ListTasksResponse { Page = OverlayAutoSync(page) };
         }
         catch (TaskQueryException ex)
         {
@@ -577,6 +578,60 @@ public sealed class SessionHost
             // 兜底：IPC 端口上绝不能因为一次读盘失败就断连接。
             return new ListTasksResponse { Ok = false, Error = $"查询任务列表失败：{ex.Message}" };
         }
+    }
+
+    /// <summary>
+    /// 把常驻循环的运行状态叠到任务摘要上（#40 第 9 步）。
+    ///
+    /// 配置说「应该跑」（<c>AutoSyncEnabled</c>），状态说「真的在跑 / 为什么没跑」。
+    /// 两者不一致时用户最需要看到原因 —— 所以停止/超上限必须带 <c>AutoSyncReason</c>。
+    /// </summary>
+    private PagedResult<TaskSummary> OverlayAutoSync(PagedResult<TaskSummary> page)
+    {
+        if (_autoSync is null || page.Items.Count == 0)
+        {
+            return page;
+        }
+
+        var states = _autoSync.Snapshot().ToDictionary(
+            status => status.TaskId,
+            StringComparer.OrdinalIgnoreCase);
+
+        return page with
+        {
+            Items = [.. page.Items.Select(item => OverlayAutoSync(item, states))],
+        };
+    }
+
+    private TaskSummary OverlayAutoSync(TaskSummary summary)
+    {
+        if (_autoSync is null)
+        {
+            return summary;
+        }
+
+        var states = _autoSync.Snapshot().ToDictionary(
+            status => status.TaskId,
+            StringComparer.OrdinalIgnoreCase);
+
+        return OverlayAutoSync(summary, states);
+    }
+
+    private static TaskSummary OverlayAutoSync(
+        TaskSummary summary,
+        Dictionary<string, AutoSyncLoopStatus> states)
+    {
+        if (!states.TryGetValue(summary.TaskId, out var status))
+        {
+            return summary;
+        }
+
+        return summary with
+        {
+            AutoSyncState = status.State,
+            AutoSyncReason = status.Reason,
+            AutoSyncWaitingSinceUtc = status.WaitingSinceUtc,
+        };
     }
 
     private async ValueTask<IpcResponse> GetTaskStatusAsync(GetTaskStatusRequest request, CancellationToken ct)
@@ -597,7 +652,7 @@ public sealed class SessionHost
 
             return found is null
                 ? new GetTaskStatusResponse { Ok = false, Error = $"任务不存在：{request.TaskId}" }
-                : new GetTaskStatusResponse { Task = found };
+                : new GetTaskStatusResponse { Task = OverlayAutoSync(found) };
         }
         catch (TaskQueryException ex)
         {

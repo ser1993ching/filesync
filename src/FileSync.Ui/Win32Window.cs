@@ -2340,6 +2340,7 @@ internal sealed partial class Win32Window : IDisposable
             lines.Add(task.Name);
             lines.Add($"方向：{DirectionText(task.Direction)}");
             lines.Add($"状态：{StateText(task.State)}");
+            lines.Add(AutoSyncText(task));
             lines.Add($"冲突：{task.PendingConflicts}  恢复：{task.PendingRecoveryItems}");
             lines.Add(task.LastCompleteScanAtUtc is { } scan
                 ? $"上次扫描：{scan.ToLocalTime():yyyy-MM-dd HH:mm}"
@@ -4225,6 +4226,62 @@ internal sealed partial class Win32Window : IDisposable
     private static string DirectionText(SyncDirection direction) => UiTaskColumns.DirectionText(direction);
 
     private static string StateText(TaskRunState state) => UiTaskColumns.StateText(state);
+
+    /// <summary>
+    /// 任务详情里的「自动同步」一行。
+    ///
+    /// ★ 把「配置说开」与「状态说在跑」分开说：
+    /// 「已开但没在跑」比「关了」更需要解释（可能因上限未启用 / 连续失败已停）。
+    /// </summary>
+    /// <param name="task">任务摘要。</param>
+    /// <returns>一行人话。</returns>
+    private static string AutoSyncText(TaskSummary task)
+    {
+        if (!task.AutoSyncEnabled)
+        {
+            return "自动同步：关";
+        }
+
+        return task.AutoSyncState switch
+        {
+            "running" when task.AutoSyncWaitingSinceUtc is { } waiting =>
+                $"自动同步：开（等待端点恢复，已等 {FormatWaited(waiting)}）",
+            "running" => "自动同步：开（正在运行）",
+            "stopped" => $"自动同步：开但**已停** —— {task.AutoSyncReason ?? "原因未知"}",
+            "over-limit" => $"自动同步：开但**未启用** —— {task.AutoSyncReason ?? "超出循环数量上限"}",
+            _ => "自动同步：开",
+        };
+    }
+
+    /// <summary>把「已等多久」说成人话（分钟 / 小时 / 天）。</summary>
+    /// <param name="since">端点不可达的开始时间。</param>
+    /// <returns>例如「12 分钟」「2 小时」。</returns>
+    private static string FormatWaited(DateTimeOffset since)
+    {
+        var elapsed = DateTimeOffset.UtcNow - since;
+
+        if (elapsed < TimeSpan.Zero)
+        {
+            elapsed = TimeSpan.Zero;
+        }
+
+        if (elapsed.TotalMinutes < 1)
+        {
+            return "不到 1 分钟";
+        }
+
+        if (elapsed.TotalHours < 1)
+        {
+            return $"{elapsed.TotalMinutes.ToString("0", CultureInfo.InvariantCulture)} 分钟";
+        }
+
+        if (elapsed.TotalDays < 1)
+        {
+            return $"{elapsed.TotalHours.ToString("0", CultureInfo.InvariantCulture)} 小时";
+        }
+
+        return $"{elapsed.TotalDays.ToString("0", CultureInfo.InvariantCulture)} 天";
+    }
 
     private static int DetectDpi(IntPtr hwnd)
     {

@@ -312,6 +312,12 @@ public sealed class UiConfigView
                 _draft = _draft with { Lease = !_draft.Lease };
                 break;
 
+            case "autoSync":
+                // 勾选框读写的是**生效值**：老任务的 AutoSync 是 null（按开算），
+                // 直接取反 `_draft.AutoSync` 会变成 `!null` 编译不过/语义错。
+                _draft = _draft with { AutoSync = !_draft.AutoSyncEffective };
+                break;
+
             default:
                 return false;
         }
@@ -901,7 +907,7 @@ public sealed class UiConfigView
     }
 
     /// <summary>主字段数（不含排除规则）。</summary>
-    private const int MainFieldCountValue = 23;
+    private const int MainFieldCountValue = 24;
 
     private int MainFieldCount => MainFieldCountValue;
 
@@ -929,6 +935,7 @@ public sealed class UiConfigView
             new("recycleEntriesB", "B 侧回收区单轮条数", DisplayRecycleEntries(_recycleEntriesB), UiConfigFieldKind.Text),
             new("auditInterval", "审计间隔", _draft.AuditIntervalText ?? "（不启用）", UiConfigFieldKind.Text),
             new("auditMaxRuns", "审计最多轮数", string.IsNullOrEmpty(_auditMaxRunsText) ? "（默认 24）" : _auditMaxRunsText, UiConfigFieldKind.Text),
+            new("autoSync", "自动同步", _draft.AutoSyncEffective ? "是" : "否", UiConfigFieldKind.Bool),
             new("credentialA", "A 端凭据目标", _draft.CredentialTargetA ?? "（未设置）", UiConfigFieldKind.Text),
             new("credentialB", "B 端凭据目标", _draft.CredentialTargetB ?? "（未设置）", UiConfigFieldKind.Text),
             new("lease", "任务租约", _draft.Lease ? "是" : "否", UiConfigFieldKind.Bool),

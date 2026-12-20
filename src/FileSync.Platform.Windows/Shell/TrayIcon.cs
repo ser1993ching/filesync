@@ -131,6 +131,42 @@ public sealed class TrayIcon : IDisposable
         return _ready.IsSet && _window != IntPtr.Zero;
     }
 
+    /// <summary>
+    /// 弹一个托盘气泡通知。
+    ///
+    /// 不发系统弹窗（那个会抢焦点、阻断操作）；只往托盘图标上挂一条气泡。
+    /// </summary>
+    /// <param name="title">标题（超过 63 字截断）。</param>
+    /// <param name="text">正文（超过 255 字截断）。</param>
+    /// <returns>true = 系统接收了请求（不代表用户看见了）。</returns>
+    public bool ShowBalloon(string title, string text)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        var window = _window;
+
+        if (window == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var data = new ShellNative.NotifyIconData
+        {
+            Size = (uint)Marshal.SizeOf<ShellNative.NotifyIconData>(),
+            Window = window,
+            Id = 1,
+            Flags = ShellNative.NifInfo,
+            InfoTitle = title.Length > 63 ? title[..63] : title,
+            Info = text.Length > 255 ? text[..255] : text,
+            InfoFlags = ShellNative.NiifInfo,
+        };
+
+        return ShellNative.ShellNotifyIcon(ShellNative.NimModify, ref data);
+    }
+
     /// <summary>移除图标并结束消息循环。</summary>
     public void Dispose()
     {

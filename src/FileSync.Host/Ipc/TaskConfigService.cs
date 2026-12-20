@@ -161,6 +161,7 @@ public sealed class TaskConfigService
             CredentialTargetA = credentialA,
             CredentialTargetB = credentialB,
             Lease = config.Lease,
+            AutoSync = config.AutoSync,
             Exclude = [.. excludes],
         };
 
@@ -241,6 +242,7 @@ public sealed class TaskConfigService
             CredentialTargetA = definition.CredentialTargetA,
             CredentialTargetB = definition.CredentialTargetB,
             Lease = definition.Lease,
+            AutoSync = definition.AutoSync,
             Exclude = definition.Exclude,
         };
     }
@@ -306,5 +308,6 @@ public sealed class TaskConfigService
         && string.Equals(left.CredentialTargetA, right.CredentialTargetA, StringComparison.Ordinal)
         && string.Equals(left.CredentialTargetB, right.CredentialTargetB, StringComparison.Ordinal)
         && left.Lease == right.Lease
+        && left.AutoSync == right.AutoSync
         && left.Exclude.SequenceEqual(right.Exclude, StringComparer.Ordinal);
 }

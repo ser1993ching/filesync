@@ -59,6 +59,31 @@ public sealed record TaskSummary
     public DateTimeOffset? LeaseExpiresAtUtc { get; init; }
 
     /// <summary>
+    /// 任务配置里自动同步是否开着（<c>AutoSync ?? true</c>，老任务缺省为开）。
+    /// </summary>
+    public bool AutoSyncEnabled { get; init; }
+
+    /// <summary>
+    /// 自动同步循环的运行状态：<c>running</c> / <c>stopped</c> / <c>over-limit</c>；
+    /// 未启用或本 Host 没装配循环管理器为 null。
+    ///
+    /// 跟 <see cref="AutoSyncEnabled"/> 分开的理由：配置说「应该跑」，
+    /// 状态说「真的在跑 / 为什么没跑」。两者不一致时用户最需要看到原因。
+    /// </summary>
+    public string? AutoSyncState { get; init; }
+
+    /// <summary>自动同步没在跑的原因（状态为 stopped / over-limit 时）。</summary>
+    public string? AutoSyncReason { get; init; }
+
+    /// <summary>
+    /// 端点不可达的开始时间（null = 端点正常）。
+    ///
+    /// 有它才能说「等待端点恢复（已等 2 小时）」——
+    /// 退避后的模式很安静，安静到用户可能忘了这个任务已经几小时没同步。
+    /// </summary>
+    public DateTimeOffset? AutoSyncWaitingSinceUtc { get; init; }
+
+    /// <summary>
     /// 本任务当前生效的变化提示源类别（如 <c>fsw</c> / <c>smb-cn</c>）；无源为 null。
     ///
     /// 这是**能力上报**，不是保证：源存在只意味着「能早一点知道变了」，

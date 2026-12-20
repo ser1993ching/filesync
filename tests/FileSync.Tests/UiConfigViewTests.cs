@@ -44,7 +44,7 @@ public sealed class UiConfigViewTests
         Assert.Equal("t1", view.TaskId);
         Assert.False(view.IsNew);
         Assert.False(view.Dirty);
-        Assert.Equal(23 + 2, view.Fields.Count);
+        Assert.Equal(24 + 2, view.Fields.Count);
         Assert.Equal("任务一", view.SelectedField!.Value);
         Assert.Contains("*.tmp", view.Fields.Select(f => f.Value));
         Assert.Contains("build/", view.Fields.Select(f => f.Value));
@@ -255,6 +255,38 @@ public sealed class UiConfigViewTests
 
         Assert.False(view.TryBuildConfig(out _, out var error));
         Assert.Contains("并发", error!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 自动同步字段_老任务缺省显示为是_切换后变显式否()
+    {
+        var view = new UiConfigView();
+        view.OpenExisting(SampleConfig()); // AutoSync = null（老任务）
+
+        var field = view.Fields.Single(f => f.Key == "autoSync");
+
+        Assert.Equal("是", field.Value);
+
+        view.Select(20); // autoSync
+
+        Assert.Equal("autoSync", view.SelectedField!.Key);
+        Assert.True(view.CycleSelected());
+        Assert.False(view.Draft.AutoSync);
+        Assert.True(view.Dirty);
+
+        // 再切回去：变成**显式 true**，不是回到 null（勾选框只能写两态）。
+        Assert.True(view.CycleSelected());
+        Assert.True(view.Draft.AutoSync);
+    }
+
+    [Fact]
+    public void 新建任务时自动同步默认开启()
+    {
+        var view = new UiConfigView();
+
+        view.OpenNew();
+
+        Assert.True(view.Draft.AutoSyncEffective);
     }
 
     [Fact]

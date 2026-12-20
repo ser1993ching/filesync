@@ -14,25 +14,28 @@ namespace FileSync.Tests;
 /// 的任务不启循环，但必须能在 <c>Snapshot</c> 里看到「因上限未启用」——不得静默截断；</item>
 /// <item>实时生效：<c>ApplyAsync</c> 关掉后循环停掉、打开后循环起来、删除配置后不剩孤儿。</item>
 /// </list>
+///
+/// ### 为什么这些任务的 root 指向**不存在的目录**
+///
+/// 循环起来后会做端点能力探测，而探测**会在 root 里建了再删文件**
+/// （<c>EndpointCapabilityProbe</c>）。若多个任务共用同一对目录，
+/// 它们的探测会互相踩（实测报 <c>UnauthorizedAccessException</c>），
+/// 还会拖慢整轮测试（几十个循环同时跑）。
+/// 指向不存在的目录 = 端点立刻不可达 = 循环快速失败收工，
+/// 既不碰磁盘也不会与别的用例抢资源。
 /// </summary>
 [Trait("Category", "UnitTests")]
 public sealed class TaskSyncLoopManagerTests : IDisposable
 {
     private readonly string _root;
     private readonly string _dataRoot;
-    private readonly string _rootA;
-    private readonly string _rootB;
 
     public TaskSyncLoopManagerTests()
     {
         _root = Path.Combine(Path.GetTempPath(), "filesync-loopmgr-" + Guid.NewGuid().ToString("N")[..12]);
         _dataRoot = Path.Combine(_root, "data");
-        _rootA = Path.Combine(_root, "a");
-        _rootB = Path.Combine(_root, "b");
 
         Directory.CreateDirectory(_dataRoot);
-        Directory.CreateDirectory(_rootA);
-        Directory.CreateDirectory(_rootB);
     }
 
     public void Dispose()
@@ -188,8 +191,11 @@ public sealed class TaskSyncLoopManagerTests : IDisposable
         {
             TaskId = taskId,
             Name = taskId,
-            RootA = _rootA,
-            RootB = _rootB,
+
+            // 指向不存在的目录：端点立刻不可达，循环快速失败收工，
+            // 不碰磁盘也不抢别的用例的资源（见类注释）。
+            RootA = Path.Combine(_root, "missing", taskId, "a"),
+            RootB = Path.Combine(_root, "missing", taskId, "b"),
             AutoSync = autoSync,
         });
     }

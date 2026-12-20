@@ -13,11 +13,19 @@ namespace FileSync.Host.Monitoring;
 /// <param name="State">状态：running / stopped / over-limit。</param>
 /// <param name="Reason">停止原因（没停时为 null）。</param>
 /// <param name="ConsecutiveFailures">连续非端点类失败次数。</param>
+/// <param name="WaitingSinceUtc">
+/// 端点不可达的开始时间（null = 端点正常）。
+///
+/// ★ 这一项是「等待端点恢复（已等多久）」的数据源：
+/// 退避后的模式很安静，安静到用户可能忘了这个任务已经几小时没同步。
+/// 没有它就只能说「在跑」——而「在跑」在端点掉了的时候是误导。
+/// </param>
 public sealed record AutoSyncLoopStatus(
     string TaskId,
     string State,
     string? Reason,
-    int ConsecutiveFailures);
+    int ConsecutiveFailures,
+    DateTimeOffset? WaitingSinceUtc = null);
 
 /// <summary>
 /// 常驻形态的**多任务**自动同步循环管理器（#40 方案 A 第 4 步）。
@@ -65,6 +73,17 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
     /// <summary>重试退避的上限。</summary>
     private static readonly TimeSpan RetryMaxDelay = TimeSpan.FromMinutes(1);
 
+    /// <summary>
+    /// 端点不可达持续多久才提醒一次。
+    ///
+    /// 退避后的模式很安静 —— 安静到用户可能忘了这个任务已经几小时没同步。
+    /// 30 分钟是个折衷：短于它多半是 NAS 重启（等一等就好），长于它用户就该知道了。
+    /// </summary>
+    public static readonly TimeSpan LongOutageNoticeDelay = TimeSpan.FromMinutes(30);
+
+    /// <summary>检查「长期不可达」的时间粒度。</summary>
+    private static readonly TimeSpan OutageCheckInterval = TimeSpan.FromMinutes(1);
+
     private readonly string _dataRoot;
     private readonly TaskStore _store;
     private readonly TaskSerialGate _gate;
@@ -75,6 +94,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _overLimit = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
     private bool _disposed;
+    private Task? _outageWatcher;
+    private readonly CancellationTokenSource _shutdown = new();
 
     /// <summary>构造管理器。</summary>
     /// <param name="dataRoot">全局数据根目录。</param>
@@ -106,6 +127,7 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
             return (0, 0);
         }
 
+        EnsureOutageWatcher(ct);
         IReadOnlyList<TaskDefinition> tasks;
 
         try
@@ -320,7 +342,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
                 handle.TaskId,
                 handle.State,
                 handle.Reason,
-                handle.ConsecutiveFailures));
+                handle.ConsecutiveFailures,
+                handle.WaitingSince));
         }
 
         foreach (var pair in _overLimit)
@@ -340,6 +363,31 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
         }
 
         _disposed = true;
+
+        // 停掉「长期不可达」监视器。
+        try
+        {
+            _shutdown.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 已经释放。
+        }
+
+        var watcher = _outageWatcher;
+        _outageWatcher = null;
+
+        if (watcher is not null)
+        {
+            try
+            {
+                await watcher.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常结束。
+            }
+        }
 
         List<LoopHandle> handles;
 
@@ -369,6 +417,76 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
         // Task.Run：**不阻塞调用方**。端点能力探测可能很慢（掉线的 NAS 会卡住），
         // 不能让 ipc serve 的启动被某一个任务拖住。
         handle.Start(handle => Task.Run(() => RunLoopAsync(handle, ct), CancellationToken.None));
+    }
+
+    /// <summary>
+    /// 启动「长期不可达」监视器。
+    ///
+    /// 为什么需要单独一个定时器：端点不可达时 <see cref="MonitorLoop"/> 会退避，
+    /// **那期间不再跑轮次**，所以 <c>RoundCompleted</c> 不会触发 ——
+    /// 靠轮次回调是发现不了「已经等了很久」的。
+    /// </summary>
+    private void EnsureOutageWatcher(CancellationToken ct)
+    {
+        if (_outageWatcher is not null)
+        {
+            return;
+        }
+
+        // 自己的关闭令牌 + 调用方的令牌：任一取消都停。
+        //
+        // ★ 不用 `using` 包这个 linked CTS：它要被后台任务用整个生命周期，
+        // 方法返回就释放的话，后台任务下一次读 `Token` 会抛 ObjectDisposedException。
+        // 它由后台任务自己在结束时释放。
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+        var token = linked.Token;
+
+        _outageWatcher = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    while (!token.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            await Task.Delay(OutageCheckInterval, token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+
+                        NotifyLongOutages();
+                    }
+                }
+                finally
+                {
+                    linked.Dispose();
+                }
+            },
+            CancellationToken.None);
+    }
+
+    /// <summary>把「已经等了很久」的任务报出来（每个任务每次掉线只报一次）。</summary>
+    private void NotifyLongOutages()
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        foreach (var pair in _loops)
+        {
+            var handle = pair.Value;
+
+            if (!handle.TryGetWaitingSince(now, LongOutageNoticeDelay, out var waitingSince))
+            {
+                continue;
+            }
+
+            _log?.Invoke(
+                $"[{handle.TaskId}] ⚠ 端点已不可达超过 {LongOutageNoticeDelay.TotalMinutes:0} 分钟"
+                + $"（自 {waitingSince.ToLocalTime():yyyy-MM-dd HH:mm} 起）。"
+                + "本任务在等端点恢复，**恢复后会自动做一次全量对账**。");
+        }
     }
 
     /// <summary>一条循环的完整生命周期（含端点暂时不可达时的重建重试）。</summary>
@@ -478,6 +596,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
         private int _consecutiveFailures;
         private string? _reason;
         private bool _stopped;
+        private DateTimeOffset? _waitingSince;
+        private bool _waitingNotified;
 
         public LoopHandle(string taskId) => TaskId = taskId;
 
@@ -498,9 +618,49 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
 
         public int ConsecutiveFailures => Volatile.Read(ref _consecutiveFailures);
 
+        /// <summary>端点不可达的开始时间（null = 端点正常）。</summary>
+        public DateTimeOffset? WaitingSince
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _waitingSince;
+                }
+            }
+        }
+
         public void Start(Action<LoopHandle> start)
         {
             _runner = Task.Run(() => start(this), CancellationToken.None);
+        }
+
+        /// <summary>
+        /// 端点不可达是否已经持续超过阈值，**且本次掉线还没提醒过**。
+        ///
+        /// 「每次掉线只提醒一次」很重要：否则每分钟一条日志变成新的刷屏。
+        /// </summary>
+        public bool TryGetWaitingSince(DateTimeOffset now, TimeSpan threshold, out DateTimeOffset waitingSince)
+        {
+            lock (_gate)
+            {
+                waitingSince = default;
+
+                if (_waitingSince is not { } since || _waitingNotified)
+                {
+                    return false;
+                }
+
+                if (now - since < threshold)
+                {
+                    return false;
+                }
+
+                _waitingNotified = true;
+                waitingSince = since;
+
+                return true;
+            }
         }
 
         /// <summary>每轮结束：数连续非端点类失败，到上限就取消自己这条循环。</summary>
@@ -508,6 +668,16 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
         {
             switch (evt.Result.Outcome)
             {
+                case MonitorRoundOutcome.EndpointUnavailable:
+                    // 端点不可达：不是失败，但要记住「从什么时候开始等的」，
+                    // 好在超过阈值时提醒一次。
+                    lock (_gate)
+                    {
+                        _waitingSince ??= DateTimeOffset.UtcNow;
+                    }
+
+                    break;
+
                 case MonitorRoundOutcome.Failed:
                 case MonitorRoundOutcome.RequiresManualIntervention:
                     {
@@ -530,9 +700,22 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
                         break;
                     }
 
-                // 成功、走神（租约在别人那里）、端点不可达：都不算失败。
-                default:
+                case MonitorRoundOutcome.HeldElsewhere:
+                    // 别的客户端（或手动同步）占着：不是失败，**也不代表端点恢复了** ——
+                    // 不能清掉等待标记，否则会反复重新计时。
                     Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    break;
+
+                default:
+                    // 成功：**恢复**了。清掉等待标记，下次再掉线重新计。
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+
+                    lock (_gate)
+                    {
+                        _waitingSince = null;
+                        _waitingNotified = false;
+                    }
+
                     break;
             }
         }

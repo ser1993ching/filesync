@@ -288,6 +288,7 @@ public sealed class TaskSummaryDescriber
             PendingRecoveryItems = 0,
             LeaseOwner = lease?.OwnerId,
             LeaseExpiresAtUtc = lease?.ExpiresAtUtc,
+            AutoSyncEnabled = definition.AutoSyncEffective,
             ChangeNotificationSource = null,
             ChangeNotificationReliable = false,
         };
