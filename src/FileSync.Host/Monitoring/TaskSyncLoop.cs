@@ -54,6 +54,7 @@ public sealed class TaskSyncLoop : IAsyncDisposable
     private readonly TimeSpan _pollInterval;
     private readonly int? _maxRounds;
     private readonly Action<string>? _log;
+    private readonly Action<MonitorRoundEvent>? _roundCompleted;
 
     private ChangeMonitor? _monitor;
     private Task? _monitorTask;
@@ -69,6 +70,11 @@ public sealed class TaskSyncLoop : IAsyncDisposable
     /// <param name="pollInterval">轮询脏标记的间隔。</param>
     /// <param name="maxRounds">最多跑几轮（null = 无限）。</param>
     /// <param name="log">日志回调（null = 不打日志）。</param>
+    /// <param name="roundCompleted">
+    /// 每轮结束回调（null = 不通知）。
+    /// 常驻管理器靠它数「连续非端点类失败」，到上限就停这条循环 ——
+    /// 端点不可达不算失败，不走它。
+    /// </param>
     public TaskSyncLoop(
         SyncTask task,
         TaskWorkspace workspace,
@@ -78,7 +84,8 @@ public sealed class TaskSyncLoop : IAsyncDisposable
         TimeSpan? interval = null,
         TimeSpan? pollInterval = null,
         int? maxRounds = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Action<MonitorRoundEvent>? roundCompleted = null)
     {
         ArgumentNullException.ThrowIfNull(task);
         ArgumentNullException.ThrowIfNull(workspace);
@@ -92,6 +99,7 @@ public sealed class TaskSyncLoop : IAsyncDisposable
         _pollInterval = pollInterval ?? TimeSpan.FromSeconds(1);
         _maxRounds = maxRounds;
         _log = log;
+        _roundCompleted = roundCompleted;
     }
 
     /// <summary>启动序列报告（<see cref="RunAsync"/> 之后才有值）。</summary>
@@ -199,6 +207,10 @@ public sealed class TaskSyncLoop : IAsyncDisposable
 
         loop.RoundCompleted = evt =>
         {
+            // 先通知外部（管理器的连续失败计数 / 停止判定），再打日志。
+            // 顺序有讲究：管理器可能这一轮就要取消循环。
+            _roundCompleted?.Invoke(evt);
+
             var reason = TriggerText(evt.Request.Trigger);
 
             if (evt.Result.Outcome == MonitorRoundOutcome.Success)

@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Text.Json.Nodes;
 using FileSync.Host.Commands;
+using FileSync.Host.Monitoring;
 using FileSync.Host.Shell;
 using FileSync.Platform.Windows.Shell;
 
@@ -24,7 +25,12 @@ public static class IpcCommand
     /// <summary>
     /// <c>ipc</c> 的参数规格（公开出来是为了让门禁能钉住「哪些选项是合法的」）。
     /// </summary>
-    public static CommandSpec Spec { get; } = new("ipc", ["pipe"], ["tray"]);
+    /// <remarks>
+    /// <c>--no-auto-sync</c> 是**总开关**：默认开（产品决策），关掉后任何任务都不会进常驻同步循环。
+    /// 它是任务级 <c>autoSync</c> 的「且」关系 —— 两者都开才会跑。
+    /// 用它排障，或用在不想要后台轮次的场合。
+    /// </remarks>
+    public static CommandSpec Spec { get; } = new("ipc", ["pipe"], ["tray", "no-auto-sync"]);
 
     /// <summary>执行 <c>ipc serve</c>。</summary>
     public static async Task<int> RunAsync(CliContext context, string[] tokens, CancellationToken ct)
@@ -94,7 +100,20 @@ public static class IpcCommand
 
         // 运行管理（首次同步三段式）：预览 / 决策 / 执行都在 Host 侧跑，
         // UI 只发命令与读分页结果。
-        using var runs = new SyncRunManager(context.DataRoot);
+        //
+        // ★ 任务级串行门闩（待办 #39 / #40）：必须与自动同步循环管理器**共用同一个实例**，
+        // 共享了才能保证「手动立即同步」与「自动轮次」不会同时跑同一任务。
+        var serialGate = new TaskSerialGate();
+
+        using var runs = new SyncRunManager(context.DataRoot, serialGate);
+
+        // 常驻自动同步（#40 方案 A）：为每个启用了 autoSync 的任务各跑一条循环。
+        // 默认开；--no-auto-sync 可全局关掉。
+        var wantAutoSync = !parsed.Has("no-auto-sync");
+        await using var autoSync = new TaskSyncLoopManager(
+            context.DataRoot,
+            serialGate,
+            message => context.Error.WriteLine(message));
 
         // 中心服务（恢复中心 / 日志）：同样是 Host 侧的事，UI 只读分页结果。
         var centers = new TaskCenterService(context.DataRoot);
@@ -108,7 +127,15 @@ public static class IpcCommand
         // 任务配置服务（精简 UI 的配置读写）：写入走同一套 Host 校验。
         var configs = new TaskConfigService(context.DataRoot);
 
-        var host = new SessionHost(query, stopping.Cancel, runs, centers, settings, recycle, configs);
+        var host = new SessionHost(
+            query,
+            stopping.Cancel,
+            runs,
+            centers,
+            settings,
+            recycle,
+            configs,
+            autoSync);
 
         // ★ 先把管道真正建起来，**再**宣布就绪。
         //
@@ -168,6 +195,28 @@ public static class IpcCommand
             context.Error.WriteLine(shell is null
                 ? "托盘图标：不可用（当前环境没有可用的桌面会话），服务照常运行。"
                 : "托盘图标：已就绪（右键图标可「打开主窗口 / 退出后台服务」）。");
+        }
+
+        // 常驻自动同步：为启用了 autoSync 的任务各起一条循环（#40 方案 A）。
+        //
+        // **在「已就绪」之后**才起：否则任务一多端点探测就把启动拖慢，
+        // 外面读不到「已就绪」还以为 Host 没起来。
+        // 也**不等**每条循环跑起来 —— StartAll 只负责把 Task 派出去。
+        if (wantAutoSync)
+        {
+            var (started, overLimit) = autoSync.StartAll(stopping.Token);
+
+            context.Error.WriteLine(started + overLimit == 0
+                ? "自动同步：没有需要自动同步的任务（任务可用 --auto-sync / --no-auto-sync 控制）。"
+                : $"自动同步：已启用 {started} 个任务的常驻循环"
+                    + (overLimit > 0
+                        ? $"（另有 {overLimit} 个任务因超出上限 {TaskSyncLoopManager.MaxAutoSyncLoops} 未启用，可在 status 里查看）"
+                        : string.Empty)
+                    + "。退出用 Ctrl+C 或托盘菜单。");
+        }
+        else
+        {
+            context.Error.WriteLine("自动同步：已用 --no-auto-sync 全局关闭（手动同步不受影响）。");
         }
 
         try

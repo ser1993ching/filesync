@@ -1,0 +1,585 @@
+using System.Collections.Concurrent;
+using FileSync.Engine.Audit;
+using FileSync.Engine.Monitoring;
+using FileSync.Engine.Model;
+using FileSync.Engine.Sync;
+using FileSync.Host.Commands;
+using FileSync.Host.Ipc;
+
+namespace FileSync.Host.Monitoring;
+
+/// <summary>一条自动同步循环的运行状态（给 <c>status</c> / UI 看）。</summary>
+/// <param name="TaskId">任务 id。</param>
+/// <param name="State">状态：running / stopped / over-limit。</param>
+/// <param name="Reason">停止原因（没停时为 null）。</param>
+/// <param name="ConsecutiveFailures">连续非端点类失败次数。</param>
+public sealed record AutoSyncLoopStatus(
+    string TaskId,
+    string State,
+    string? Reason,
+    int ConsecutiveFailures);
+
+/// <summary>
+/// 常驻形态的**多任务**自动同步循环管理器（#40 方案 A 第 4 步）。
+///
+/// 为每个启用了自动同步（<c>AutoSyncEffective</c>）的任务各跑一条
+/// <see cref="TaskSyncLoop"/>。把 N 条循环放在**一个进程**里，是方案 A 的全部目的：
+/// 以前 5 个任务要 1 个 <c>ipc serve</c> + 5 个 <c>monitor</c> = 11 个进程 / 约 290 MB，
+/// 合并后是 1 个进程。
+///
+/// ### 三条硬要求
+///
+/// <list type="number">
+/// <item>
+/// <b>异常隔离</b>：一条任务的循环抛异常**不得拖垮整个 Host**。
+/// 每条循环自己 <c>try/catch</c>，只记状态与日志，其它任务照常跑。
+/// </item>
+/// <item>
+/// <b>不得静默截断</b>：超过 <see cref="MaxAutoSyncLoops"/> 的任务不启循环，
+/// 但必须在状态里显式报「因上限未启用」—— 用户以为全在自动同步、实际一半没跑，
+/// 比报错更坑。
+/// </item>
+/// <item>
+/// <b>端点不可达不算失败</b>：它是「等一等就会好」，走循环自带的指数退避；
+/// 连续失败计数只在非端点类失败时累加，到 <see cref="MaxConsecutiveFailures"/>
+/// 才停该任务，并把原因写进状态。
+/// </item>
+/// </list>
+///
+/// ### 与 <see cref="TaskSerialGate"/> 的关系
+///
+/// 管理器**不自己造门闩**，必须与 <see cref="SyncRunManager"/> 用同一个实例 ——
+/// 共享了才能保证「手动立即同步」与「自动轮次」不会同时跑同一任务（待办 #39）。
+/// </summary>
+public sealed class TaskSyncLoopManager : IAsyncDisposable
+{
+    /// <summary>同时最多跑多少条自动同步循环（超出的任务显式报「因上限未启用」）。</summary>
+    public const int MaxAutoSyncLoops = 32;
+
+    /// <summary>连续多少次非端点类失败后停掉该任务的循环。</summary>
+    public const int MaxConsecutiveFailures = 5;
+
+    /// <summary>端点暂时不可达时，重建端点失败的重试退避（初值）。</summary>
+    private static readonly TimeSpan RetryInitialDelay = TimeSpan.FromSeconds(5);
+
+    /// <summary>重试退避的上限。</summary>
+    private static readonly TimeSpan RetryMaxDelay = TimeSpan.FromMinutes(1);
+
+    private readonly string _dataRoot;
+    private readonly TaskStore _store;
+    private readonly TaskSerialGate _gate;
+    private readonly Action<string>? _log;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _applyGates =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, LoopHandle> _loops = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _overLimit = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _lock = new();
+    private bool _disposed;
+
+    /// <summary>构造管理器。</summary>
+    /// <param name="dataRoot">全局数据根目录。</param>
+    /// <param name="gate">任务级串行门闩（**与 SyncRunManager 共用同一个实例**）。</param>
+    /// <param name="log">日志回调（null = 不打日志）。</param>
+    public TaskSyncLoopManager(string dataRoot, TaskSerialGate gate, Action<string>? log = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(dataRoot);
+        ArgumentNullException.ThrowIfNull(gate);
+
+        _dataRoot = Path.GetFullPath(dataRoot);
+        _store = new TaskStore(_dataRoot);
+        _gate = gate;
+        _log = log;
+    }
+
+    /// <summary>
+    /// 为所有启用了自动同步的任务起循环。
+    ///
+    /// **不等**循环跑起来（端点能力探测可能很慢，不能让 <c>ipc serve</c> 的启动
+    /// 被一个掉线的 NAS 拖住）；每个循环在后台线程上自己装配端点。
+    /// </summary>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>实际起了多少条、有多少条因超上限没启。</returns>
+    public (int Started, int OverLimit) StartAll(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return (0, 0);
+        }
+
+        IReadOnlyList<TaskDefinition> tasks;
+
+        try
+        {
+            tasks = _store.Load();
+        }
+        catch (Exception ex) when (ex is TaskStoreException or IOException or UnauthorizedAccessException)
+        {
+            _log?.Invoke($"⚠ 读任务清单失败，自动同步未启动：{ex.Message}");
+            return (0, 0);
+        }
+
+        var started = 0;
+        var overLimit = 0;
+
+        lock (_lock)
+        {
+            foreach (var definition in tasks)
+            {
+                if (!definition.AutoSyncEffective)
+                {
+                    continue;
+                }
+
+                if (_loops.Count >= MaxAutoSyncLoops)
+                {
+                    _overLimit[definition.TaskId] = $"自动同步循环已达上限（{MaxAutoSyncLoops} 条），本任务未启用。";
+                    overLimit++;
+                    continue;
+                }
+
+                StartLocked(definition.TaskId, ct);
+                started++;
+            }
+        }
+
+        return (started, overLimit);
+    }
+
+    /// <summary>
+    /// 配置已保存：异步生效（不阻塞调用方）。
+    ///
+    /// 给 IPC 的 <c>SaveTaskConfig</c> 用 —— 那个处理器是同步的，而
+    /// <see cref="ApplyAsync"/> 要等旧循环停干凈（可能等到当前轮跑完），
+    /// 不能把应答阻塞在那里。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    public void RequestApply(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await ApplyAsync(taskId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 生效失败不能把进程弄死：只记日志（任务本来也跑不起来，下一轮 status 能看到）。
+                _log?.Invoke($"⚠ 自动同步配置生效失败（{taskId}）：{Describe(ex)}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// 实时生效：某个任务的配置变了之后调用（#40 产品决策第 3 条）。
+    ///
+    /// 规则很简单——**先停旧的，再按新配置决定要不要起**：
+    /// 只改了个名字也重启一条循环，代价可忽略；换来的是「不用判断哪些字段会影响循环」
+    /// （漏判断一个字段就会让配置改了不生效，那才是真坑）。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    /// <param name="ct">取消令牌。</param>
+    public async Task ApplyAsync(string taskId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        // 同一个任务的 Apply 必须串行：连点两次保存不得把循环起成两条。
+        var applyGate = _applyGates.GetOrAdd(taskId, static _ => new SemaphoreSlim(1, 1));
+
+        await applyGate.WaitAsync(ct).ConfigureAwait(false);
+
+        try
+        {
+            await ApplyCoreAsync(taskId, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            applyGate.Release();
+        }
+    }
+
+    private async Task ApplyCoreAsync(string taskId, CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        await StopLoopAsync(taskId).ConfigureAwait(false);
+
+        TaskDefinition? definition;
+
+        try
+        {
+            definition = _store.Find(taskId);
+        }
+        catch (Exception ex) when (ex is TaskStoreException or IOException or UnauthorizedAccessException)
+        {
+            _log?.Invoke($"⚠ 读任务配置失败（{taskId}）：{ex.Message}");
+            return;
+        }
+
+        if (definition is null || !definition.AutoSyncEffective)
+        {
+            _overLimit.TryRemove(taskId, out _);
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _overLimit.TryRemove(taskId, out _);
+
+            if (_loops.Count >= MaxAutoSyncLoops && !_loops.ContainsKey(taskId))
+            {
+                _overLimit[taskId] = $"自动同步循环已达上限（{MaxAutoSyncLoops} 条），本任务未启用。";
+                return;
+            }
+
+            StartLocked(taskId, ct);
+        }
+    }
+
+    /// <summary>任务被删除：异步停掉它的循环（不阻塞调用方）。</summary>
+    /// <param name="taskId">任务 id。</param>
+    public void RequestStop(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        _overLimit.TryRemove(taskId, out _);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await StopLoopAsync(taskId).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"⚠ 停止自动同步循环失败（{taskId}）：{Describe(ex)}");
+            }
+        });
+    }
+
+    /// <summary>停掉某个任务的循环（任务被删除 / 自动同步被关时）。</summary>
+    /// <param name="taskId">任务 id。</param>
+    public async Task StopLoopAsync(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        LoopHandle? handle;
+
+        lock (_lock)
+        {
+            if (!_loops.TryRemove(taskId, out handle))
+            {
+                return;
+            }
+        }
+
+        handle.MarkStopped("已停止");
+
+        await handle.StopAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 状态快照（给 <c>status --json</c> / UI 看）。
+    ///
+    /// 只读，不改任何状态。
+    /// </summary>
+    /// <returns>每条循环一条状态。</returns>
+    public IReadOnlyList<AutoSyncLoopStatus> Snapshot()
+    {
+        var list = new List<AutoSyncLoopStatus>();
+
+        foreach (var pair in _loops)
+        {
+            var handle = pair.Value;
+
+            list.Add(new AutoSyncLoopStatus(
+                handle.TaskId,
+                handle.State,
+                handle.Reason,
+                handle.ConsecutiveFailures));
+        }
+
+        foreach (var pair in _overLimit)
+        {
+            list.Add(new AutoSyncLoopStatus(pair.Key, "over-limit", pair.Value, 0));
+        }
+
+        return list;
+    }
+
+    /// <summary>停掉所有循环并等待它们收尾。</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+
+        List<LoopHandle> handles;
+
+        lock (_lock)
+        {
+            handles = [.. _loops.Values];
+            _loops.Clear();
+            _overLimit.Clear();
+        }
+
+        foreach (var handle in handles)
+        {
+            handle.MarkStopped("Host 正在退出");
+        }
+
+        await Task.WhenAll(handles.Select(handle => handle.StopAsync())).ConfigureAwait(false);
+    }
+
+    // ------------------------------------------------------------ 内部
+
+    private void StartLocked(string taskId, CancellationToken ct)
+    {
+        var handle = new LoopHandle(taskId);
+
+        _loops[taskId] = handle;
+
+        // Task.Run：**不阻塞调用方**。端点能力探测可能很慢（掉线的 NAS 会卡住），
+        // 不能让 ipc serve 的启动被某一个任务拖住。
+        handle.Start(handle => Task.Run(() => RunLoopAsync(handle, ct), CancellationToken.None));
+    }
+
+    /// <summary>一条循环的完整生命周期（含端点暂时不可达时的重建重试）。</summary>
+    private async Task RunLoopAsync(LoopHandle handle, CancellationToken ct)
+    {
+        var delay = RetryInitialDelay;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var definition = TaskLoader.LoadOrThrow(_store, handle.TaskId);
+
+                if (!definition.AutoSyncEffective)
+                {
+                    handle.MarkStopped("自动同步已关闭");
+                    return;
+                }
+
+                var stateRoot = Path.Combine(_dataRoot, "tasks", definition.TaskId);
+                var task = TaskLoader.BuildOrThrow(definition, stateRoot);
+
+                var lease = LeaseOptions.Resolve(stateRoot, definition, task, out var leaseError);
+
+                if (leaseError is not null)
+                {
+                    handle.MarkStopped(leaseError);
+                    return;
+                }
+
+                using var workspace = TaskWorkspace.Create(stateRoot, task);
+
+                await workspace.InitializeAsync(ct).ConfigureAwait(false);
+
+                AuditOptions.Resolve(definition, null, null, out var audit, out _, out _);
+
+                var interval = definition.AutoSyncIntervalTicks is { } ticks
+                    ? TimeSpan.FromTicks(ticks)
+                    : TimeSpan.FromMinutes(15);
+
+                await using var loop = new TaskSyncLoop(
+                    task,
+                    workspace,
+                    audit: audit,
+                    lease: lease,
+                    gate: _gate,
+                    interval: interval,
+                    log: message => _log?.Invoke($"[{handle.TaskId}] {message}"),
+                    roundCompleted: evt => handle.OnRound(evt));
+
+                var report = await loop.RunAsync(ct).ConfigureAwait(false);
+
+                if (report is null)
+                {
+                    // 启动恢复未收敛 —— 需要人拍板，继续跑没有意义。
+                    handle.MarkStopped("启动恢复未收敛（需要人工处理）。");
+                }
+
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex) when (IsAvailabilityLoss(ex))
+            {
+                // 端点暂时不可达：**不算失败**，退避后重建端点再试。
+                _log?.Invoke($"[{handle.TaskId}] 端点暂时不可达，{delay.TotalSeconds:0.#} 秒后重试：{Describe(ex)}");
+
+                try
+                {
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, RetryMaxDelay.Ticks));
+            }
+            catch (Exception ex)
+            {
+                // 其它异常（配置非法 / 端点能力不成立 / 未知）：停这条循环，
+                // **不影响其它任务**（每条循环在自己的 Task 里）。
+                handle.MarkStopped(Describe(ex));
+                _log?.Invoke($"[{handle.TaskId}] 自动同步已停：{Describe(ex)}");
+
+                return;
+            }
+        }
+    }
+
+    private static bool IsAvailabilityLoss(Exception ex) =>
+        ex is FileSync.Abstractions.Endpoints.EndpointException { IsAvailabilityLoss: true };
+
+    private static string Describe(Exception ex) =>
+        ex is FileSync.Abstractions.Endpoints.EndpointException endpointException
+            ? $"{endpointException.Message}（{endpointException.Kind}）"
+            : ex.Message;
+
+    /// <summary>一条循环的句柄（状态 + 取消源 + 运行中的任务）。</summary>
+    private sealed class LoopHandle
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private readonly object _gate = new();
+        private Task? _runner;
+        private int _consecutiveFailures;
+        private string? _reason;
+        private bool _stopped;
+
+        public LoopHandle(string taskId) => TaskId = taskId;
+
+        public string TaskId { get; }
+
+        public string State => _stopped ? "stopped" : "running";
+
+        public string? Reason
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _reason;
+                }
+            }
+        }
+
+        public int ConsecutiveFailures => Volatile.Read(ref _consecutiveFailures);
+
+        public void Start(Action<LoopHandle> start)
+        {
+            _runner = Task.Run(() => start(this), CancellationToken.None);
+        }
+
+        /// <summary>每轮结束：数连续非端点类失败，到上限就取消自己这条循环。</summary>
+        public void OnRound(MonitorRoundEvent evt)
+        {
+            switch (evt.Result.Outcome)
+            {
+                case MonitorRoundOutcome.Failed:
+                case MonitorRoundOutcome.RequiresManualIntervention:
+                    {
+                        var streak = Interlocked.Increment(ref _consecutiveFailures);
+
+                        if (streak >= MaxConsecutiveFailures)
+                        {
+                            MarkStopped($"连续 {streak} 次失败，自动同步已停：{evt.Result.Error}");
+
+                            try
+                            {
+                                _cts.Cancel();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                // 已经停掉了，忽略。
+                            }
+                        }
+
+                        break;
+                    }
+
+                // 成功、走神（租约在别人那里）、端点不可达：都不算失败。
+                default:
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    break;
+            }
+        }
+
+        public void MarkStopped(string reason)
+        {
+            lock (_gate)
+            {
+                if (_stopped)
+                {
+                    return;
+                }
+
+                _stopped = true;
+                _reason = reason;
+            }
+        }
+
+        /// <summary>取消并等这条循环收尾。</summary>
+        public async Task StopAsync()
+        {
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 已经释放。
+            }
+
+            var runner = _runner;
+
+            if (runner is not null)
+            {
+                try
+                {
+                    await runner.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常结束。
+                }
+                catch (Exception)
+                {
+                    // 循环自己已经记了状态，这里不再抛。
+                }
+            }
+        }
+    }
+}

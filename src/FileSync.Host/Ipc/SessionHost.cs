@@ -65,6 +65,8 @@ public sealed class SessionHost
 
     private readonly Action? _onShutdownRequested;
 
+    private readonly Monitoring.TaskSyncLoopManager? _autoSync;
+
     /// <summary>
     /// 构造服务端。
     /// </summary>
@@ -89,6 +91,10 @@ public sealed class SessionHost
     /// <param name="configs">
     /// 任务配置服务（精简 UI 的配置读写用）。为 null 时相关命令一律回「不支持」。
     /// </param>
+    /// <param name="autoSync">
+    /// 常驻自动同步循环管理器（#40）。为 null 时配置改了不会实时生效、
+    /// 删除任务也不会停循环 —— 单测不需要它时可以不给。
+    /// </param>
     public SessionHost(
         PagedTaskQuery query,
         Action? onShutdownRequested = null,
@@ -96,7 +102,8 @@ public sealed class SessionHost
         TaskCenterService? centers = null,
         TaskSettingsService? settings = null,
         RecycleCenterService? recycle = null,
-        TaskConfigService? configs = null)
+        TaskConfigService? configs = null,
+        Monitoring.TaskSyncLoopManager? autoSync = null)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -107,6 +114,7 @@ public sealed class SessionHost
         _settings = settings;
         _recycle = recycle;
         _configs = configs;
+        _autoSync = autoSync;
     }
 
     /// <summary>
@@ -1024,6 +1032,14 @@ public sealed class SessionHost
         {
             var saved = _configs.Save(request.Config, out var created);
 
+            // ★ 实时生效（#40 产品决策第 3 条）：不重启 Host，改了勾就该管用。
+            // fire-and-forget：ApplyAsync 要等旧循环停干净（可能等到当前轮跑完），
+            // 不能把 IPC 应答阻塞在那里。
+            if (saved.TaskId is { Length: > 0 } changedTaskId)
+            {
+                _autoSync?.RequestApply(changedTaskId);
+            }
+
             return new SaveTaskConfigResponse { Config = saved, Created = created };
         }
         catch (Exception ex) when (ex is TaskConfigurationException or TaskStoreException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
@@ -1043,6 +1059,12 @@ public sealed class SessionHost
         try
         {
             var message = _configs.Delete(request.TaskId);
+
+            // 删了任务就要把它的自动同步循环停掉 —— 否则会对着一个不存在的任务跑循环。
+            if (request.TaskId is { Length: > 0 } deletedTaskId)
+            {
+                _autoSync?.RequestStop(deletedTaskId);
+            }
 
             return new DeleteTaskResponse { TaskId = request.TaskId, Message = message };
         }

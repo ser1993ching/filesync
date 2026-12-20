@@ -4304,3 +4304,84 @@ CLI 默认开且**落盘仍是 null**、`--no-auto-sync` / `--auto-sync`、两�
 
 #40 第 3–11 步（抽 `TaskSyncLoop`、`TaskSyncLoopManager`、`ipc serve` 默认拉循环、
 实时生效、UI 勾选、状态可见性、升级提示、文档）。实验目录 `work-39/` 已清理。
+
+## 119. #40 第 3–6 步：TaskSyncLoop + 多任务管理器 + ipc serve 默认拉循环 + 实时生效（2026-12-20）
+
+### 119.1 第 3 步：抽出 `TaskSyncLoop`
+
+`src/FileSync.Host/Monitoring/TaskSyncLoop.cs` —— 把 `MonitorCommand` 里
+「单任务监控循环」的组装搬出来（`StartupSequence` / `AddSource` / `AddRemoteSource` /
+`ChangeMonitor` / `MonitorLoop` / `RunRoundAsync` 的错误分类 / `TriggerText`）。
+
+- 前台 `monitor --task-id X` 与常驻形态**走同一份循环代码**（排障形态若与常驻形态行为不一致，最坑）；
+- **不拥有** `TaskWorkspace`（调用方负责）；自己拥有 `ChangeMonitor`；
+- `DisposeAsync` 幂等（`Interlocked` 标志）且**不把 `Monitor` 置空**——调用方要读
+  `Monitor.Report`（提示条数），那是停掉之后才拿得全的；
+- **任务级串行接入点**：`RoundRunner` 里先 `_gate.TryAcquire(taskId)`，抢不到就整轮跳过
+  （`MonitorRoundOutcome.HeldElsewhere`），不排队 —— 这就是 #39 的解法。
+
+`MonitorCommand` 删掉 5 个不再使用的 using。
+
+### 119.2 第 4 步：`TaskSyncLoopManager`
+
+`src/FileSync.Host/Monitoring/TaskSyncLoopManager.cs`：
+
+| 常量 | 值 | 作用 |
+|---|---|---|
+| `MaxAutoSyncLoops` | **32** | 超出不启循环，但 `Snapshot` 里显式报「因上限未启用」 |
+| `MaxConsecutiveFailures` | **5** | 连续非端点类失败到这个数就停该任务 |
+
+- **异常隔离**：每条循环在自己的 `Task` 里，`try/catch` 只记状态与日志；
+- **端点不可达不算失败**：`EndpointException{IsAvailabilityLoss}` → 触建端点退避重试
+  （5s 起、×2、上限 1 分钟），**不计入连续失败**；
+- `StartAll` **不等**循环跑起来（端点能力探测可能很慢，掉线的 NAS 不能拖住启动）；
+- `ApplyAsync` 先停旧再按新配置决定起不起（不判断哪些字段影响循环 —— 漏判一个就是「改了不生效」）；
+- `RequestApply` / `RequestStop` 是异步入口（给同步的 IPC 处理器用，不阻塞应答）；
+  同一个任务的 Apply 用 per-task `SemaphoreSlim` 串行（连点两次保存不得起成两条）；
+- `DisposeAsync` 取消全部并等收尾。
+
+**关于优雅停**：停循环用取消令牌。中途被中断的轮次由下一轮启动恢复序列处理
+（`StartupSequence` 就是为这个存在的），与 `SyncRunManager.Dispose()` 的既有做法一致。
+原详案写的「等当前轮跑完再退」没有实现 —— `MonitorLoop` 没有「本轮跑完再停」的入口，
+为它改引擎 API 不值得。**这是对详案的一处偏离，记录在此。**
+
+### 119.3 第 5 步：`ipc serve` 默认拉循环
+
+`IpcCommand.cs`：
+
+- `Spec` 增 `--no-auto-sync`（**总开关**，默认开）—— 与任务级 `autoSync` 是「且」关系；
+- 建一个 `TaskSerialGate`，**同时**传给 `SyncRunManager` 与 `TaskSyncLoopManager`
+  （共享同一个实例才能保证手动与自动不并排跑）；
+- 就绪信封**之后**才 `StartAll`（任务一多、端点探测会把启动拖慢，外面读不到「已就绪」还以为没起来）；
+- 文本输出把「启用了几条循环 / 有几条因上限没启」说清楚；
+- `await using` 保证退出时停掉全部循环。
+
+`SessionHost` 增可选参数 `TaskSyncLoopManager? autoSync`：
+`SaveTaskConfig` 后 `RequestApply`（**实时生效**），`DeleteTask` 后 `RequestStop`。
+
+### 119.4 真机冒烟（单进程 / 2 个任务）
+
+| 项 | 结果 |
+|---|---|
+| 进程数 | **1**（以前 2 个任务 = 1 ipc + 4 monitor = 5 个） |
+| 内存 | **58.7 MB WS / 26.2 MB Private**、300 句柄、20 线程（以前 1 个任务就 98 MB / 3 进程） |
+| 启动对齐 | 两条循环各跑 `第 1 轮：3 项计划（启动对齐）`，B 侧文件到位 |
+| 变化触发 | 改 A 侧两个文件，6 秒内两侧 B 都更新 |
+| 日志前缀 | `[auto1-8fbe8e33] …`（多任务混在一个 stderr 里，必须带任务 id） |
+
+### 119.5 测试
+
+新增 `tests/FileSync.Tests/TaskSyncLoopManagerTests.cs`（7 项）：
+无任务返回 0、只为 `AutoSyncEffective` 的任务起循环（含 `null` 老任务）、
+**超上限显式报**（造 33 个任务 → 32 started + 1 over-limit，且 `Reason` 含上限数）、
+实时生效关→停 / 开→起、任务删除后不留孤儿、Dispose 停全部。
+
+### 119.6 门禁
+
+- build 12 项目 0 错误 0 警告；
+- test **1784 通过 / 32 跳过 / 0 失败**（1816 总，新增 7 项）；
+- `dotnet format --verify-no-changes` 干净。
+
+### 119.7 剩余
+
+第 7 步（UI 勾选 + 新建向导默认勾）、第 9 步（状态可见性）、第 10 步（升级提示）、第 11 步（文档）。
