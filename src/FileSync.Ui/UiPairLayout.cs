@@ -121,12 +121,10 @@ public readonly record struct UIFilePairLayout(
         // 中间传输带：紧凑时压到 32 像素，但仍必须放得下三个 ASCII 箭头字符。
         var transfer = compact ? 32 : Math.Max(TransferWidthPx, Scaled(TransferWidthPx, scale));
 
-        // 右侧「快捷键与操作说明」板块：宽窗口用期望宽度，紧凑模式折半。
-        // 必须给两列 + 传输带留位置（每列至少 MinColumnWidthPx），极小窗口直接让位（HelpWidth = 0）。
-        var preferredHelp = Math.Max(MinHelpWidthPx, Scaled(PreferredHelpWidthPx, scale));
-        var desiredHelp = compact ? Math.Max(MinHelpWidthPx / 2, preferredHelp / 2) : preferredHelp;
-        var maxHelp = Math.Max(0, width - ((MinColumnWidthPx * 2) + transfer));
-        var helpWidth = Math.Clamp(desiredHelp, 0, maxHelp);
+        // ★ 右侧「快捷键与操作说明」板块已整体下线（用户明确要求），所以这里**固定 0**。
+        //   保留常量与 <c>HelpLeft/HelpWidth</c> 字段是为了兼容既有调用方与测试的字段契约，
+        //   将来要召回侧栏时只需把下面这行改回真正计算。
+        const int helpWidth = 0;
 
         // ★ 两列等宽是「左右对齐」的前提。剩余宽度先给两列，剩余不足时才让传输带负起责任
         //   —— 但传输带已经是最小值了，所以最终还是得由列来吸收（每列至少 1 像素，绝不出现负宽）。

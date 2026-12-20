@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Runtime.InteropServices;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Tasks;
@@ -89,7 +89,15 @@ internal sealed partial class Win32Window : IDisposable
     private const uint DT_SINGLELINE = 0x0020;
     private const uint DT_END_ELLIPSIS = 0x8000;
 
-    /// <summary>路径式省略（<c>DrawTextW</c> 标志）：在目录分隔符处缩，末尾文件名尽量保住。</summary>
+    /// <summary>
+    /// 路径式省略（<c>DrawTextW</c> 标志）：在目录分隔符处省略。
+    ///
+    /// ★ 只从**末尾**往回丢路径段（<c>\\server\…\tail</c>）。用户要的是「中间截断」
+    /// （开头分段 + <c>…</c> + 末尾几个分段），而 Win32 的 <c>DT_*_ELLIPSIS</c> 全家都没有这种语义：
+    /// <c>DT_END_ELLIPSIS</c> 砍尾、<c>DT_PATH_ELLIPSIS</c> 砍头、<c>DT_WORD_ELLIPSIS</c> 按词砍尾。
+    /// 所以中间截断由 <see cref="UiTaskColumns.MiddleEllipsis"/> 在**算文字**时做，
+    /// 这里保留本常量只为标明可用性（目前目录列改走 <see cref="DT_END_ELLIPSIS"/> 兜底）。
+    /// </summary>
     private const uint DT_PATH_ELLIPSIS = 0x00004000;
 
     private const uint DT_NOPREFIX = 0x0800;
@@ -302,8 +310,7 @@ internal sealed partial class Win32Window : IDisposable
         _layout = UiLayout.Compute(
             ClientWidth(_windowHandle),
             ClientHeight(_windowHandle),
-            _dpi,
-            showHelpPanel: _screen != UiScreen.TaskList);
+            _dpi);
 
         // ★ 先把窗口显示出来，再异步取第一页。
         //   之前在这里同步 ReloadPage(0)：Host 不在时窗口要等 3 秒连接超时，
@@ -447,7 +454,7 @@ internal sealed partial class Win32Window : IDisposable
         var width = _windowHandle != IntPtr.Zero ? ClientWidth(_windowHandle) : _layout.ClientWidth;
         var height = _windowHandle != IntPtr.Zero ? ClientHeight(_windowHandle) : _layout.ClientHeight;
 
-        _layout = UiLayout.Compute(width, height, _dpi, showHelpPanel: _screen != UiScreen.TaskList);
+        _layout = UiLayout.Compute(width, height, _dpi);
     }
 
     private void OnSize(IntPtr hwnd)
@@ -455,8 +462,7 @@ internal sealed partial class Win32Window : IDisposable
         _layout = UiLayout.Compute(
             ClientWidth(hwnd),
             ClientHeight(hwnd),
-            _dpi,
-            showHelpPanel: _screen != UiScreen.TaskList);
+            _dpi);
 
         if (_screen == UiScreen.TaskList && _page.Available && _windowHandle == hwnd)
         {
@@ -488,8 +494,7 @@ internal sealed partial class Win32Window : IDisposable
         _layout = UiLayout.Compute(
             ClientWidth(hwnd),
             ClientHeight(hwnd),
-            _dpi,
-            showHelpPanel: _screen != UiScreen.TaskList);
+            _dpi);
 
         if (_screen == UiScreen.FilePair)
         {
@@ -2548,12 +2553,13 @@ internal sealed partial class Win32Window : IDisposable
                 continue;
             }
 
-            // 名称列右侧多留一点：它紧跟着目录列，贴太近会误读成同一个词。
-            var right = spec.Column == UiTaskColumn.Name ? spec.Right - ScaleForDpi(6) : spec.Right;
+            // 名称列已下线，不再给某一列单独减右边距。
+            var right = spec.Right;
 
-            // 目录列用 DT_PATH_ELLIPSIS：只在**路径分隔符处**截断，末尾的名字部分尽量保住。
-            // 用户要求「尽量不截断名称」，而列宽终究有限；路径式省略比拆掉末尾半拉目录名好读得多。
-            var ellipsis = UiTaskColumns.IsPathColumn(spec.Column) ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS;
+            // ★ 目录列的省略**已在 CellText 里做成中间截断**（开头留给服务器/盘符、
+            //   末尾留给真正的目标目录）；这里统一用 DT_END_ELLIPSIS 只做「宽高估了一点」的兜底，
+            //   真触发时砍的是我们自己拼的尾巴，视觉上仍然是中间截断。
+            var ellipsis = DT_END_ELLIPSIS;
 
             var format = spec.RightAligned
                 ? DT_RIGHT | DT_SINGLELINE | DT_VCENTER | ellipsis
@@ -3282,14 +3288,23 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
-        // 任务列表不显示常驻说明板块：F1 已经把全部快捷键与操作说明摆出来了，
-        // 再占 260px 就是白扔空间（用户明确要求去掉）。配置 / 日志 / 双列仍保留。
-        // 宽度在 UiLayout.Compute 里就已让给列表区，所以这里直接返回即可，不会留黑边。
-        if (_screen == UiScreen.TaskList)
-        {
-            return;
-        }
+        // ★ 右侧「快捷键与操作说明」板块已整体下线（用户：「这个 UI 都不需要这个右边侧栏，
+        //   有了主页面帮助页面就足够了」）。是**所有画面**都不画，不只任务列表——
+        //   配置页 / 日志 / 双列也曾占着这块地方。F1 帮助浮层仍是唯一入口。
+        return;
+    }
 
+    /// <summary>
+    /// 旧的右侧说明板块绘制主体（现已被 <see cref="DrawHelpPanel"/> 的早退屏蔽）。
+    ///
+    /// 保留代码而不是连根删掉，是因为里面有已经验证过的排版逻辑（分段标题、
+    /// 快捷键列对齐、按宽度折行），将来要把它做成可召回的侧栏时不用重写。
+    /// 编译器会因为不可达而报警告，所以用 <c>#pragma</c> 显式压掉——
+    /// 这是**有意的**不可达，不是遗漏。
+    /// </summary>
+#pragma warning disable CS0162 // 不可达代码：见上面注释
+    private void DrawHelpPanelBody(IntPtr dc)
+    {
         var top = _screen == UiScreen.FilePair
             ? _pairLayout.ToolbarTop + _pairLayout.ToolbarHeight
             : _layout.DetailTop;
@@ -3450,6 +3465,7 @@ internal sealed partial class Win32Window : IDisposable
             }
         }
     }
+#pragma warning restore CS0162
 
     /// <summary>
     /// 统一的动作入口：键盘、底栏按钮、浮层按钮全部走这里。

@@ -70,7 +70,11 @@ public sealed class UiSkeletonTests
         Assert.True(layout.ActionBarHeight > 0);
         Assert.True(layout.RowHeight > 0);
         Assert.True(layout.VisibleRows >= 1);
-        Assert.True(layout.HelpWidth > 0, $"{width}x{height} 下右侧说明板块宽度为 0");
+
+        // ★ 右侧「快捷键与操作说明」板块已整体下线（用户明确要求），所以不再是「> 0」；
+        //   改成钉「正好为 0，而且省下来的宽度真的给了正文区」。
+        Assert.Equal(0, layout.HelpWidth);
+        Assert.Equal(width, layout.SummaryWidth + layout.DetailWidth);
     }
 
     [Fact]

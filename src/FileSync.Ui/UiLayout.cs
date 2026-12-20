@@ -232,10 +232,11 @@ public readonly record struct UiLayout(
     /// <param name="showHelpPanel">
     /// 是否给右侧「快捷键与操作说明」板块留宽度。
     ///
-    /// ★ 任务列表传 <c>false</c>：那块内容 F1 帮助浮层已经全有（用户明确要求去掉），
-    /// 留下的 260px 直接归列表，长路径才排得开。
+    /// ★ **默认 false，所有画面都不留**：用户明确要求「这个 UI 都不需要这个右边侧栏，
+    /// 有了主页面帮助页面就足够了」（F1 帮助浮层已有全表）。
+    /// 留着的参数只为测试能断言「即使打开也不会画到负宽度」，生产路径一律传 false。
     /// </param>
-    public static UiLayout Compute(int clientWidth, int clientHeight, int dpi = 96, bool showHelpPanel = true)
+    public static UiLayout Compute(int clientWidth, int clientHeight, int dpi = 96, bool showHelpPanel = false)
     {
         // DPI 缩放：120 = 125%，144 = 150%。低于 96 视同 96（系统里没有 72 DPI 的窗口）。
         var scale = Math.Max(96, dpi) / 96.0;

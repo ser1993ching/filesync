@@ -3849,3 +3849,111 @@ Host 的 `StartSync` **硬性要求** `PreviewRunId` + `Fingerprint`，执行前
   变成 `'artifacts\bin'`，`\b` 甚至变成退格字符 `chr(8)` —— 脚本会以极其莫名其妙的方式报错。
   正确做法是用 `chr(92)` 拼，或者干脆用 `edit` 工具改文本。
 - 重复写 BOM 会让 `powershell -File` 直接 `ParserError`（本次真的发生了一次，两个 BOM）。
+
+## 114. 右侧说明板块全画面下线 + 去掉名称列 + 路径改中间截断（2026-12-20）
+
+用户三条要求（原话）：
+1. 「我看在配置页面的右侧栏都还有『快捷键和操作说明』……这个 UI 都不需要这个右边侧栏，
+   有了主页面帮助页面就足够了。」
+2. 「主页面的列表中，名称列我觉的不需要。」
+3. 「有效控制状态、冲突、恢复、上次扫描列等的宽度，让文件夹 A 和文件夹 B 宽度进一步拓宽；
+   如果文件夹的路径还是没法完全显示，现在的方案是末端截断，我希望改成中间截断，
+   让路径的最后部分显示出来。」
+
+### 114.1 说明板块：上一轮只去掉了任务列表，这轮全画面去掉
+
+§112 只让**任务列表**不占右侧板块（`showHelpPanel: _screen != UiScreen.TaskList`），
+配置页 / 日志 / 双列仍然留着 —— 用户看到的就是配置页那块，所以又提了一次。
+
+改法：
+- `UiLayout.Compute(...)` 的 `showHelpPanel` **默认值改成 `false`**；
+- `Win32Window` 四处 `Compute` 调用全部**不再传**该参数（配画面切换的 `RefreshLayoutForScreen` 也在内）；
+- `UiPairLayout.Compute` 里 `helpWidth` 直接固定 `0`（双列是独立算法，得单独处理）；
+- `DrawHelpPanel` 改成**无条件早退**，旧的绘制主体改名 `DrawHelpPanelBody` 保留
+  （排版逻辑验证过，将来要召回侧栏不必重写），并用 `#pragma warning disable CS0162`
+  显式标注「有意不可达」，不然 `TreatWarningsAsErrors` 会把它红掉。
+
+参数与 `HelpLeft/HelpWidth` 字段都保留：删字段会波及一批测试与调用方，
+而**值恒为 0** 就已经达到「不画」的目的。
+
+### 114.2 名称列：直接删掉
+
+`UiTaskColumn.Name` 整个枚举成员删掉，列数 8 → 7：
+`文件夹 A | 文件夹 B | 方向 | 状态 | 冲突 | 恢复 | 上次扫描`。
+
+删掉之后 `SplitRemainder` 不再需要「名称 / 目录」份额分配，简化为
+**目录列二等分剩余宽度**（只剩下 A 时 A 独吞）：
+
+```csharp
+private static int SplitRemainder(int remainder, bool hasRootA, bool hasRootB)
+{
+    var positive = Math.Max(0, remainder);
+    if (hasRootB) return positive / 2;
+    return hasRootA ? positive : int.MaxValue;
+}
+```
+
+`Compute` 的循环也简化：只有「目录列够不够宽」一个判据了。
+
+### 114.3 固定列收窄
+
+| 列 | 旧宽 (96 DPI) | 新宽 | 理由 |
+|---|---:|---:|---|
+| 方向 | 56 | 48 | 只需要放下「双向」/「A→B」 |
+| 状态 | 78 | 68 | 「● 恢复中」实测 64px 够 |
+| 冲突 / 恢复 | 42 | 36 | 长期是 0~3 位数，旧宽一大半是留给表头 |
+| 上次扫描 | 96 | 92 | 数据「12-18 13:20」11 字符的实测下限 |
+| 目录列最小宽 | 140 | 160 | 反过来**调高**：省下来的宽度必须真的落到路径上 |
+
+### 114.4 路径：末端截断 → 中间截断
+
+**为什么不能靠 Win32：** 三种省略都是「砍一头」——
+`DT_END_ELLIPSIS` 砍尾（丢掉真正的目标目录）、`DT_PATH_ELLIPSIS` 砍头（丢掉盘符/服务器）、
+`DT_WORD_ELLIPSIS` 按词砍尾。**没有一种能做中间截断。**
+
+所以在 `UiTaskColumns.RootText` 里自己做：
+
+```
+C:\Users\someone\Documents\Projects\filesync\photos\2026\trip
+  → C:\…\photos\2026\trip
+\192.168.1.101\filesync\a\b\c\d\e\photos
+  → \192.168.1.101\filesync\…\e\photos
+```
+
+规则：
+- 段数 ≤ `MaxRootSegments = 5` 时**一字不改**（「尽量不截断」优先）；
+- 超出时：留住开头（`C:` 占 1 段；UNC `\server\share` 占 **2** 段，否则不知道是哪台机器）
+  + `…` + 末尾若干段；
+- **整段保留或整段丢弃**，绝不切出半拉名字；
+- 分隔符跟着原路径走（`/` 与 `\` 都认）。
+
+绘制层改成统一用 `DT_END_ELLIPSIS` 兜底——真触发时砍的是我们自己拼的尾巴，视觉上仍是中间截断。
+
+真机截图确认（表格列宽 1600px 窗口）：
+`文件夹 A` 显示 `E:\…work-ui-v2\tmp\A`，盘符与末尾 `tmp\A` 都在。
+
+### 114.5 门禁
+
+- `dotnet build FileSync.sln`：12 项目，0 error，0 warning；
+- `dotnet test FileSync.sln`：**1745 通过 / 32 跳过 / 0 失败**（总 1777），41 秒；
+- `dotnet format --verify-no-changes`：干净；
+- 真机 `run-ui-check.ps1`：**14/14 PASS，exit 0**；
+- 真机截图复核：配置页无右侧栏（正文顶到右边缘）、表头 7 列无「名称」、
+  目录列显示中间截断路径。
+
+### 114.6 测试改动
+
+- `UiTaskColumnsTests`：
+  - `Assert.Equal(8, …)` → `7`，列清单去掉 `Name`；
+  - 「名称列永不丢」→ **「名称列已下线」**（防它被加回来，那会立刻把 A/B 挤窄）；
+  - 「名称列在任何宽度下都不丢」→ **「目录列在常规宽度下不会被丢掉」**；
+  - `窗口变宽只加宽名称列` → `窗口变宽只加宽目录列`；
+  - 新增中间截断 7 项：头尾都保住、UNC 留住 server+share、不切碎路径段、
+    预算内一字不改、截断后段数不超预算、拆分器认两种分隔符、预算太小被拒；
+- `UiCommandBarTests`：「说明板块贴在客户区右侧」→ **「所有画面都不再有右侧说明板块」**
+  （4 组尺寸断言 `HelpWidth == 0` 且右边界顶到客户区），另加「显式打开时布局仍自洽」
+  与「文件双列也不留说明板块」；
+- `UiSkeletonTests`：`HelpWidth > 0` → `HelpWidth == 0` 且 `Summary + Detail == width`。
+
+> 教训：改「份额分配」这种互相牵扯的宽度算法时，`Compute`（判够不够）与 `Build`（真画多宽）
+> 必须继续共用一个函数。§112 已经为此踩过一次（差 1px 导致表头与数据列错位）。

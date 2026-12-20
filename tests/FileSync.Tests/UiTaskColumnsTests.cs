@@ -31,11 +31,11 @@ public sealed class UiTaskColumnsTests
     {
         var columns = UiTaskColumns.Compute(width, 100);
 
-        Assert.Equal(8, columns.Specs.Count);
+        Assert.Equal(7, columns.Specs.Count);
 
         foreach (var column in new[]
                  {
-                     UiTaskColumn.Name, UiTaskColumn.RootA, UiTaskColumn.RootB,
+                     UiTaskColumn.RootA, UiTaskColumn.RootB,
                      UiTaskColumn.Direction, UiTaskColumn.State,
                      UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
                  })
@@ -47,21 +47,36 @@ public sealed class UiTaskColumnsTests
     }
 
     /// <summary>
-    /// **名称列永不丢** —— 任务名是这个列表里最重要的信息。
+    /// **名称列已下线**：用户明确说「名称列我觉的不需要」，列表不再有这一列。
     ///
-    /// 哪怕窗口窄到只剩 100px，名称列也必须还在（宽度可以是 0，但列不能消失）。
+    /// 这条是防回归的 —— 名称列一旦被加回来，文件夹 A / B 会立刻被挤窄约 1/3，
+    /// 正是用户抱怨的「路径显示不全」的成因。
+    /// </summary>
+    [Theory]
+    [InlineData(1600)]
+    [InlineData(1100)]
+    [InlineData(820)]
+    public void 名称列已下线(int width)
+    {
+        var columns = UiTaskColumns.Compute(width, 100);
+
+        Assert.DoesNotContain(columns.Specs, spec => UiTaskColumns.HeaderOf(spec.Column) == "名称");
+    }
+
+    /// <summary>
+    /// 目录列（A）在任何够用宽度下都不会被丢掉 —— 路径是这个列表里最重要的信息。
+    /// 只有窄到 100px 这种「连内边距都不够」的极端宽度才允许丢（此时已无列可画）。
     /// </summary>
     [Theory]
     [InlineData(1100)]
     [InlineData(640)]
     [InlineData(400)]
     [InlineData(240)]
-    [InlineData(100)]
-    public void 名称列在任何宽度下都不会被丢掉(int width)
+    public void 目录列在常规宽度下不会被丢掉(int width)
     {
         var columns = UiTaskColumns.Compute(width, 100);
 
-        Assert.True(columns.Has(UiTaskColumn.Name), $"{width}px 下名称列被丢掉了");
+        Assert.True(columns.Has(UiTaskColumn.RootA), $"{width}px 下文件夹 A 列被丢掉了");
     }
 
     /// <summary>
@@ -86,9 +101,8 @@ public sealed class UiTaskColumnsTests
             }
         }
 
-        // 阈值从大到小 = 先被丢的列。名称列不该出现在这里。
+        // 阈值从大到小 = 先被丢的列。
         var dropOrder = lastSeen
-            .Where(pair => pair.Key != UiTaskColumn.Name)
             .OrderByDescending(pair => pair.Value)
             .Select(pair => pair.Key)
             .ToList();
@@ -108,18 +122,13 @@ public sealed class UiTaskColumnsTests
     }
 
     /// <summary>
-    /// 窗口变宽：**名称列与两个目录列一起变宽**，固定列（方向 / 状态 / 冲突 / 恢复 / 上次扫描）不变。
+    /// 窗口变宽：**两个目录列一起变宽**，固定列（方向 / 状态 / 冲突 / 恢复 / 上次扫描）不变。
     /// </summary>
     [Fact]
-    public void 窗口变宽只加宽名称列()
+    public void 窗口变宽只加宽目录列()
     {
         var narrow = UiTaskColumns.Compute(900, 100);
         var wide = UiTaskColumns.Compute(1300, 100);
-
-        var narrowName = narrow.Find(UiTaskColumn.Name)!.Value;
-        var wideName = wide.Find(UiTaskColumn.Name)!.Value;
-
-        Assert.True(wideName.Right - wideName.Left > narrowName.Right - narrowName.Left);
 
         foreach (var column in new[] { UiTaskColumn.RootA, UiTaskColumn.RootB })
         {
@@ -153,7 +162,6 @@ public sealed class UiTaskColumnsTests
         Assert.True(columns.Find(UiTaskColumn.Conflicts)!.Value.RightAligned);
         Assert.True(columns.Find(UiTaskColumn.Recovery)!.Value.RightAligned);
 
-        Assert.False(columns.Find(UiTaskColumn.Name)!.Value.RightAligned);
         Assert.False(columns.Find(UiTaskColumn.Direction)!.Value.RightAligned);
         Assert.False(columns.Find(UiTaskColumn.State)!.Value.RightAligned);
         Assert.False(columns.Find(UiTaskColumn.Scanned)!.Value.RightAligned);
@@ -242,7 +250,7 @@ public sealed class UiTaskColumnsTests
             var columns = UiTaskColumns.Compute(1100, percent);
 
             Assert.NotEmpty(columns.Specs);
-            Assert.True(columns.Has(UiTaskColumn.Name));
+            Assert.True(columns.Has(UiTaskColumn.RootA));
         }
     }
 
@@ -359,15 +367,6 @@ public sealed class UiTaskColumnsTests
 
     // ------------------------------------------------------------------ 单元格文字
 
-    /// <summary>名称列就是任务名本身，不加装饰（列宽已经说明它是什么）。</summary>
-    [Fact]
-    public void 名称列是任务名()
-    {
-        var task = MakeTask(name: "ui-check-task");
-
-        Assert.Equal("ui-check-task", UiTaskColumns.CellText(UiTaskColumn.Name, task));
-    }
-
     // ------------------------------------------------------------------ A / B 两列（用户要求拆开）
 
     /// <summary>A、B 两个目录各占一列，表头分别是「文件夹 A」「文件夹 B」。</summary>
@@ -389,17 +388,125 @@ public sealed class UiTaskColumnsTests
         Assert.True(a.Right <= b.Left, "文件夹 A 必须在文件夹 B 左边且不重叠");
     }
 
-    /// <summary>目录列原样显示，**不做任何缩短**（路径式省略交给 DrawTextW）。</summary>
+    /// <summary>段数够用的目录**原样显示**，不做任何改写（「尽量不截断」优先）。</summary>
     [Theory]
     [InlineData(@"D:\work\alpha")]
     [InlineData(@"\\192.168.1.101\filesync\photos")]
-    [InlineData(@"E:\a\very\long\nested\path\that\should\not\be\pre-shortened")]
-    public void 目录列原样显示不预先截断(string root)
+    [InlineData(@"E:\a\b\c")]
+    public void 段数够用的目录原样显示(string root)
     {
         var task = MakeTask(rootA: root, rootB: root + "-b");
 
         Assert.Equal(root, UiTaskColumns.CellText(UiTaskColumn.RootA, task));
         Assert.Equal(root + "-b", UiTaskColumns.CellText(UiTaskColumn.RootB, task));
+    }
+
+    /// <summary>
+    /// 路径过长时走**中间截断**：开头留住盘符 / 服务器，末尾留住真正的目标目录，
+    /// 中间被丢掉的段换成单个省略号。
+    ///
+    /// 这是用户明确要的：「现在的路径截断方案是末端截断，我希望改成中间截断，
+    /// 让路径的最后部分显示出来」。
+    /// </summary>
+    [Fact]
+    public void 过长路径走中间截断且保留头部和尾部()
+    {
+        const string Long = @"C:\Users\someone\Documents\Projects\filesync\photos\2026\trip";
+
+        var text = UiTaskColumns.RootText(Long);
+
+        // 头部：盘符还在。
+        Assert.StartsWith(@"C:\", text, StringComparison.Ordinal);
+
+        // 省略号在中间，不在末尾。
+        var ellipsis = text.IndexOf(UiTaskColumns.Ellipsis, StringComparison.Ordinal);
+        Assert.True(ellipsis > 2, $"省略号应在中间：{text}");
+        Assert.DoesNotContain("…", text[(ellipsis + 1)..][^1..]);
+
+        // 尾部：真正的目标目录「trip」完整保留 —— 末端截断会把它丢掉。
+        Assert.EndsWith(@"\trip", text, StringComparison.Ordinal);
+        Assert.Contains("2026", text, StringComparison.Ordinal);
+
+        // 中间那些可推断的段被丢掉了。
+        Assert.DoesNotContain("Documents", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>UNC 路径的中间截断要留住 **服务器 + 共享名**（两段），否则不知道是哪台机器。</summary>
+    [Fact]
+    public void UNC路径的头部留住服务器和共享名()
+    {
+        const string Long = @"\\192.168.1.101\filesync\a\b\c\d\e\photos";
+
+        var text = UiTaskColumns.RootText(Long);
+
+        Assert.StartsWith(@"\\192.168.1.101\filesync\", text, StringComparison.Ordinal);
+        Assert.EndsWith(@"\photos", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>不切出半拉名字：每一段要么完整保留，要么整段被丢。</summary>
+    [Fact]
+    public void 中间截断不切碎路径段()
+    {
+        const string Long = @"D:\alpha\bravo\charlie\delta\echo\foxtrot\golf";
+
+        var text = UiTaskColumns.RootText(Long);
+        var kept = text.Split('\u2026', StringSplitOptions.TrimEntries);
+
+        // 省略号两侧的每一段都必须是原路径里完整存在的一段。
+        foreach (var piece in kept)
+        {
+            foreach (var segment in piece.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var normalized = segment.TrimStart(':');
+                Assert.Contains(
+                    normalized,
+                    new[] { "D:", "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf" },
+                    StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>段数在预算内的路径**一字不改**（包括末尾有没有分隔符）。</summary>
+    [Theory]
+    [InlineData(@"C:\a")]
+    [InlineData(@"C:\a\b\c")]
+    [InlineData(@"\\server\share\x")]
+    [InlineData(@"C:\a\b\c\d")]
+    public void 段数在预算内的路径一字不改(string root)
+    {
+        Assert.Equal(root, UiTaskColumns.RootText(root));
+    }
+
+    /// <summary>段数预算：保留的分段总数不超过 <see cref="UiTaskColumns.MaxRootSegments"/>。</summary>
+    [Theory]
+    [InlineData(@"C:\a\b\c\d\e\f\g\h")]
+    [InlineData(@"\\srv\share\a\b\c\d\e\f")]
+    public void 中间截断后的段数不超预算(string root)
+    {
+        var text = UiTaskColumns.RootText(root, maxSegments: 5);
+        var (_, segments) = UiTaskColumns.SplitSegments(text.Replace("\u2026", "", StringComparison.Ordinal));
+
+        Assert.True(segments.Count <= 5, $"保留段数 {segments.Count} 超过预算：{text}");
+    }
+
+    /// <summary>拆分器两种分隔符都认，且 UNC 前缀不会被拆成空段。</summary>
+    [Fact]
+    public void 路径拆分器认得两种分隔符()
+    {
+        var (sep, segments) = UiTaskColumns.SplitSegments(@"\\srv\share\a");
+        Assert.Equal("\\", sep);
+        Assert.Equal(new[] { @"\\srv", "share", "a" }, segments);
+
+        var (posixSep, posixSegments) = UiTaskColumns.SplitSegments("/mnt/data/photos");
+        Assert.Equal("/", posixSep);
+        Assert.Equal(new[] { "mnt", "data", "photos" }, posixSegments);
+    }
+
+    /// <summary>段数预算太小是调用方的错，直接拒（而不是画出一个只剩省略号的奇怪值）。</summary>
+    [Fact]
+    public void 段数预算太小被拒绝()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => UiTaskColumns.RootText(@"C:\a", maxSegments: 2));
     }
 
     /// <summary>空白路径显示破折号，不是空字符串（空白看着像渲染失败）。</summary>
@@ -421,7 +528,7 @@ public sealed class UiTaskColumnsTests
 
         foreach (var column in new[]
                  {
-                     UiTaskColumn.Name, UiTaskColumn.Direction, UiTaskColumn.State,
+                     UiTaskColumn.Direction, UiTaskColumn.State,
                      UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
                  })
         {
@@ -591,14 +698,14 @@ public sealed class UiTaskColumnsTests
 
     // ------------------------------------------------------------------ 辅助
 
-    /// <summary>断言列按「名称 → 方向 → 状态 → 冲突 → 恢复 → 扫描」的次序排开、不重叠、不出界。</summary>
+    /// <summary>断言列按「A → B → 方向 → 状态 → 冲突 → 恢复 → 扫描」的次序排开、不重叠、不出界。</summary>
     private static void AssertColumnsDoNotOverlap(UiTaskColumns columns, int availableWidth)
     {
         var previousRight = int.MinValue;
 
         foreach (var spec in columns.Specs)
         {
-            // 名称列在极窄窗口下允许被压到 0 宽，但顺序必须仍然成立。
+            // 目录列在极窄窗口下允许被压到 0 宽，但顺序必须仍然成立。
             Assert.True(spec.Left >= previousRight, $"{spec.Column} 与前一个重叠");
             Assert.True(spec.Right >= spec.Left, $"{spec.Column} 宽度为负");
             Assert.True(spec.Right <= availableWidth, $"{spec.Column} 超出可用宽度 {availableWidth}");

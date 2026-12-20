@@ -8,11 +8,8 @@ namespace FileSync.Ui;
 /// <summary>任务列表的列。</summary>
 public enum UiTaskColumn
 {
-    /// <summary>任务名称。</summary>
-    Name = 0,
-
     /// <summary>A 端同步目录（users 要求与 B 拆成两列）。</summary>
-    RootA,
+    RootA = 0,
 
     /// <summary>B 端同步目录。</summary>
     RootB,
@@ -62,28 +59,35 @@ public readonly record struct UiTaskColumnSpec(
 /// </summary>
 public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
 {
-    /// <summary>方向列宽（96 DPI 基准）。要放得下「A→B」三字符。</summary>
-    public const int DirectionWidthPx = 56;
+    /// <summary>方向列宽（96 DPI 基准）。要放得下「双向」/「A→B」。</summary>
+    public const int DirectionWidthPx = 48;
 
     /// <summary>状态列宽（96 DPI 基准）。要放得下「● 恢复中」三个字。</summary>
-    public const int StateWidthPx = 78;
+    public const int StateWidthPx = 68;
 
-    /// <summary>数字列宽（96 DPI 基准）。</summary>
-    public const int NumericWidthPx = 42;
+    /// <summary>
+    /// 数字列宽（96 DPI 基准，冲突 / 恢复共用）。
+    ///
+    /// ★ 这两列只会出现小整数（实测长期是 0~3 位数），42px 里有一大半是留给表头两个汉字的。
+    /// 用户要求「有效控制状态/冲突/恢复/上次扫描的宽度，让 A/B 拓宽」，所以收到 36。
+    /// 真出现 4 位以上会走 <c>DT_END_ELLIPSIS</c>，不会把邻列挤歪。
+    /// </summary>
+    public const int NumericWidthPx = 36;
 
-    /// <summary>上次扫描列宽（96 DPI 基准）。要放得下「12-18 13:20」。</summary>
-    public const int ScannedWidthPx = 96;
-
-    /// <summary>名称列的最小宽度。再窄就说明窗口太窄了。</summary>
-    public const int NameMinWidthPx = 120;
+    /// <summary>
+    /// 上次扫描列宽（96 DPI 基准）。要放得下「12-18 13:20」（11 个半角字符）。
+    ///
+    /// 表头「上次扫描」比这个窄，数据才是列宽的约束；92 是 11 字符在 9pt UI 字体下的实测下限。
+    /// </summary>
+    public const int ScannedWidthPx = 92;
 
     /// <summary>
     /// 目录列（<see cref="UiTaskColumn.RootA"/> / <see cref="UiTaskColumn.RootB"/>）的最小宽度。
     ///
-    /// ★ 用户要求「名称显示的宽度足够，尽量不截断」，所以目录列按**剩余宽度**等分，
+    /// ★ 用户要求路径「尽量不截断」，所以目录列吃**全部剩余宽度**（各占一半），
     /// 不做「固定窄列 + 省略号」那一套；只有窗口真窄到放不下时才按 <see cref="DropOrder"/> 让它们先走。
     /// </summary>
-    public const int RootMinWidthPx = 140;
+    public const int RootMinWidthPx = 160;
 
     /// <summary>列表区左右内边距（96 DPI 基准）。</summary>
     public const int PaddingPx = 10;
@@ -94,9 +98,8 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     /// <summary>
     /// 窄到放不下时，**按这个顺序丢列**（先丢最不重要的）。
     ///
-    /// ★ 名称列永不在这个列表里 —— 任务名是这个列表里最重要的信息。
     /// ★ 目录列排在最后两位：用户明确要「尽量不截断路径」，所以宁可先丢状态 / 方向，
-    ///   也不先丢路径；真窄到没救才砍目录列。
+    ///   也不先丢路径；真窄到没救才砍目录列（先砍 B，再砍 A —— A 是主端）。
     /// </summary>
     private static readonly UiTaskColumn[] DropOrder =
     [
@@ -122,7 +125,6 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     /// <summary>标题顺序（也是绘制顺序）。</summary>
     private static readonly UiTaskColumn[] ColumnOrder =
     [
-        UiTaskColumn.Name,
         UiTaskColumn.RootA,
         UiTaskColumn.RootB,
         UiTaskColumn.Direction,
@@ -142,13 +144,6 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.Scanned => ScannedWidthPx,
         _ => 0,
     };
-
-    /// <summary>
-    /// 名称列宽占总剩余宽度的比例（剩下给 A / B 两列等分）。
-    ///
-    /// 任务名通常比路径短得多；把大头让给路径，路径才「尽量不截断」。
-    /// </summary>
-    private const double NameShareOfRemainder = 0.34;
 
     /// <summary>
     /// 按可用宽度算列布局。
@@ -173,21 +168,19 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
             var hasRootA = !dropped.Contains(UiTaskColumn.RootA);
             var hasRootB = !dropped.Contains(UiTaskColumn.RootB);
 
-            var (nameWidth, rootWidth) = SplitRemainder(remainder, hasRootA, hasRootB);
+            var rootWidth = SplitRemainder(remainder, hasRootA, hasRootB);
 
-            var nameOk = nameWidth >= Scaled(NameMinWidthPx);
             var rootOk = !hasRootA || rootWidth >= Scaled(RootMinWidthPx);
 
-            // ★ 已经不能再丢了（dropOrder 用完）就停 —— 否则 dropped.Count 会越界，
-            //   而且把名称列也“丢”掉会让部门永远没有列可画（真机上就是全空表）。
-            if (nameOk && rootOk)
+            if (rootOk)
             {
                 return Build(availableWidth, dropped, Scaled);
             }
 
+            // ★ 已经不能再丢了（DropOrder 用完）就停 —— 否则 dropped.Count 会越界，
+            //   最后连目录列都丢掉，列表会变成一张空表（高 DPI 真机踩到过）。
             if (dropped.Count >= DropOrder.Length)
             {
-                // 窗口真的窄到没救：保留名称列，其他列全丢，名称拿全部宽度。
                 return Build(availableWidth, dropped, Scaled);
             }
 
@@ -196,21 +189,21 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     }
 
     /// <summary>
-    /// 把剩余宽度分给「名称 / 目录」：名称占 <see cref="NameShareOfRemainder"/>，
-    /// 剩下的按目录列数量平分。
+    /// 把剩余宽度平分给目录列（A / B 各一半；只留 A 时 A 独吞）。
     ///
     /// 单独抽出来是因为 <see cref="Compute"/> 的循环与 <see cref="Build"/> 必须用**同一套算法**，
     /// 否则“判够不够”与“真画多宽”会不一致（一个边界会让两处结果差 1px，表头与数据列错位）。
     /// </summary>
-    private static (int NameWidth, int RootWidth) SplitRemainder(int remainder, bool hasRootA, bool hasRootB)
+    private static int SplitRemainder(int remainder, bool hasRootA, bool hasRootB)
     {
-        var nameShare = hasRootB ? NameShareOfRemainder : hasRootA ? 0.46 : 1.0;
-        var nameWidth = (int)Math.Round(Math.Max(0, remainder) * nameShare);
-        var rootWidth = hasRootB
-            ? (Math.Max(0, remainder) - nameWidth) / 2
-            : hasRootA ? Math.Max(0, remainder) - nameWidth : int.MaxValue;
+        var positive = Math.Max(0, remainder);
 
-        return (nameWidth, rootWidth);
+        if (hasRootB)
+        {
+            return positive / 2;
+        }
+
+        return hasRootA ? positive : int.MaxValue;
     }
 
     /// <summary>扣掉固定列与间隔之后，留给「名称 + 目录」的宽度。</summary>
@@ -249,19 +242,20 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         var hasRootA = !dropped.Contains(UiTaskColumn.RootA);
         var hasRootB = !dropped.Contains(UiTaskColumn.RootB);
 
-        var (nameWidth, _) = SplitRemainder(remainder, hasRootA, hasRootB);
+        var rootWidth = SplitRemainder(remainder, hasRootA, hasRootB);
 
         int rootAWidth = 0;
         int rootBWidth = 0;
 
         if (hasRootB)
         {
-            rootAWidth = (Math.Max(0, remainder) - nameWidth) / 2;
-            rootBWidth = Math.Max(0, remainder) - nameWidth - rootAWidth;
+            // A 拿偶数半边，余下 1px 给 B —— 两列加起来必须正好等于 remainder，不能漏 1px 留白。
+            rootAWidth = Math.Max(0, remainder) / 2;
+            rootBWidth = Math.Max(0, remainder) - rootAWidth;
         }
         else if (hasRootA)
         {
-            rootAWidth = Math.Max(0, remainder) - nameWidth;
+            rootAWidth = Math.Max(0, remainder);
         }
 
         var specs = new List<UiTaskColumnSpec>(ColumnOrder.Length);
@@ -276,7 +270,6 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
 
             var width = column switch
             {
-                UiTaskColumn.Name => Math.Max(0, nameWidth),
                 UiTaskColumn.RootA => Math.Max(0, rootAWidth),
                 UiTaskColumn.RootB => Math.Max(0, rootBWidth),
                 _ => scaled(WidthOf(column)),
@@ -347,7 +340,6 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     /// <returns>表头文字。</returns>
     public static string HeaderOf(UiTaskColumn column) => column switch
     {
-        UiTaskColumn.Name => "名称",
         UiTaskColumn.RootA => "文件夹 A",
         UiTaskColumn.RootB => "文件夹 B",
         UiTaskColumn.Direction => "方向",
@@ -373,7 +365,6 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
 
         return column switch
         {
-            UiTaskColumn.Name => task.Name,
             UiTaskColumn.RootA => RootText(task.RootA),
             UiTaskColumn.RootB => RootText(task.RootB),
             UiTaskColumn.Direction => DirectionText(task.Direction),
@@ -390,17 +381,100 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     }
 
     /// <summary>
-    /// 目录列的文字：原样显示，**不做缩短**（用户要「尽量不截断名称」）；
-    /// 太长时由绘制层的 <c>DT_PATH_ELLIPSIS</c> 在**路径分隔符处**截断，
-    /// 比从句尾直接切掉半拉文件名好读得多。
+    /// 目录列的文字：**按路径中间截断**后再画。
+    ///
+    /// ### 为什么是中间截断
+    ///
+    /// Win32 的三种省略都是「砍一头」：
+    /// <list type="bullet">
+    ///   <item><c>DT_END_ELLIPSIS</c> 砍尾（丢的是真正的目标目录）；</item>
+    ///   <item><c>DT_PATH_ELLIPSIS</c> 砍头（丢的是盘符 / 服务器名）；</item>
+    ///   <item><c>DT_WORD_ELLIPSIS</c> 按词砍尾，同样丢尾巴。</item>
+    /// </list>
+    ///
+    /// 用户要的是「中间截断，让路径的最后部分显示出来」。所以这里自己做：
+    /// **留住开头 1~2 个分段（盘符 / UNC 服务器） + 省略号 + 末尾若干分段**，
+    /// 中间被丢掉的分段换成单个省略号。这样一眼能认出「哪个盘 / 哪台机器」
+    /// 和「到底同步的是哪个目录」。
+    ///
+    /// 关键点：分段是**整段保留或整段丢弃**，不会切出半拉名字。
     /// </summary>
     /// <param name="root">目录路径。</param>
+    /// <param name="maxSegments">
+    /// 最多保留多少段（含头部与尾部）。默认 <see cref="MaxRootSegments"/>；
+    /// 测试可以传小值穷举边界，不用造超长路径。
+    /// </param>
     /// <returns>要画的文字。</returns>
-    public static string RootText(string root) => string.IsNullOrWhiteSpace(root) ? "—" : root;
+    public static string RootText(string root, int maxSegments = MaxRootSegments)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return "—";
+        }
+
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSegments, 3);
+
+        var (separator, segments) = SplitSegments(root);
+
+        // 段数够用就原样画 —— 不做任何改写，「尽量不截断」优先。
+        if (segments.Count <= maxSegments)
+        {
+            return root;
+        }
+
+        // C: 这种盘符只占 1 段；UNC 的 \\server\share 占 2 段，要一起留住才有意义。
+        var headCount = segments[0].EndsWith(':') ? 1 : 2;
+        var tailCount = Math.Max(1, maxSegments - headCount - 1); // 减 1 是给省略号留位
+
+        var head = string.Join(separator, segments.Take(headCount));
+        var tail = string.Join(separator, segments.Skip(segments.Count - tailCount));
+
+        return head + separator + Ellipsis + separator + tail;
+    }
+
+    /// <summary>中间截断用的省略号（单字符，宽度稳定，不随字体变成三个点）。</summary>
+    public const string Ellipsis = "…";
 
     /// <summary>
-    /// 这一列是否按**路径**方式截断（在分隔符处省略，保留末尾文件名）。
-    /// 目录列用 <see cref="RootText"/> 的同源规则，绘制层据此选 <c>DT_PATH_ELLIPSIS</c>。
+    /// 目录列最多保留多少个路径分段（超过就走中间截断）。
+    ///
+    /// 取 5：`C:` + 省略号 + `a\b\c`，或 `\\server\share` + 省略号 + `a\b`。
+    /// 再少就看不出层级，再多列里放不下。
+    /// </summary>
+    public const int MaxRootSegments = 5;
+
+    /// <summary>
+    /// 把路径按分隔符拆段，并识别是哪种分隔符。
+    ///
+    /// **两种分隔符都认**（Windows 收 `/` 也能用）；UNC 前缀 `\\` 不产生空段，
+    /// 且第一段补回 `\\` 前缀 —— 判断「是不是 UNC」与「画出来长什么样」都要它。
+    /// </summary>
+    /// <param name="path">路径。</param>
+    /// <returns>该路径使用的分隔符，以及非空分段。</returns>
+    public static (string Separator, IReadOnlyList<string> Segments) SplitSegments(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        var isUnc = path.StartsWith(@"\\", StringComparison.Ordinal);
+        var separator = path.Contains('/') && !path.Contains('\\') ? "/" : "\\";
+
+        var segments = new List<string>();
+
+        foreach (var part in path.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            segments.Add(part);
+        }
+
+        if (isUnc && segments.Count > 0)
+        {
+            segments[0] = @"\\" + segments[0];
+        }
+
+        return (separator, segments);
+    }
+
+    /// <summary>
+    /// 这一列是否按**路径**处理（目录列）。绘制层据此决定对齐与提示。
     /// </summary>
     /// <param name="column">列种类。</param>
     /// <returns>是路径列则 true。</returns>

@@ -259,41 +259,76 @@ public sealed class UiCommandBarTests
         }
     }
 
-    // ---------------------------------------------------------------- 说明板块
+    // ---------------------------------------------------------------- 说明板块已整体下线
 
+    /// <summary>
+    /// ★ **所有画面都不再有右侧「快捷键与操作说明」板块**。
+    ///
+    /// 用户两次明确要求：「这个 UI 都不需要这个右边侧栏，有了主页面帮助页面就足够了」。
+    /// 第一次只去掉了任务列表，配置页 / 日志 / 双列还留着 —— 用户又提了一次。
+    /// 所以现在 <see cref="UiLayout.Compute"/> 的默认值就是**不画**，
+    /// 而且窗口也不再传 <c>showHelpPanel: true</c>。
+    /// </summary>
     [Theory]
     [InlineData(1100, 720, 96)]
     [InlineData(1200, 800, 144)]
-    public void 说明板块贴在客户区右侧_不压住明细区(int width, int height, int dpi)
+    [InlineData(1600, 900, 96)]
+    [InlineData(800, 600, 96)]
+    public void 所有画面都不再有右侧说明板块(int width, int height, int dpi)
     {
         var layout = UiLayout.Compute(width, height, dpi);
 
-        Assert.True(layout.HelpWidth > 0);
-        Assert.Equal(width, layout.HelpLeft + layout.HelpWidth);
-        Assert.Equal(width, layout.SummaryWidth + layout.DetailWidth + layout.HelpWidth);
+        Assert.Equal(0, layout.HelpWidth);
+
+        // 省下来的宽度必须**全部**给正文区，不能留一条黑边（右边界要顶到客户区右边）。
+        Assert.Equal(width, layout.DetailLeft + layout.DetailWidth);
+        Assert.Equal(width, layout.SummaryWidth + layout.DetailWidth);
     }
 
+    /// <summary>
+    /// 显式传 <c>showHelpPanel: true</c> 时布局仍然算得出来（供将来召回侧栏），
+    /// 但**生产路径不传** —— 这条守的是布局算法本身没被写死。
+    /// </summary>
+    [Fact]
+    public void 显式打开时布局仍然自洽()
+    {
+        var layout = UiLayout.Compute(1400, 800, 96, showHelpPanel: true);
+
+        Assert.True(layout.HelpWidth >= UiLayout.MinHelpWidthPx);
+        Assert.Equal(1400, layout.SummaryWidth + layout.DetailWidth + layout.HelpWidth);
+
+        // 关掉之后明细区更宽 —— 证明宽度是真的还给了正文，不是被别处吃掉。
+        var noHelp = UiLayout.Compute(1400, 800, 96);
+
+        Assert.True(noHelp.DetailWidth > layout.DetailWidth);
+    }
+
+    /// <summary>宽窗口下明细区拿到足够宽度（去掉侧栏后要求更高）。</summary>
     [Fact]
     public void 宽窗口下明细区仍留够最小宽度()
     {
         var layout = UiLayout.Compute(1200, 700);
 
         Assert.True(layout.DetailWidth >= UiLayout.MinDetailWidthPx);
-        Assert.True(layout.HelpWidth >= UiLayout.MinHelpWidthPx);
     }
 
-    [Fact]
-    public void 文件双列的说明板块与双列表格不重叠()
+    /// <summary>
+    /// 文件双列表格也不留说明板块：表格右边界就是客户区右边。
+    ///
+    /// <c>UIFilePairLayout</c> 是独立算法（双列各有自己的宽度约束），
+    /// 这里钉住它也不许再给侧栏留位置，否则双列会白窄 200 多像素。
+    /// </summary>
+    [Theory]
+    [InlineData(1200, 800)]
+    [InlineData(800, 600)]
+    [InlineData(640, 480)]
+    public void 文件双列也不留说明板块(int width, int height)
     {
-        foreach (var (w, h) in new[] { (1200, 800), (800, 600), (640, 480), (400, 300) })
-        {
-            var layout = UIFilePairLayout.Compute(w, h);
+        var layout = UIFilePairLayout.Compute(width, height);
 
-            Assert.Equal(layout.ColumnBLeft + layout.ColumnBWidth, layout.BodyRight);
-            Assert.Equal(layout.BodyRight, layout.HelpLeft);
-            Assert.Equal(w - layout.HelpWidth, layout.BodyRight);
-            Assert.True(layout.HelpWidth > 0);
-        }
+        Assert.Equal(0, layout.HelpWidth);
+        Assert.Equal(layout.ColumnBLeft + layout.ColumnBWidth, layout.BodyRight);
+        Assert.Equal(width, layout.BodyRight);
     }
 
     [Theory]
@@ -540,44 +575,6 @@ public sealed class UiCommandBarTests
 
     private static bool Overlaps(UiRect a, UiRect b) =>
         a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
-
-    // ---------------------------------------------------------------- 任务列表不占说明板块（待办 #36）
-
-    /// <summary>
-    /// 任务列表**不给右侧说明板块留宽度**：那块内容 F1 帮助浮层已经全有，
-    /// 留着的 260px 就是白扔（用户明确要求去掉）。
-    /// </summary>
-    [Theory]
-    [InlineData(1100, 720, 96)]
-    [InlineData(1600, 900, 96)]
-    [InlineData(1200, 800, 144)]
-    public void 任务列表不占右侧说明板块(int width, int height, int dpi)
-    {
-        var layout = UiLayout.Compute(width, height, dpi, showHelpPanel: false);
-
-        Assert.Equal(0, layout.HelpWidth);
-
-        // 宽度必须**全部**给明细区，不能留一条黑边（右边界要顶到客户区右边）。
-        Assert.Equal(width, layout.DetailLeft + layout.DetailWidth);
-        Assert.Equal(width, layout.SummaryWidth + layout.DetailWidth);
-
-        // 而且明细区真的拿到了原来给说明板块的那块宽度。
-        var withHelp = UiLayout.Compute(width, height, dpi, showHelpPanel: true);
-
-        Assert.True(
-            layout.DetailWidth > withHelp.DetailWidth,
-            $"去掉说明板块后明细区应该更宽（{layout.DetailWidth} vs {withHelp.DetailWidth}）");
-    }
-
-    /// <summary>其它画面（配置 / 日志 / 双列）仍然保留说明板块 —— 那里没有 F1 之外的入口。</summary>
-    [Fact]
-    public void 其它画面仍然保留说明板块()
-    {
-        var layout = UiLayout.Compute(1200, 800, 96, showHelpPanel: true);
-
-        Assert.True(layout.HelpWidth >= UiLayout.MinHelpWidthPx);
-        Assert.Equal(1200, layout.SummaryWidth + layout.DetailWidth + layout.HelpWidth);
-    }
 
     // ---------------------------------------------------------------- 立即同步（待办 #36）
 
