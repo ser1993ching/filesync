@@ -4524,3 +4524,23 @@ CLI 默认开且**落盘仍是 null**、`--no-auto-sync` / `--auto-sync`、两�
 - test **1796 通过 / 32 跳过 / 0 失败**（1828 总）；
 - `dotnet format --verify-no-changes` 干净；
 - ui-check 14/14 PASS。
+
+### 121.6 发布产物重建 + NativeAOT 冒烟
+
+`tools/release/publish-local.ps1`（注意：必须用 `powershell.exe`，本机没有 `pwsh`）：
+
+| 产物 | 大小 | VERSION.txt commit |
+|---|---|---|
+| `Publish/Release`（框架依赖） | 3 个 exe 各 129,536 B | `550ab82` |
+| `Publish/Release-aot`（NativeAOT） | Host 9.7 MB / Ui 5.2 MB / Launcher 2.4 MB | `550ab82` |
+
+**AOT 真机冒烟**（`Publish/Release-aot/FileSync.Host.exe ipc serve`）：
+
+- `task add` 回显 `"autoSync": true`；
+- 「自动同步：已启用 1 个任务的常驻循环」+「第 1 轮：1 项计划（启动对齐）」；
+- B 侧拿到 `s.txt`；**进程数 1**；
+- 内存：**20.0 MB WS / 10.8 MB Private**（1 个任务 + 自动同步）。
+
+> 对比：调试版 2 个任务 58.7 MB WS；旧形态 1 个任务 = 3 个进程 98 MB。
+> NativeAOT 版的常驻代价已经低到可以忽略。
+
