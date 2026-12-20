@@ -62,7 +62,10 @@ public static class UiFilePair
     /// 做成一个 record 而不是让绘制代码现拼：这样「显示什么」可以在没有窗口的机器上
     /// 穷举断言（与 <see cref="UiTaskColumns"/> 同一套路）。
     /// </summary>
-    /// <param name="Path">相对路径（左右两列共用的那一格）。</param>
+    /// <param name="Path">相对路径（完整路径，筛选与提示用）。</param>
+    /// <param name="Name">**只画这一格的名字**（文件名或目录名，不带上级目录）。</param>
+    /// <param name="Depth">在同步 root 下的层级（直接位于 root 下 = 0）。</param>
+    /// <param name="IsDirectory">是不是目录（绘制时加尾部斜杠 / 图标）。</param>
     /// <param name="TextA">A 侧那一格（大小 + 时间）。</param>
     /// <param name="TextB">B 侧那一格。</param>
     /// <param name="Arrow">中间那一格的方向符号。</param>
@@ -71,12 +74,59 @@ public static class UiFilePair
     /// <param name="IsExcluded">是否被排除规则命中（画成淡色并标注）。</param>
     public readonly record struct Row(
         string Path,
+        string Name,
+        int Depth,
+        bool IsDirectory,
         string TextA,
         string TextB,
         string Arrow,
         string StateText,
         PairDirection Direction,
         bool IsExcluded);
+
+    /// <summary>
+    /// 把相对路径拆成「层级 + 名字」。
+    ///
+    /// ### 为什么必须拆
+    ///
+    /// 之前整行画的是**完整相对路径**（<c>docs\sub\note.md</c>）。层级一深，用户看到的全是
+    /// 一长串斜杠分隔的字符串，**分不清哪些是 root 下的文件、哪些是子目录里的文件**。
+    /// 现在只画名字，层级用缩进表达（资源管理器同款）。
+    ///
+    /// ### 路径分隔符
+    ///
+    /// Host 给的是 Windows 风格相对路径（<c>\</c>）。但为了不依赖单个分隔符，
+    /// 两种都认；末尾的 <c>\</c> 不算一层（目录条目不能因此多算一级）。
+    /// </summary>
+    /// <param name="path">相对路径。</param>
+    /// <returns>层级（root 下直接子项 = 0）、名字、是否目录。</returns>
+    public static (int Depth, string Name, bool IsDirectory) SplitPath(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return (0, string.Empty, false);
+        }
+
+        // 统一成 '/' 再拆：两种分隔符混用时（UNC / 跨平台测试数据）也能算对层级。
+        var normalized = path.Replace('\\', '/');
+        var isDirectory = normalized.EndsWith('/');
+        var trimmed = normalized.Trim('/');
+
+        if (trimmed.Length == 0)
+        {
+            return (0, path.Trim('/', '\\'), isDirectory);
+        }
+
+        var segments = trimmed.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        // 一段都没有（如「.」这种）当作 root 下的一项。
+        if (segments.Length == 0)
+        {
+            return (0, path, isDirectory);
+        }
+
+        return (segments.Length - 1, segments[^1], isDirectory);
+    }
 
     /// <summary>
     /// 把一条预览差异翻译成一行显示。
@@ -90,9 +140,13 @@ public static class UiFilePair
         ArgumentNullException.ThrowIfNull(entry);
 
         var direction = DirectionOf(entry.Category);
+        var (depth, name, isDirectory) = SplitPath(entry.Path);
 
         return new Row(
             entry.Path,
+            name,
+            depth,
+            isDirectory || entry.IsDirectory,
             SideText(entry.LengthA, entry.ModifiedA),
             SideText(entry.LengthB, entry.ModifiedB),
             ArrowOf(direction),
@@ -202,6 +256,46 @@ public static class UiFilePair
         modified is null
             ? "—"
             : modified.Value.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// 每层缩进的宽度（96 DPI 像素基准；绘制时再按 DPI 放大）。
+    ///
+    /// 抽成常量是因为它同时被**绘制**（算文字左边界）和**测试**（断言层级差）用；
+    /// 两处各写一份数字，就会出现「缩进看着有、但层级算错一行」的错位。
+    /// </summary>
+    public const int IndentPerLevelPx = 14;
+
+    /// <summary>最大缩进层级：再深就封顶，否则深层文件会被挤到看不见。</summary>
+    public const int MaxIndentLevel = 8;
+
+    /// <summary>某一层的缩进宽度（96 DPI 基准）。</summary>
+    /// <param name="depth">层级（root 下直接子项 = 0）。</param>
+    /// <returns>像素宽度。</returns>
+    public static int IndentFor(int depth) =>
+        Math.Clamp(depth, 0, MaxIndentLevel) * IndentPerLevelPx;
+
+    /// <summary>
+    /// 这一行在名字前面要画的**树形前缀**：用 ConnectorLine 把层级画出来。
+    ///
+    /// 只靠空白缩进时，深层列表看起来像「无缘无故右移」；加一条竖线后
+    /// 一眼能看出「这一项属于上面那个目录」。
+    /// </summary>
+    /// <param name="depth">层级。</param>
+    /// <param name="isLastInFolder">是否是同级最后一项（决定角标形状）。</param>
+    /// <returns>画在缩进里的前缀字符。</returns>
+    public static string TreePrefix(int depth, bool isLastInFolder = false)
+    {
+        var level = Math.Clamp(depth, 0, MaxIndentLevel);
+
+        // root 直下不加前缀：它们本来就是第一层，加了反而看不清「谁是根本」。
+        if (level == 0)
+        {
+            return string.Empty;
+        }
+
+        // 只画一条竖线 + 角标，不堆满坑（避免中文半角混排把宽度算飞）。
+        return new string(' ', (level - 1) * 2) + (isLastInFolder ? "└ " : "├ ");
+    }
 
     /// <summary>
     /// 按筛选条件决定这一行要不要显示。

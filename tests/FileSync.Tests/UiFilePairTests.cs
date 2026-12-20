@@ -298,4 +298,83 @@ public class UiFilePairTests
             Assert.True(ch < 128, $"'{ch}' 不是 ASCII");
         }
     }
+
+    // ---------------------------------------------------------------- 层级缩进（用户要求）
+
+    /// <summary>
+    /// root 下的直接子项算 0 层。用户要能一眼分清「root 下的文件」和「子目录里的文件」。
+    /// </summary>
+    [Theory]
+    [InlineData(@"readme.txt", 0, "readme.txt")]
+    [InlineData(@"docs\note.md", 1, "note.md")]
+    [InlineData(@"docs\sub\deep.txt", 2, "deep.txt")]
+    [InlineData(@"a\b\c\d\e.txt", 4, "e.txt")]
+    public void 路径拆成层级与名字(string path, int depth, string name)
+    {
+        var (actualDepth, actualName, _) = UiFilePair.SplitPath(path);
+
+        Assert.Equal(depth, actualDepth);
+        Assert.Equal(name, actualName);
+    }
+
+    /// <summary>两种分隔符都认（Host 给 Windows 风格，但测试数据里两种都有）。</summary>
+    [Fact]
+    public void 正斜杠反斜杠都算层级()
+    {
+        Assert.Equal(2, UiFilePair.SplitPath("a/b/c.txt").Depth);
+        Assert.Equal(2, UiFilePair.SplitPath(@"a\b\c.txt").Depth);
+        Assert.Equal(2, UiFilePair.SplitPath(@"a\b/c.txt").Depth);
+    }
+
+    /// <summary>目录条目（末尾带分隔符）不能因此多算一层。</summary>
+    [Fact]
+    public void 目录末尾分隔符不多算层级()
+    {
+        Assert.Equal(0, UiFilePair.SplitPath(@"docs\").Depth);
+        Assert.Equal(1, UiFilePair.SplitPath(@"docs\sub\").Depth);
+        Assert.True(UiFilePair.SplitPath(@"docs\").IsDirectory);
+        Assert.False(UiFilePair.SplitPath(@"docs\f.txt").IsDirectory);
+    }
+
+    /// <summary>整行只画名字，不画完整路径 —— 路径靠缩进表达。</summary>
+    [Fact]
+    public void 行只显示名字不显示完整路径()
+    {
+        var row = UiFilePair.Build(Entry(PreviewCategory.OnlyOnA, path: @"photos\2026\winter\beach.jpg"));
+
+        Assert.Equal("beach.jpg", row.Name);
+        Assert.Equal(3, row.Depth);
+
+        // 完整路径仍保留（筛选与提示要用），只是不画在行里。
+        Assert.Equal(@"photos\2026\winter\beach.jpg", row.Path);
+    }
+
+    /// <summary>层级越深缩进越宽，且线性递增。</summary>
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, UiFilePair.IndentPerLevelPx)]
+    [InlineData(2, UiFilePair.IndentPerLevelPx * 2)]
+    [InlineData(3, UiFilePair.IndentPerLevelPx * 3)]
+    public void 缩进随层级线性递增(int depth, int expected)
+    {
+        Assert.Equal(expected, UiFilePair.IndentFor(depth));
+    }
+
+    /// <summary>缩进有上限：深层文件不能被挤到看不见。</summary>
+    [Fact]
+    public void 缩进有上限()
+    {
+        var capped = UiFilePair.IndentFor(UiFilePair.MaxIndentLevel);
+
+        Assert.Equal(capped, UiFilePair.IndentFor(999));
+        Assert.Equal(capped, UiFilePair.IndentFor(UiFilePair.MaxIndentLevel + 5));
+    }
+
+    /// <summary>root 直下不加树形前缀；子目录项才有。</summary>
+    [Fact]
+    public void root直下不加树形前缀()
+    {
+        Assert.Equal(string.Empty, UiFilePair.TreePrefix(0));
+        Assert.NotEqual(string.Empty, UiFilePair.TreePrefix(1));
+    }
 }

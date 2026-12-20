@@ -3767,3 +3767,85 @@ Host 的 `StartSync` **硬性要求** `PreviewRunId` + `Fingerprint`，执行前
 的年代，而现在 `N` 打开的是 `UiNewTaskView` 快速选框（选 A/B 两个目录就创建，§105），
 脚本按键序列与画面已对不上。属**脚本过时**，不是产品回归；已记入
 `docs/待办清单.md` #37。
+
+
+## 113. 文件清单按层级缩进 + 修好 ui-check 真机脚本（2026-12-20）
+
+### 113.1 文件清单：只画名字，层级用缩进表达
+
+**用户报**：点「打开」看文件清单时，**分不清哪些是 root 下的文件、哪些是子目录里的文件**。
+
+**根因**：那一行画的是**完整相对路径**（`docs\sub\deeper\deepest.txt`）。层级越深，
+就是一长串斜杠分隔的字符串，眼睛没法从字形上读出结构。
+
+**改法**（`UiFilePair`）：
+
+- `Row` 增 `Name`（只画这一格的名字）、`Depth`（层级，root 直接子项 = 0）、`IsDirectory`；
+  完整 `Path` 仍保留（筛选、提示要用），只是不画在行里；
+- 新增 `SplitPath`：把相对路径拆成层级 + 名字。**两种分隔符都认**，
+  末尾 `\` 不算一层（目录条目不能因此多算一级）；
+- 新增 `IndentFor(depth)`：每层 `IndentPerLevelPx = 14`px（96 DPI 基准，绘制时按 DPI 放大），
+  封顶 `MaxIndentLevel = 8` —— 再深也不把文字挤到看不见；
+- 新增 `TreePrefix(depth, isLast)`：`├ ` / `└ ` 树形前缀，root 直下不加。
+- 绘制侧：名字左边界 = 列内边距 + 选中条 + `IndentFor(depth)`；
+  **目录名末尾补 `\` 并用粗体**，目录与文件在字形上也分得开，不只靠缩进。
+
+真机截图（4 层嵌套树）确认缩进逐级递增：
+
+| 行 | 名字 | 相对缩进 | 逻辑层级 |
+|---|---|---:|---|
+| 1 | `docs\` | ~5px | root 下的目录 |
+| 2 | `readme.md` | ~15px | 1 层 |
+| 3 | `sub\` | ~16px | 1 层 |
+| 4 | `deep.txt` | ~26px | 2 层 |
+| 5 | `deeper\` | ~26px | 2 层 |
+| 6 | `deepest.txt` | ~37px | 3 层 |
+| 7 | `top.txt` | 0px | root |
+
+### 113.2 ui-check 真机脚本：从「一直红」修到全绿
+
+**现状**：`tools/ui-check/run-ui-check.ps1` 自 §105 起一直红在
+`task persisted after save`。`git stash` 退回未改动代码复跑同样红 → 是**脚本过时**，不是产品回归。
+
+**根因四条**（逐个踩出来的）：
+
+1. **按键序列对不上画面**：脚本写于「`N` 直接开 17 字段配置页」的年代；§105 起 `N` 打开的是
+   **快速选框**（选 A/B 两个目录就创建），直接打字会掉进不存在的名称框。
+   → 改用 `FileSync.Host task add` 建任务（与 UI 走**同一个 Host 校验路径**），
+   UI 侧只验脚本真能驱动的部分（配置编辑、增删规则、双列、同步、删除、退出）。
+2. **相对选中位置数错**：脚本用「从当前选中项下移 N 次」定位字段；
+   加排除规则会让列表自动滚动、选中位置也变，于是永远数错。
+   → 改成先 `Home` 回首行再下移（并写清 `UiConfigView.BuildFields` 的字段索引表）。
+3. **断言字段名写错**：`tasks.json` 里是 `maxTransferConcurrency`，脚本断言 `maxConcurrency`
+   → 改成真字段名。
+4. **多按一次 Esc**：双列已经 Esc 回过任务列表，删除步骤又按一次 Esc ——
+   而任务列表上的 Esc 是「**退出程序**」，后面的断言全打飞。
+   → 删掉多余那次 Esc，并在注释里写明原因。
+
+**顺带补的验收点**（覆盖这一轮的新功能）：
+
+- `Ctrl+Enter` 触发立即同步：`PostMessage` 造不出真实 Ctrl 状态（UI 用 `GetKeyState` 读），
+  所以 `UiProbe` 新增 `keybd_event` 先按 Ctrl 再发消息；
+- 造一棵 4 层嵌套树，截图看缩进；
+- 断言 **同步真的把 4/4 个嵌套文件复制到 B**（正是用户报的「A 有内容、B 为空」场景）。
+
+**结果**：`exit 0`，14 项 PASS，最后一行 `ALL UI CONFIG CHECKS PASSED`。
+
+### 113.3 门禁
+
+- `dotnet build FileSync.sln`：12 项目，0 error，0 warning；
+- `dotnet test FileSync.sln`：**1732 通过 / 32 跳过 / 0 失败**（总 1764），58 秒
+  （新增 13 项层级测试：拆分、两种分隔符、目录末尾分隔符、缩进线性/封顶、树形前缀）；
+- `dotnet format --verify-no-changes`：干净；
+- 真机 `run-ui-check.ps1`：**14/14 PASS，exit 0**。
+
+### 113.4 踩坑记录：PowerShell 5.1 + Python 编辑脚本
+
+写这个脚本时踩到一个反复出现的坑，值得记下来：
+
+- **PS 5.1 的 `Add-Type @' ... '@` 会解析坏 C# 特性方括号**，必须用 `@" ... "@`
+  （但双引号 here-string 又会插值 `$`，所以带 `$` 的 C# 代码要另存为 `.cs` 文件再 `Add-Type -Path`）；
+- **用 Python 写 PS1/C# 时，Python 的转义会吃掉反斜杠**：`'artifacts\bin'` 在 Python 里
+  变成 `'artifacts\bin'`，`\b` 甚至变成退格字符 `chr(8)` —— 脚本会以极其莫名其妙的方式报错。
+  正确做法是用 `chr(92)` 拼，或者干脆用 `edit` 工具改文本。
+- 重复写 BOM 会让 `powershell -File` 直接 `ParserError`（本次真的发生了一次，两个 BOM）。

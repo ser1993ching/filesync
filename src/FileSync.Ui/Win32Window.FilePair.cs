@@ -1181,21 +1181,31 @@ internal sealed partial class Win32Window
             ? ColorFaint
             : selected ? ColorText : ColorText;
 
-        // ① A 侧：路径 + 大小 · 时间（路径只画一次，两侧共用）。
+        // ① A 侧：缩进 + 名字 + 大小 · 时间。
+        //
+        // ★ 只画**名字**（不是完整相对路径），层级用缩进表达：
+        //   之前画的是 `docs\sub\note.md` 这种长串，用户分不清哪些在 root 下、哪些在子目录里。
+        //   缩进宽度按 DPI 缩放，且与 UiFilePair.IndentFor 同一口径（两边算差 1px 就会看着“没对齐”）。
         var aRight = _pairLayout.ColumnALeft + _pairLayout.ColumnAWidth - padding;
+        var indent = ScaleForDpi(UiFilePair.IndentFor(row.Depth));
+        var barWidth = selected ? ScaleForDpi(UiTaskColumns.SelectionBarWidthPx) : 0;
+        var nameLeft = _pairLayout.ColumnALeft + padding + barWidth + indent;
+
+        // 目录名末尾加分隔符：目录与文件在字形上也分得开（不只靠缩进）。
+        var nameText = row.IsDirectory ? row.Name + "\\" : row.Name;
 
         DrawTextBlock(
             dc,
             new Rect
             {
-                Left = _pairLayout.ColumnALeft + padding + (selected ? UiTaskColumns.SelectionBarWidthPx : 0),
+                Left = nameLeft,
                 Top = textTop,
                 Right = aRight,
                 Bottom = bottom,
             },
-            row.Path,
+            nameText,
             textColor,
-            _fontUi,
+            row.IsDirectory ? _fontBold : _fontUi,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
         // ② 中间：方向箭头（颜色表明这一行的动作）。
