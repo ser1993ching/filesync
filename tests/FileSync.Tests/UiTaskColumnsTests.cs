@@ -31,11 +31,12 @@ public sealed class UiTaskColumnsTests
     {
         var columns = UiTaskColumns.Compute(width, 100);
 
-        Assert.Equal(6, columns.Specs.Count);
+        Assert.Equal(8, columns.Specs.Count);
 
         foreach (var column in new[]
                  {
-                     UiTaskColumn.Name, UiTaskColumn.Direction, UiTaskColumn.State,
+                     UiTaskColumn.Name, UiTaskColumn.RootA, UiTaskColumn.RootB,
+                     UiTaskColumn.Direction, UiTaskColumn.State,
                      UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
                  })
         {
@@ -100,12 +101,14 @@ public sealed class UiTaskColumnsTests
                 UiTaskColumn.Conflicts,
                 UiTaskColumn.State,
                 UiTaskColumn.Direction,
+                UiTaskColumn.RootB,
+                UiTaskColumn.RootA,
             },
             dropOrder);
     }
 
     /// <summary>
-    /// 宽窗口下名称列**拿到剩下的全部宽度**：窗口变宽，名称列变宽，固定列不变。
+    /// 窗口变宽：**名称列与两个目录列一起变宽**，固定列（方向 / 状态 / 冲突 / 恢复 / 上次扫描）不变。
     /// </summary>
     [Fact]
     public void 窗口变宽只加宽名称列()
@@ -117,6 +120,16 @@ public sealed class UiTaskColumnsTests
         var wideName = wide.Find(UiTaskColumn.Name)!.Value;
 
         Assert.True(wideName.Right - wideName.Left > narrowName.Right - narrowName.Left);
+
+        foreach (var column in new[] { UiTaskColumn.RootA, UiTaskColumn.RootB })
+        {
+            var n = narrow.Find(column)!.Value;
+            var w = wide.Find(column)!.Value;
+
+            Assert.True(
+                w.Right - w.Left > n.Right - n.Left,
+                $"{column} 应该随窗口变宽而变宽（目录列吃剩余宽度）");
+        }
 
         foreach (var column in new[]
                  {
@@ -146,26 +159,55 @@ public sealed class UiTaskColumnsTests
         Assert.False(columns.Find(UiTaskColumn.Scanned)!.Value.RightAligned);
     }
 
-    /// <summary>高 DPI 下列宽按比例放大，且仍然不重叠。</summary>
+    /// <summary>
+    /// 高 DPI 下列宽按比例放大，且仍然不重叠。
+    ///
+    /// ★ 不能用固定宽度（如 1100px）断言「状态列一定还在」：高 DPI 下同样的客户区像素
+    /// 装不下同样多的列，丢列是**正确行为**。所以这里改成：
+    /// <list type="number">
+    /// <item>找一个在 96 DPI 与高 DPI 下**都存在**的固定列，断言它的宽度按比例放大；</item>
+    /// <item>无论丢多少列，总不重叠、不越界。</item>
+    /// </list>
+    /// 这样断言的才是「DPI 缩放关系」，而不是「某个宽度下一定保留了哪几列」。
+    /// </summary>
     [Theory]
     [InlineData(120)]
     [InlineData(144)]
     [InlineData(192)]
     public void 高DPI下列宽按比例放大(int scalePercent)
     {
-        const int Width = 1100;
+        // 宽度放大一倍：高 DPI 下也装得下同样多的列，才能比较同一列。
+        const int Width = 2400;
 
         var at96 = UiTaskColumns.Compute(Width, 100);
         var scaled = UiTaskColumns.Compute(Width, scalePercent);
 
         var ratio = scalePercent / 100.0;
 
-        var at96State = at96.Find(UiTaskColumn.State)!.Value;
-        var scaledState = scaled.Find(UiTaskColumn.State)!.Value;
+        var compared = 0;
 
-        Assert.Equal(
-            (int)Math.Round((at96State.Right - at96State.Left) * ratio),
-            scaledState.Right - scaledState.Left);
+        foreach (var column in new[]
+                 {
+                     UiTaskColumn.Direction, UiTaskColumn.State,
+                     UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
+                 })
+        {
+            var a = at96.Find(column);
+            var b = scaled.Find(column);
+
+            if (a is null || b is null)
+            {
+                continue;
+            }
+
+            Assert.Equal(
+                (int)Math.Round((a.Value.Right - a.Value.Left) * ratio),
+                b.Value.Right - b.Value.Left);
+
+            compared++;
+        }
+
+        Assert.True(compared > 0, "至少要有一列能在两种缩放下都比较（否则宽度选得太小）");
 
         AssertColumnsDoNotOverlap(scaled, Width);
     }
@@ -326,6 +368,104 @@ public sealed class UiTaskColumnsTests
         Assert.Equal("ui-check-task", UiTaskColumns.CellText(UiTaskColumn.Name, task));
     }
 
+    // ------------------------------------------------------------------ A / B 两列（用户要求拆开）
+
+    /// <summary>A、B 两个目录各占一列，表头分别是「文件夹 A」「文件夹 B」。</summary>
+    [Fact]
+    public void 目录拆成两列且表头清楚()
+    {
+        Assert.Equal("文件夹 A", UiTaskColumns.HeaderOf(UiTaskColumn.RootA));
+        Assert.Equal("文件夹 B", UiTaskColumns.HeaderOf(UiTaskColumn.RootB));
+
+        var columns = UiTaskColumns.Compute(1400, 100);
+
+        Assert.True(columns.Has(UiTaskColumn.RootA));
+        Assert.True(columns.Has(UiTaskColumn.RootB));
+
+        // A 在 B 左边，且不重叠。
+        var a = columns.Find(UiTaskColumn.RootA)!.Value;
+        var b = columns.Find(UiTaskColumn.RootB)!.Value;
+
+        Assert.True(a.Right <= b.Left, "文件夹 A 必须在文件夹 B 左边且不重叠");
+    }
+
+    /// <summary>目录列原样显示，**不做任何缩短**（路径式省略交给 DrawTextW）。</summary>
+    [Theory]
+    [InlineData(@"D:\work\alpha")]
+    [InlineData(@"\\192.168.1.101\filesync\photos")]
+    [InlineData(@"E:\a\very\long\nested\path\that\should\not\be\pre-shortened")]
+    public void 目录列原样显示不预先截断(string root)
+    {
+        var task = MakeTask(rootA: root, rootB: root + "-b");
+
+        Assert.Equal(root, UiTaskColumns.CellText(UiTaskColumn.RootA, task));
+        Assert.Equal(root + "-b", UiTaskColumns.CellText(UiTaskColumn.RootB, task));
+    }
+
+    /// <summary>空白路径显示破折号，不是空字符串（空白看着像渲染失败）。</summary>
+    [Fact]
+    public void 空路径显示破折号()
+    {
+        var task = MakeTask(rootA: "   ", rootB: "");
+
+        Assert.Equal("—", UiTaskColumns.CellText(UiTaskColumn.RootA, task));
+        Assert.Equal("—", UiTaskColumns.CellText(UiTaskColumn.RootB, task));
+    }
+
+    /// <summary>目录列走路径式省略（在分隔符处缩），其它列走普通末尾省略。</summary>
+    [Fact]
+    public void 目录列用路径式省略()
+    {
+        Assert.True(UiTaskColumns.IsPathColumn(UiTaskColumn.RootA));
+        Assert.True(UiTaskColumns.IsPathColumn(UiTaskColumn.RootB));
+
+        foreach (var column in new[]
+                 {
+                     UiTaskColumn.Name, UiTaskColumn.Direction, UiTaskColumn.State,
+                     UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
+                 })
+        {
+            Assert.False(UiTaskColumns.IsPathColumn(column), $"{column} 不该用路径式省略");
+        }
+    }
+
+    /// <summary>
+    /// 宽窗口下目录列**比概览列（上次扫描）宽得多** —— 用户明确说概览列可以变窄、
+    /// 路径要尽量不截断。
+    /// </summary>
+    [Theory]
+    [InlineData(1200)]
+    [InlineData(1400)]
+    [InlineData(1600)]
+    public void 目录列比概览列宽得多(int width)
+    {
+        var columns = UiTaskColumns.Compute(width, 100);
+
+        var a = columns.Find(UiTaskColumn.RootA)!.Value;
+        var scanned = columns.Find(UiTaskColumn.Scanned)!.Value;
+
+        Assert.True(
+            a.Right - a.Left > (scanned.Right - scanned.Left) * 2,
+            $"{width}px 下目录列（{a.Right - a.Left}）应该远宽于概览列（{scanned.Right - scanned.Left}）");
+    }
+
+    /// <summary>目录列要「尽量不截断」：常见路径长度能整条放下。</summary>
+    [Fact]
+    public void 宽窗口下能放下常见路径()
+    {
+        var columns = UiTaskColumns.Compute(1400, 100);
+        var a = columns.Find(UiTaskColumn.RootA)!.Value;
+        var width = a.Right - a.Left;
+
+        // 半角字符按 ~7px 估（UiCommandBar.UnitWidthPx 同源口径）。
+        const int UnitPx = 7;
+        const string Sample = @"\\192.168.1.101\filesync\photos-2026";
+
+        Assert.True(
+            Sample.Length * UnitPx <= width,
+            $"目录列宽 {width}px 放不下 {Sample.Length} 字符的路径（约需 {Sample.Length * UnitPx}px）");
+    }
+
     /// <summary>数字列是纯数字（不带「冲突」前缀 —— 表头已经说了）。</summary>
     [Fact]
     public void 数字列是纯数字()
@@ -471,12 +611,14 @@ public sealed class UiTaskColumnsTests
         string name = "task",
         int conflicts = 0,
         int recovery = 0,
-        DateTimeOffset? lastScan = null) => new()
+        DateTimeOffset? lastScan = null,
+        string rootA = @"C:\a",
+        string rootB = @"C:\b") => new()
         {
             TaskId = "id-" + name,
             Name = name,
-            RootA = @"C:\a",
-            RootB = @"C:\b",
+            RootA = rootA,
+            RootB = rootB,
             Direction = SyncDirection.TwoWay,
             ConflictPolicy = ConflictPolicy.KeepBoth,
             State = TaskRunState.Idle,

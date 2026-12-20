@@ -88,6 +88,10 @@ internal sealed partial class Win32Window : IDisposable
     private const uint DT_VCENTER = 0x0004;
     private const uint DT_SINGLELINE = 0x0020;
     private const uint DT_END_ELLIPSIS = 0x8000;
+
+    /// <summary>路径式省略（<c>DrawTextW</c> 标志）：在目录分隔符处缩，末尾文件名尽量保住。</summary>
+    private const uint DT_PATH_ELLIPSIS = 0x00004000;
+
     private const uint DT_NOPREFIX = 0x0800;
 
     private const uint CS_HREDRAW = 0x0002;
@@ -229,6 +233,7 @@ internal sealed partial class Win32Window : IDisposable
     public void Dispose()
     {
         CancelFilePairWork();
+        CancelSyncNowWork();
         _windowProc = null!;
         ReleaseFonts();
     }
@@ -294,7 +299,11 @@ internal sealed partial class Win32Window : IDisposable
 
         _dpi = DetectDpi(_windowHandle);
         CreateFonts(_dpi);
-        _layout = UiLayout.Compute(ClientWidth(_windowHandle), ClientHeight(_windowHandle), _dpi);
+        _layout = UiLayout.Compute(
+            ClientWidth(_windowHandle),
+            ClientHeight(_windowHandle),
+            _dpi,
+            showHelpPanel: _screen != UiScreen.TaskList);
 
         // ★ 先把窗口显示出来，再异步取第一页。
         //   之前在这里同步 ReloadPage(0)：Host 不在时窗口要等 3 秒连接超时，
@@ -426,12 +435,28 @@ internal sealed partial class Win32Window : IDisposable
         }
     }
 
+    /// <summary>
+    /// 切画面时重算布局：右侧「快捷键与操作说明」板块**只在非任务列表**上占宽度，
+    /// 画面一变就得重算 —— 否则从任务列表进配置页会出现「说明板块没地方画」，
+    /// 而退回任务列表又会留一条 260px 的黑边。
+    ///
+    /// ★ 不动 <c>_screen</c>，只按**当前** <c>_screen</c> 重算；调用方先设完再看这里。
+    /// </summary>
+    private void RefreshLayoutForScreen()
+    {
+        var width = _windowHandle != IntPtr.Zero ? ClientWidth(_windowHandle) : _layout.ClientWidth;
+        var height = _windowHandle != IntPtr.Zero ? ClientHeight(_windowHandle) : _layout.ClientHeight;
+
+        _layout = UiLayout.Compute(width, height, _dpi, showHelpPanel: _screen != UiScreen.TaskList);
+    }
+
     private void OnSize(IntPtr hwnd)
     {
         _layout = UiLayout.Compute(
             ClientWidth(hwnd),
             ClientHeight(hwnd),
-            _dpi);
+            _dpi,
+            showHelpPanel: _screen != UiScreen.TaskList);
 
         if (_screen == UiScreen.TaskList && _page.Available && _windowHandle == hwnd)
         {
@@ -460,7 +485,11 @@ internal sealed partial class Win32Window : IDisposable
         CreateFonts(_dpi);
 
         // 窗口缩放/换屏后重算布局，125%/150% 下不模糊。
-        _layout = UiLayout.Compute(ClientWidth(hwnd), ClientHeight(hwnd), _dpi);
+        _layout = UiLayout.Compute(
+            ClientWidth(hwnd),
+            ClientHeight(hwnd),
+            _dpi,
+            showHelpPanel: _screen != UiScreen.TaskList);
 
         if (_screen == UiScreen.FilePair)
         {
@@ -612,6 +641,18 @@ internal sealed partial class Win32Window : IDisposable
         }
 
         var shift = (GetKeyState(0x10) & 0x8000) != 0;
+
+        // Ctrl+Enter = 「立即同步」（任务列表 / 文件双列）。
+        // 先于普通 Translate 判：Enter 单按是「打开」，带 Ctrl 才是写盘操作 ——
+        // 两种意图差别很大，不能靠上下文猜，所以用显式修饰键分开。
+        if ((GetKeyState(0x11) & 0x8000) != 0 && virtualKey == UiKeyMap.VkReturn)
+        {
+            Dispatch(virtualKey, UiAction.SyncNow);
+            UpdateScrollBar();
+            InvalidateRect(hwnd, IntPtr.Zero, false);
+            return;
+        }
+
         var action = UiKeyMap.Translate(virtualKey, shift);
 
         Dispatch(virtualKey, action);
@@ -1163,6 +1204,18 @@ internal sealed partial class Win32Window : IDisposable
                 OpenConfigForSelected();
                 break;
 
+            case UiAction.SyncNow:
+                if (TryGetSelectedTask(out var syncTask))
+                {
+                    StartSyncNow(syncTask.TaskId, syncTask.Name);
+                }
+                else
+                {
+                    _taskProblem = "先选中一个任务再同步。";
+                }
+
+                break;
+
             case UiAction.NewTask:
                 // 新建任务只弹一个轻量对话框（选 A/B 两个目录，任务名自动生成），
                 // 17 个高级字段等建完再进配置页改。
@@ -1243,6 +1296,7 @@ internal sealed partial class Win32Window : IDisposable
 
         _config.OpenExisting(response.Config);
         _screen = UiScreen.ConfigDetail;
+        RefreshLayoutForScreen();
         _configScrollTop = 0;
         _taskProblem = null;
         _taskNotice = null;
@@ -1253,6 +1307,7 @@ internal sealed partial class Win32Window : IDisposable
         _logs.Open(taskId, taskName);
         _logReturnScreen = returnScreen;
         _screen = UiScreen.LogView;
+        RefreshLayoutForScreen();
         _logFileScrollTop = 0;
         RequestLogsReload();
     }
@@ -1676,7 +1731,17 @@ internal sealed partial class Win32Window : IDisposable
         var saved = response.Config;
         _newTask.Close();
         _taskProblem = null;
-        _taskNotice = $"已新建任务配置「{saved.Name}」。";
+
+        // ★ 首次配置完成 → 直接开同步（用户点「创建」就是想把 A 的内容弄到 B）。
+        //
+        // 之前只显示「已新建任务配置」就结束，用户以为程序会自动同步，结果什么都没发生
+        // （WORKLOG §111 / 待办 #36）。现在建完立即跑一轮：先只读预览算差异，再提交执行。
+        //
+        // 代价说清楚：这一步会**写文件**（不是预览）—— 但它是新建任务后唯一符合意图的动作，
+        // 且默认策略是 KeepBoth + 删除进回收区，不会静默丢东西。
+        _syncNowResult = null;
+        StartSyncNow(saved.TaskId, saved.Name);
+
         RequestTaskPageReload(0);
         UpdateScrollBar();
     }
@@ -1737,6 +1802,7 @@ internal sealed partial class Win32Window : IDisposable
     {
         _config.Close();
         _screen = UiScreen.TaskList;
+        RefreshLayoutForScreen();
         RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
         UpdateScrollBar();
     }
@@ -2115,7 +2181,8 @@ internal sealed partial class Win32Window : IDisposable
                     DrawTaskDetail(dc);
                     DrawActionBar(
                         dc,
-                        _taskProblem ?? _taskNotice ?? (_page.Available ? null : _page.Problem));
+                        _taskProblem ?? _taskNotice ?? _syncNowProgress ?? _syncNowResult
+                            ?? (_page.Available ? null : _page.Problem));
                     break;
 
                 case UiScreen.ConfigDetail:
@@ -2141,6 +2208,8 @@ internal sealed partial class Win32Window : IDisposable
                     break;
             }
 
+            // 右侧「快捷键与操作说明」板块只在**配置 / 日志 / 文件双列**上常驻；
+            // 任务列表不显示它 —— 任务列表的 F1 帮助浮层已经有完整键位表（用户要求去掉这块）。
             DrawHelpPanel(dc);
 
             // 抽屉是覆盖层：必须画在常驻说明板块之后，否则会被说明板块盖住（只剩一列标签可见）。
@@ -2479,12 +2548,16 @@ internal sealed partial class Win32Window : IDisposable
                 continue;
             }
 
-            // 名称列右侧多留一点：它紧跟着方向列，贴太近会误读成同一个词。
+            // 名称列右侧多留一点：它紧跟着目录列，贴太近会误读成同一个词。
             var right = spec.Column == UiTaskColumn.Name ? spec.Right - ScaleForDpi(6) : spec.Right;
 
+            // 目录列用 DT_PATH_ELLIPSIS：只在**路径分隔符处**截断，末尾的名字部分尽量保住。
+            // 用户要求「尽量不截断名称」，而列宽终究有限；路径式省略比拆掉末尾半拉目录名好读得多。
+            var ellipsis = UiTaskColumns.IsPathColumn(spec.Column) ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS;
+
             var format = spec.RightAligned
-                ? DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
-                : DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+                ? DT_RIGHT | DT_SINGLELINE | DT_VCENTER | ellipsis
+                : DT_LEFT | DT_SINGLELINE | DT_VCENTER | ellipsis;
 
             DrawTextBlock(
                 dc,
@@ -3205,6 +3278,14 @@ internal sealed partial class Win32Window : IDisposable
     private void DrawHelpPanel(IntPtr dc)
     {
         if (_layout.HelpWidth <= 0)
+        {
+            return;
+        }
+
+        // 任务列表不显示常驻说明板块：F1 已经把全部快捷键与操作说明摆出来了，
+        // 再占 260px 就是白扔空间（用户明确要求去掉）。配置 / 日志 / 双列仍保留。
+        // 宽度在 UiLayout.Compute 里就已让给列表区，所以这里直接返回即可，不会留黑边。
+        if (_screen == UiScreen.TaskList)
         {
             return;
         }

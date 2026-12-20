@@ -136,6 +136,10 @@ internal sealed partial class Win32Window
         RefreshPairLayout();
 
         _screen = UiScreen.FilePair;
+
+        // 双列画面上说明板块要在，切画面后必须重算布局（任务列表平时不占那块宽度）。
+        RefreshLayoutForScreen();
+        RefreshPairLayout();
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
 
         StartFilePreview(task.TaskId);
@@ -1605,6 +1609,11 @@ internal sealed partial class Win32Window
         {
             message = $"筛选：{_fileSearchBuffer}▏";
         }
+        else if (_syncNowProgress is not null)
+        {
+            // 「立即同步」进行中优先显示：这是一次**写操作**，用户必须看得出来它正在跑。
+            message = _syncNowProgress;
+        }
         else if (_fileNotice is not null)
         {
             message = _fileNotice;
@@ -1619,6 +1628,10 @@ internal sealed partial class Win32Window
         else if (_filePreviewFailed)
         {
             message = _filePreviewError ?? _files.Problem ?? "预览失败。";
+        }
+        else if (_syncNowResult is not null)
+        {
+            message = _syncNowResult;
         }
         else
         {
@@ -1749,6 +1762,14 @@ internal sealed partial class Win32Window
 
                 break;
 
+            case UiAction.SyncNow:
+                if (_filesTaskId is not null)
+                {
+                    StartSyncNow(_filesTaskId, _filesTaskName);
+                }
+
+                break;
+
             case UiAction.Escape:
                 // 抽屉开着时 Esc 先收抽屉；否则回任务列表。
                 if (_drawerOpen)
@@ -1762,6 +1783,8 @@ internal sealed partial class Win32Window
                 _drawerSaveVersion++;
                 _drawer.Reset();
                 _screen = UiScreen.TaskList;
+                RefreshLayoutForScreen();
+                UpdateScrollBar();
                 RequestTaskPageReload(_selection.PageOffset, keepAbsolute: _selection.AbsoluteIndex);
                 break;
 

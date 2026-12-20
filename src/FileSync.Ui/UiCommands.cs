@@ -108,6 +108,7 @@ public static class UiCommandBar
         UiScreen.TaskList =>
         [
             new(UiAction.Confirm, "打开", "打开选中任务的文件双列对比画面，逐条看两侧差异。", "Enter", Enabled: state.HasSelection),
+            new(UiAction.SyncNow, "立即同步", "马上对这选中的任务跑一轮真实同步：先只读预览算出差异，再按当前策略执行（会写文件）。", "Ctrl+Enter", Enabled: state.HasSelection, Primary: true),
             new(UiAction.NewTask, "新建", "新建任务：选择 A / B 两个目录即可，任务名自动生成，其余用默认值。", "N"),
             new(UiAction.OpenConfig, "编辑配置", "打开选中任务的配置详情，逐字段编辑（校验在 Host）。", "E", Enabled: state.HasSelection),
             new(UiAction.OpenLogs, "日志", "查看选中任务的日志文件与最近完成项。", "L", Enabled: state.HasSelection),
@@ -139,6 +140,7 @@ public static class UiCommandBar
         UiScreen.FilePair =>
         [
             // 类别 / 筛选 / 详细配置 已由文件双列工具条上的控件直接承担（不重复摆按钮）。
+            new(UiAction.SyncNow, "立即同步", "按当前差异执行一轮真实同步（会写文件）。", "Ctrl+Enter", Enabled: state.HasSelection, Primary: true),
             new(UiAction.ToggleHideExcluded, state.HideExcluded ? "显示已排除" : "隐藏已排除", "切换是否隐藏被排除规则跳过的文件。", "Space"),
             new(UiAction.Refresh, "重新分析", "重新发起只读预览，分析两侧差异。", "F5"),
             new(UiAction.Escape, "返回", "返回任务列表；抽屉展开时先收起抽屉。", "Esc"),
@@ -338,6 +340,7 @@ public static class UiShortcuts
             new("Home / End", "跳到首行 / 末行"),
             new("Tab / Shift+Tab", "切换焦点区"),
             new("Enter", "打开选中任务的文件双列对比（双击同效）"),
+            new("Ctrl+Enter", "立即同步选中任务（先预览再执行，会写文件）"),
             new("E", "编辑选中任务的配置"),
             new("N", "新建任务（选择两个目录，任务名自动生成）"),
             new("D", "删除选中任务配置"),
@@ -382,6 +385,7 @@ public static class UiShortcuts
             new("← / →", "切换筛选类别"),
             new("F", "输入路径筛选"),
             new("Space", "切换「隐藏已排除」"),
+            new("Ctrl+Enter", "立即按当前差异执行同步（会写文件）"),
             new("抽屉内 ↑ / ↓", "选抽屉里的行"),
             new("抽屉内 ← / →", "并发数 −/+、切换冲突策略"),
             new("抽屉内 Enter", "输入并发数 / 切换策略 / 编辑或新增规则"),

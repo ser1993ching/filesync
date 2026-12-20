@@ -8,8 +8,14 @@ namespace FileSync.Ui;
 /// <summary>任务列表的列。</summary>
 public enum UiTaskColumn
 {
-    /// <summary>任务名称（唯一永不超过宽的列）。</summary>
+    /// <summary>任务名称。</summary>
     Name = 0,
+
+    /// <summary>A 端同步目录（users 要求与 B 拆成两列）。</summary>
+    RootA,
+
+    /// <summary>B 端同步目录。</summary>
+    RootB,
 
     /// <summary>同步方向。</summary>
     Direction,
@@ -56,20 +62,28 @@ public readonly record struct UiTaskColumnSpec(
 /// </summary>
 public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
 {
-    /// <summary>方向列宽（96 DPI 基准）。</summary>
-    public const int DirectionWidthPx = 72;
+    /// <summary>方向列宽（96 DPI 基准）。要放得下「A→B」三字符。</summary>
+    public const int DirectionWidthPx = 56;
 
     /// <summary>状态列宽（96 DPI 基准）。要放得下「● 恢复中」三个字。</summary>
     public const int StateWidthPx = 78;
 
     /// <summary>数字列宽（96 DPI 基准）。</summary>
-    public const int NumericWidthPx = 48;
+    public const int NumericWidthPx = 42;
 
     /// <summary>上次扫描列宽（96 DPI 基准）。要放得下「12-18 13:20」。</summary>
-    public const int ScannedWidthPx = 104;
+    public const int ScannedWidthPx = 96;
 
     /// <summary>名称列的最小宽度。再窄就说明窗口太窄了。</summary>
-    public const int NameMinWidthPx = 150;
+    public const int NameMinWidthPx = 120;
+
+    /// <summary>
+    /// 目录列（<see cref="UiTaskColumn.RootA"/> / <see cref="UiTaskColumn.RootB"/>）的最小宽度。
+    ///
+    /// ★ 用户要求「名称显示的宽度足够，尽量不截断」，所以目录列按**剩余宽度**等分，
+    /// 不做「固定窄列 + 省略号」那一套；只有窗口真窄到放不下时才按 <see cref="DropOrder"/> 让它们先走。
+    /// </summary>
+    public const int RootMinWidthPx = 140;
 
     /// <summary>列表区左右内边距（96 DPI 基准）。</summary>
     public const int PaddingPx = 10;
@@ -78,9 +92,11 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     public const int GapPx = 8;
 
     /// <summary>
-    /// 窄到放不下时，**按这个顺序丢列**。
+    /// 窄到放不下时，**按这个顺序丢列**（先丢最不重要的）。
     ///
     /// ★ 名称列永不在这个列表里 —— 任务名是这个列表里最重要的信息。
+    /// ★ 目录列排在最后两位：用户明确要「尽量不截断路径」，所以宁可先丢状态 / 方向，
+    ///   也不先丢路径；真窄到没救才砍目录列。
     /// </summary>
     private static readonly UiTaskColumn[] DropOrder =
     [
@@ -89,9 +105,34 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.Conflicts,
         UiTaskColumn.State,
         UiTaskColumn.Direction,
+        UiTaskColumn.RootB,
+        UiTaskColumn.RootA,
     ];
 
-    /// <summary>列宽（96 DPI 基准）。</summary>
+    /// <summary>有固定宽度的列（从宽到窄时按这些宽度扣）。目录列吃剩余宽度，不在这里。</summary>
+    private static readonly UiTaskColumn[] FixedColumns =
+    [
+        UiTaskColumn.Direction,
+        UiTaskColumn.State,
+        UiTaskColumn.Conflicts,
+        UiTaskColumn.Recovery,
+        UiTaskColumn.Scanned,
+    ];
+
+    /// <summary>标题顺序（也是绘制顺序）。</summary>
+    private static readonly UiTaskColumn[] ColumnOrder =
+    [
+        UiTaskColumn.Name,
+        UiTaskColumn.RootA,
+        UiTaskColumn.RootB,
+        UiTaskColumn.Direction,
+        UiTaskColumn.State,
+        UiTaskColumn.Conflicts,
+        UiTaskColumn.Recovery,
+        UiTaskColumn.Scanned,
+    ];
+
+    /// <summary>列宽（96 DPI 基准）。目录列吃剩余宽度，这里返回 0。</summary>
     private static int WidthOf(UiTaskColumn column) => column switch
     {
         UiTaskColumn.Direction => DirectionWidthPx,
@@ -101,6 +142,13 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.Scanned => ScannedWidthPx,
         _ => 0,
     };
+
+    /// <summary>
+    /// 名称列宽占总剩余宽度的比例（剩下给 A / B 两列等分）。
+    ///
+    /// 任务名通常比路径短得多；把大头让给路径，路径才「尽量不截断」。
+    /// </summary>
+    private const double NameShareOfRemainder = 0.34;
 
     /// <summary>
     /// 按可用宽度算列布局。
@@ -121,81 +169,118 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
 
         while (true)
         {
-            var fixedWidth = 0;
+            var remainder = RemainderAfterFixed(availableWidth, dropped, Scaled);
+            var hasRootA = !dropped.Contains(UiTaskColumn.RootA);
+            var hasRootB = !dropped.Contains(UiTaskColumn.RootB);
 
-            foreach (var column in new[] { UiTaskColumn.Direction, UiTaskColumn.State, UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned })
+            var (nameWidth, rootWidth) = SplitRemainder(remainder, hasRootA, hasRootB);
+
+            var nameOk = nameWidth >= Scaled(NameMinWidthPx);
+            var rootOk = !hasRootA || rootWidth >= Scaled(RootMinWidthPx);
+
+            // ★ 已经不能再丢了（dropOrder 用完）就停 —— 否则 dropped.Count 会越界，
+            //   而且把名称列也“丢”掉会让部门永远没有列可画（真机上就是全空表）。
+            if (nameOk && rootOk)
             {
-                if (!dropped.Contains(column))
-                {
-                    fixedWidth += Scaled(WidthOf(column));
-                }
+                return Build(availableWidth, dropped, Scaled);
             }
 
-            var gaps = Scaled(GapPx) * (5 - dropped.Count);
-            var nameWidth = availableWidth - fixedWidth - gaps;
-
-            if (nameWidth >= Scaled(NameMinWidthPx) || dropped.Count >= DropOrder.Length)
+            if (dropped.Count >= DropOrder.Length)
             {
-                return Build(availableWidth, dropped, Scaled, scale);
+                // 窗口真的窄到没救：保留名称列，其他列全丢，名称拿全部宽度。
+                return Build(availableWidth, dropped, Scaled);
             }
 
-            // 还是太窄：按 DropOrder 丢下一列。
-            var next = DropOrder[dropped.Count];
-
-            dropped.Add(next);
+            dropped.Add(DropOrder[dropped.Count]);
         }
     }
 
-    /// <summary>按最终保留的列算出每列的左右边界。</summary>
-    private static UiTaskColumns Build(int availableWidth, HashSet<UiTaskColumn> dropped, Func<int, int> scaled, double scale)
+    /// <summary>
+    /// 把剩余宽度分给「名称 / 目录」：名称占 <see cref="NameShareOfRemainder"/>，
+    /// 剩下的按目录列数量平分。
+    ///
+    /// 单独抽出来是因为 <see cref="Compute"/> 的循环与 <see cref="Build"/> 必须用**同一套算法**，
+    /// 否则“判够不够”与“真画多宽”会不一致（一个边界会让两处结果差 1px，表头与数据列错位）。
+    /// </summary>
+    private static (int NameWidth, int RootWidth) SplitRemainder(int remainder, bool hasRootA, bool hasRootB)
     {
-        _ = scale;
+        var nameShare = hasRootB ? NameShareOfRemainder : hasRootA ? 0.46 : 1.0;
+        var nameWidth = (int)Math.Round(Math.Max(0, remainder) * nameShare);
+        var rootWidth = hasRootB
+            ? (Math.Max(0, remainder) - nameWidth) / 2
+            : hasRootA ? Math.Max(0, remainder) - nameWidth : int.MaxValue;
 
-        var order = new[]
-        {
-            UiTaskColumn.Name,
-            UiTaskColumn.Direction,
-            UiTaskColumn.State,
-            UiTaskColumn.Conflicts,
-            UiTaskColumn.Recovery,
-            UiTaskColumn.Scanned,
-        };
+        return (nameWidth, rootWidth);
+    }
 
-        var specs = new List<UiTaskColumnSpec>(order.Length);
-        var left = scaled(PaddingPx);
-
-        // 先算固定列的总宽，名称列拿剩下的。
+    /// <summary>扣掉固定列与间隔之后，留给「名称 + 目录」的宽度。</summary>
+    private static int RemainderAfterFixed(int availableWidth, HashSet<UiTaskColumn> dropped, Func<int, int> scaled)
+    {
         var fixedWidth = 0;
 
-        foreach (var column in order)
+        foreach (var column in FixedColumns)
         {
-            if (column == UiTaskColumn.Name || dropped.Contains(column))
+            if (!dropped.Contains(column))
             {
-                continue;
+                fixedWidth += scaled(WidthOf(column));
             }
-
-            fixedWidth += scaled(WidthOf(column));
         }
 
-        var gaps = scaled(GapPx) * (order.Length - 1 - dropped.Count);
-        var nameWidth = Math.Max(0, availableWidth - fixedWidth - gaps - scaled(PaddingPx) * 2);
+        var live = 0;
 
-        foreach (var column in order)
+        foreach (var column in ColumnOrder)
         {
-            int width;
-
-            if (column == UiTaskColumn.Name)
+            if (!dropped.Contains(column))
             {
-                width = nameWidth;
+                live++;
             }
-            else if (dropped.Contains(column))
+        }
+
+        var gaps = scaled(GapPx) * Math.Max(0, live - 1);
+
+        return Math.Max(0, availableWidth - fixedWidth - gaps - (scaled(PaddingPx) * 2));
+    }
+
+    /// <summary>按最终保留的列算出每列的左右边界。</summary>
+    private static UiTaskColumns Build(int availableWidth, HashSet<UiTaskColumn> dropped, Func<int, int> scaled)
+    {
+        var remainder = RemainderAfterFixed(availableWidth, dropped, scaled);
+
+        var hasRootA = !dropped.Contains(UiTaskColumn.RootA);
+        var hasRootB = !dropped.Contains(UiTaskColumn.RootB);
+
+        var (nameWidth, _) = SplitRemainder(remainder, hasRootA, hasRootB);
+
+        int rootAWidth = 0;
+        int rootBWidth = 0;
+
+        if (hasRootB)
+        {
+            rootAWidth = (Math.Max(0, remainder) - nameWidth) / 2;
+            rootBWidth = Math.Max(0, remainder) - nameWidth - rootAWidth;
+        }
+        else if (hasRootA)
+        {
+            rootAWidth = Math.Max(0, remainder) - nameWidth;
+        }
+
+        var specs = new List<UiTaskColumnSpec>(ColumnOrder.Length);
+        var left = scaled(PaddingPx);
+
+        foreach (var column in ColumnOrder)
+        {
+            if (dropped.Contains(column))
             {
                 continue;
             }
-            else
+
+            var width = column switch
             {
-                width = scaled(WidthOf(column));
-            }
+                UiTaskColumn.Name => Math.Max(0, nameWidth),
+                UiTaskColumn.RootA => Math.Max(0, rootAWidth),
+                UiTaskColumn.RootB => Math.Max(0, rootBWidth),
+                _ => scaled(WidthOf(column)),
+            };
 
             specs.Add(new UiTaskColumnSpec(
                 column,
@@ -263,6 +348,8 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     public static string HeaderOf(UiTaskColumn column) => column switch
     {
         UiTaskColumn.Name => "名称",
+        UiTaskColumn.RootA => "文件夹 A",
+        UiTaskColumn.RootB => "文件夹 B",
         UiTaskColumn.Direction => "方向",
         UiTaskColumn.State => "状态",
         UiTaskColumn.Conflicts => "冲突",
@@ -287,6 +374,8 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         return column switch
         {
             UiTaskColumn.Name => task.Name,
+            UiTaskColumn.RootA => RootText(task.RootA),
+            UiTaskColumn.RootB => RootText(task.RootB),
             UiTaskColumn.Direction => DirectionText(task.Direction),
             UiTaskColumn.State => StateText(task.State),
             UiTaskColumn.Conflicts => task.PendingConflicts.ToString(CultureInfo.InvariantCulture),
@@ -299,6 +388,24 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
             _ => "",
         };
     }
+
+    /// <summary>
+    /// 目录列的文字：原样显示，**不做缩短**（用户要「尽量不截断名称」）；
+    /// 太长时由绘制层的 <c>DT_PATH_ELLIPSIS</c> 在**路径分隔符处**截断，
+    /// 比从句尾直接切掉半拉文件名好读得多。
+    /// </summary>
+    /// <param name="root">目录路径。</param>
+    /// <returns>要画的文字。</returns>
+    public static string RootText(string root) => string.IsNullOrWhiteSpace(root) ? "—" : root;
+
+    /// <summary>
+    /// 这一列是否按**路径**方式截断（在分隔符处省略，保留末尾文件名）。
+    /// 目录列用 <see cref="RootText"/> 的同源规则，绘制层据此选 <c>DT_PATH_ELLIPSIS</c>。
+    /// </summary>
+    /// <param name="column">列种类。</param>
+    /// <returns>是路径列则 true。</returns>
+    public static bool IsPathColumn(UiTaskColumn column) =>
+        column is UiTaskColumn.RootA or UiTaskColumn.RootB;
 
     /// <summary>
     /// 状态色点：一个字 + 一个颜色。

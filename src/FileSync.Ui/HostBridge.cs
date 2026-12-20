@@ -410,6 +410,112 @@ public static class HostPreview
         return (response.RunId, null);
     }
 
+    /// <summary>
+    /// 按一组预览得到的「运行号 + 观察指纹」发起真实同步（**写操作**）。
+    ///
+    /// ### 为什么必须带这两样东西
+    ///
+    /// Host 侧 <c>StartSync</c> 会**重新扫描并比对指纹**：
+    /// 不一致就拒绝（预览已过期）。这是防「按旧清单执行破坏性操作」的硬约束，
+    /// 所以 UI 不能自己另跑一轮扫描，只能把刚看到的预览原样递回去。
+    ///
+    /// ### 返回值的含义
+    ///
+    /// <c>RunId</c> 非空 = **已受理**（不是已完成）。进度要用
+    /// <see cref="GetProgress"/> 轮询；<c>Accepted = false</c> 表示「不同步」，没有任何写操作。
+    /// </summary>
+    /// <param name="taskId">任务 id。</param>
+    /// <param name="previewRunId">预览运行号。</param>
+    /// <param name="fingerprint">预览给出的观察指纹。</param>
+    /// <param name="decision">冲突策略。</param>
+    /// <param name="pipeName">管道名（null = 默认）。</param>
+    /// <param name="timeoutMs">连接超时。</param>
+    /// <returns>运行号（未受理时为 null）与错误。
+    public static (string? RunId, bool Accepted, string? Error) StartSync(
+        string taskId,
+        string previewRunId,
+        string fingerprint,
+        IpcDecision decision,
+        string? pipeName = null,
+        int timeoutMs = HostBridge.DefaultConnectTimeoutMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(previewRunId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
+
+        var call = HostBridge.Call(
+            new StartSyncRequest
+            {
+                TaskId = taskId,
+                PreviewRunId = previewRunId,
+                Fingerprint = fingerprint,
+                Decision = decision,
+            },
+            pipeName,
+            timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return (null, false, call.Error ?? "Host 没有应答（连接被关闭）。");
+        }
+
+        StartSyncResponse? response;
+
+        try
+        {
+            response = JsonSerializer.Deserialize(call.Line, IpcJsonContext.Default.StartSyncResponse);
+        }
+        catch (JsonException ex)
+        {
+            return (null, false, $"Host 应答不是合法的 JSON：{ex.Message}");
+        }
+
+        if (response is null || !response.Ok)
+        {
+            return (null, false, response?.Error ?? "Host 拒绡了同步请求。");
+        }
+
+        return (response.RunId, response.Accepted, null);
+    }
+
+    /// <summary>取一次运行的进度（预览与同步共用同一套进度契约）。</summary>
+    /// <param name="runId">运行号。</param>
+    /// <param name="pipeName">管道名（null = 默认）。</param>
+    /// <param name="timeoutMs">连接超时。</param>
+    /// <returns>进度快照与错误。
+    public static (RunProgress? Progress, string? Error) GetProgress(
+        string runId,
+        string? pipeName = null,
+        int timeoutMs = HostBridge.DefaultConnectTimeoutMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+
+        var call = HostBridge.Call(
+            new GetRunProgressRequest { RunId = runId },
+            pipeName,
+            timeoutMs);
+
+        if (!call.Ok || call.Line is null)
+        {
+            return (null, call.Error ?? "Host 没有应答（连接被关闭）。");
+        }
+
+        GetRunProgressResponse? response;
+
+        try
+        {
+            response = JsonSerializer.Deserialize(call.Line, IpcJsonContext.Default.GetRunProgressResponse);
+        }
+        catch (JsonException ex)
+        {
+            return (null, $"Host 应答不是合法的 JSON：{ex.Message}");
+        }
+
+        return response?.Ok == true
+            ? (response.Progress, null)
+            : (null, response?.Error ?? "Host 没有返回进度。");
+    }
+
     /// <summary>取预览差异的一页。运行不存在 / 还没算完时返回不可用的页。</summary>
     public static FilePage LoadPage(
         string? runId,

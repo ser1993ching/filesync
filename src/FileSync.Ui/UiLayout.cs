@@ -46,6 +46,9 @@ public enum UiAction
     /// <summary>确认（Enter）：打开配置 / 编辑当前字段 / 循环枚举值。</summary>
     Confirm,
 
+    /// <summary>立即执行一次同步（任务列表 Ctrl+Enter / 双击同效）。</summary>
+    SyncNow,
+
     /// <summary>确认层里的「是」（Y）。</summary>
     Yes,
 
@@ -226,7 +229,13 @@ public readonly record struct UiLayout(
     /// <param name="clientWidth">客户区宽（像素）。</param>
     /// <param name="clientHeight">客户区高（像素）。</param>
     /// <param name="dpi">窗口 DPI（96 = 100%）。</param>
-    public static UiLayout Compute(int clientWidth, int clientHeight, int dpi = 96)
+    /// <param name="showHelpPanel">
+    /// 是否给右侧「快捷键与操作说明」板块留宽度。
+    ///
+    /// ★ 任务列表传 <c>false</c>：那块内容 F1 帮助浮层已经全有（用户明确要求去掉），
+    /// 留下的 260px 直接归列表，长路径才排得开。
+    /// </param>
+    public static UiLayout Compute(int clientWidth, int clientHeight, int dpi = 96, bool showHelpPanel = true)
     {
         // DPI 缩放：120 = 125%，144 = 150%。低于 96 视同 96（系统里没有 72 DPI 的窗口）。
         var scale = Math.Max(96, dpi) / 96.0;
@@ -271,8 +280,9 @@ public readonly record struct UiLayout(
         var remainingAfterSummary = Math.Max(0, width - summaryWidth);
         var detailFloor = Math.Min(MinDetailWidthPx, Math.Max(1, remainingAfterSummary / 2));
         var maxHelp = Math.Max(0, remainingAfterSummary - Math.Max(1, detailFloor));
-        var helpWidth = Math.Clamp(desiredHelp, 0, maxHelp);
+        var helpWidth = showHelpPanel ? Math.Clamp(desiredHelp, 0, maxHelp) : 0;
 
+        // ★ 说明板块宽度为 0 时明细区吃掉全部剩余宽度：不能把 width 算少了再把差额留成黑边。
         var detailWidth = Math.Max(1, width - summaryWidth - helpWidth);
 
 

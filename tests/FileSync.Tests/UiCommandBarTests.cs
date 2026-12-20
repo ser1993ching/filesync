@@ -540,4 +540,106 @@ public sealed class UiCommandBarTests
 
     private static bool Overlaps(UiRect a, UiRect b) =>
         a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
+
+    // ---------------------------------------------------------------- 任务列表不占说明板块（待办 #36）
+
+    /// <summary>
+    /// 任务列表**不给右侧说明板块留宽度**：那块内容 F1 帮助浮层已经全有，
+    /// 留着的 260px 就是白扔（用户明确要求去掉）。
+    /// </summary>
+    [Theory]
+    [InlineData(1100, 720, 96)]
+    [InlineData(1600, 900, 96)]
+    [InlineData(1200, 800, 144)]
+    public void 任务列表不占右侧说明板块(int width, int height, int dpi)
+    {
+        var layout = UiLayout.Compute(width, height, dpi, showHelpPanel: false);
+
+        Assert.Equal(0, layout.HelpWidth);
+
+        // 宽度必须**全部**给明细区，不能留一条黑边（右边界要顶到客户区右边）。
+        Assert.Equal(width, layout.DetailLeft + layout.DetailWidth);
+        Assert.Equal(width, layout.SummaryWidth + layout.DetailWidth);
+
+        // 而且明细区真的拿到了原来给说明板块的那块宽度。
+        var withHelp = UiLayout.Compute(width, height, dpi, showHelpPanel: true);
+
+        Assert.True(
+            layout.DetailWidth > withHelp.DetailWidth,
+            $"去掉说明板块后明细区应该更宽（{layout.DetailWidth} vs {withHelp.DetailWidth}）");
+    }
+
+    /// <summary>其它画面（配置 / 日志 / 双列）仍然保留说明板块 —— 那里没有 F1 之外的入口。</summary>
+    [Fact]
+    public void 其它画面仍然保留说明板块()
+    {
+        var layout = UiLayout.Compute(1200, 800, 96, showHelpPanel: true);
+
+        Assert.True(layout.HelpWidth >= UiLayout.MinHelpWidthPx);
+        Assert.Equal(1200, layout.SummaryWidth + layout.DetailWidth + layout.HelpWidth);
+    }
+
+    // ---------------------------------------------------------------- 立即同步（待办 #36）
+
+    /// <summary>任务列表有「立即同步」按钮，且选中任务时才可用；它就是主操作。</summary>
+    [Fact]
+    public void 任务列表有立即同步按钮()
+    {
+        var withSelection = UiCommandBar
+            .For(UiScreen.TaskList, new UiCommandState(HasSelection: true))
+            .Single(c => c.Action == UiAction.SyncNow);
+
+        Assert.True(withSelection.Enabled);
+        Assert.True(withSelection.Primary);
+        Assert.False(withSelection.Destructive);
+        Assert.Equal("Ctrl+Enter", withSelection.Shortcut);
+
+        var noSelection = UiCommandBar
+            .For(UiScreen.TaskList, new UiCommandState(HasSelection: false))
+            .Single(c => c.Action == UiAction.SyncNow);
+
+        Assert.False(noSelection.Enabled);
+    }
+
+    /// <summary>文件双列上也有「立即同步」（从那里同步最自然：差异就在眼皮底下）。</summary>
+    [Fact]
+    public void 文件双列有立即同步按钮()
+    {
+        var command = UiCommandBar
+            .For(UiScreen.FilePair, new UiCommandState(HasSelection: true))
+            .Single(c => c.Action == UiAction.SyncNow);
+
+        Assert.True(command.Enabled);
+    }
+
+    /// <summary>「立即同步」按钮在窄窗口下也排得进工具条（不能被挤掉）。</summary>
+    [Theory]
+    [InlineData(1100)]
+    [InlineData(900)]
+    [InlineData(760)]
+    public void 立即同步按钮在常见窗口下排得进工具条(int width)
+    {
+        var layout = UiLayout.Compute(width, 700, 96, showHelpPanel: false);
+
+        var commands = UiCommandBar.For(UiScreen.TaskList, new UiCommandState(HasSelection: true));
+        var placements = UiCommandBar.Place(
+            commands,
+            new UiRect(0, layout.CommandBarArea.Top, width, layout.CommandBarArea.Bottom),
+            layout.RowHeight,
+            96);
+
+        Assert.Contains(placements, p => p.Command.Action == UiAction.SyncNow);
+    }
+
+    /// <summary>Ctrl+Enter 必须能翻成同步动作（键位表里没有它就会“点了按钮但键盘不会”）。</summary>
+    [Fact]
+    public void 立即同步的快捷键写入了快捷键目录()
+    {
+        foreach (var screen in new[] { UiScreen.TaskList, UiScreen.FilePair })
+        {
+            var keys = UiShortcuts.For(screen).Select(s => s.Key).ToList();
+
+            Assert.Contains("Ctrl+Enter", keys);
+        }
+    }
 }
