@@ -4210,3 +4210,97 @@ failedPaths: ["file1.txt.filesync-conflict-b", ...]
 ### 117.8 未覆盖
 
 大目录（10 万文件）并发、慢 NAS 并发、开 `--lease` 后的行为、#39 的根因定位。
+
+## 118. #39 根因定位（不是记账错，是缺互斥）+ #40 第 1–2 步落地（2026-12-20）
+
+### 118.1 背景
+
+待办 #39 原先的表述是「冲突副本建好了却报执行失败」「可疑点在 Planner 的 KeepBoth
+动作拆解与 Executor 的失败归因」。用户拍板「按你认为的最优方案执行」后，先复现 + 定位。
+
+### 118.2 复现与真相
+
+**串行场景完全正确**：3 个文件、两侧同改 → `plan {itemCount:3, copyCount:3}`、
+`exec {succeededCount:3, failedCount:0}`，磁盘上 3 个副本（B 侧旧版本）+ 正式路径（A 侧内容）。
+
+**并发场景才失败**：100 个文件，同时起两个 `sync --run`：
+
+| 进程 | totalCount | succeeded | failed | exitCode |
+|---|---|---|---|---|
+| r1 | 100 | 100 | 0 | 0 |
+| r2 | 100 | **0** | **100** | **4** |
+
+磁盘结果**完全正确**（100 个冲突副本齐备、内容正确）。
+
+**结论：不是记账错误，是缺互斥。** r2 拿着自己那份「当时的」计划执行，
+而 r1 已经把目标端改掉了 —— r2 每项都被 `ValidateTargetPreconditionAsync`
+的乐观并发校验拒绝（文件 ID / 完整指纹已变），于是 100 项全记为失败。
+
+同时**纠正实验报告 26 的一处记载**：`failedPaths` 报的是**原路径**
+（`file1.txt`），不是报告里写的副本名。报告据此推测的「失败归因错了」不成立。
+
+**推论**：这条不需要单独「修记账」—— #40 第 2 步的任务级串行化就是它的解法。
+
+### 118.3 #40 第 1 步：`AutoSync` 三态
+
+`TaskDefinition` 新增两个字段（`src/FileSync.Host/TaskDefinition.cs`）：
+
+```csharp
+public bool? AutoSync { get; init; }                 // null = 老任务
+[JsonIgnore] public bool AutoSyncEffective => AutoSync ?? true;
+public long? AutoSyncIntervalTicks { get; init; }    // null = 15 分钟
+```
+
+- **必须是 `bool?`**：字段缺失（升级前的老任务）要与「用户显式关掉」区分开。
+  写成 `bool` 会把缺失反序列化成 `false` → 老任务升级后仍然不自动同步，
+  直接违背产品决策，而且失效得毫无声音。
+- **不升 `schemaVersion`、不写迁移器**：`TaskStore.cs:94-99` 是「版本不匹配直接拒加载」，
+  `docs/已知限制.md` 写的是「程序不会自动迁移」。用缺省值表达迁移，
+  不推翻这句话，也不新增「写一半失败 = 任务清单全丢」的故障面。
+- **`[JsonIgnore]`**：`AutoSyncEffective` 是派生值不是配置，不标会在 `tasks.json`
+  里多出 `autoSyncEffective` 字段，下次加载又当配置读进来 —— 两个字段各说一套。
+
+CLI（`TaskCommands.cs`）：`--auto-sync` / `--no-auto-sync` 互斥（同时给 → 退出码 2）、
+`--auto-sync-interval` 复用 `AuditOptions.TryParseDuration`（`1h`/`15m`/`7d`），
+小于 1 秒拒绝；`task add` / `task list` / `status --json` 都回显 `autoSync`
+（**生效值**，不是 null）与 `autoSyncInterval`。文本输出加一行
+「自动同步：开（无变化时每 15 分钟对账一次）；关掉用 --no-auto-sync」——
+**把默认开说出来**，否则「升级后磁盘自己动」是莫名其妙的惊吓。
+
+### 118.4 #40 第 2 步：任务级串行门闩
+
+新增 `src/FileSync.Host/Ipc/TaskSerialGate.cs`：
+
+| 调用方 | 语义 | 理由 |
+|---|---|---|
+| `AcquireAsync`（手动「立即同步」） | **排队等**（尊重取消） | 用户点下去的动作，跳过等于「点了没反应」 |
+| `TryAcquire`（自动轮次） | **抢不到就跳过**（不排队） | 排队会堆出一堆过时轮次；下一轮周期轮兜底，不丢正确性 |
+
+- 门闩按 taskId 大小写不敏感；`Holder` 用 `Interlocked.Exchange` 保证重复 `Dispose`
+  不会多还一次（否则会有两个并发轮次）。
+- **不用 `lease.json`**：租约是跨进程/跨机器的且要求端点能力 `ReliableLease`；
+  这里是同一进程里的两条代码路径。**两层都要**：进程内用这个，跨进程仍靠租约。
+- 接入点在 `SyncRunManager.RunExecuteAsync`（拿到门闩后才重读定义 + 建 workspace）。
+- **预览不拿门闩**：它只读（写的是自己那个 runId 的预览索引）；执行期间预览拿到旧值，
+  后续指纹校验会兜住 —— 那是已有的 `PreviewExpiredException` 机制。
+- `SyncRunManager` 里原来的 `object _gate` 改名 `_lock`，避免与新字段 `_gate` 撞名。
+
+### 118.5 测试
+
+新增 `tests/FileSync.Tests/AutoSyncConfigTests.cs`（20 项）：
+三态语义（缺失/显式假/显式真）、派生属性不落盘、落盘往返三态保住、
+CLI 默认开且**落盘仍是 null**、`--no-auto-sync` / `--auto-sync`、两开关互斥、
+间隔非法与 0.5s 拒绝、`status --json` 回显、`task list` 回显，
+以及门闩的 6 项（抢不到就跳过、手动排队、重复 Dispose 安全、taskId 大小写不敏感、
+取消等待不卡死、**手动与自动互斥**）。
+
+### 118.6 门禁
+
+- `dotnet build FileSync.sln`：12 项目 0 错误 0 警告；
+- `dotnet test FileSync.sln`：**1777 通过 / 32 跳过 / 0 失败**（1809 总，新增 20 项）；
+- `dotnet format --verify-no-changes`：干净。
+
+### 118.7 下一步
+
+#40 第 3–11 步（抽 `TaskSyncLoop`、`TaskSyncLoopManager`、`ipc serve` 默认拉循环、
+实时生效、UI 勾选、状态可见性、升级提示、文档）。实验目录 `work-39/` 已清理。

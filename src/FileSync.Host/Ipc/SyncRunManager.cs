@@ -43,19 +43,29 @@ public sealed class SyncRunManager : IDisposable
 
     private readonly string _dataRoot;
     private readonly TaskStore _store;
+    private readonly TaskSerialGate _gate;
     private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
-    private readonly object _gate = new();
+    private readonly object _lock = new();
     private bool _disposed;
 
     /// <summary>构造运行管理器。</summary>
     /// <param name="dataRoot">全局数据根目录（任务状态都落在这里）。</param>
-    public SyncRunManager(string dataRoot)
+    /// <param name="gate">
+    /// 进程内任务级串行门闩（与自动同步循环**必须共享同一个实例**）。
+    /// 共享了才能保证「手动立即同步」与「自动轮次」不会同时跑同一任务。
+    /// 不传则自建一份（单元测试 / 单独使用时行为不变）。
+    /// </param>
+    public SyncRunManager(string dataRoot, TaskSerialGate? gate = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(dataRoot);
 
         _dataRoot = Path.GetFullPath(dataRoot);
         _store = new TaskStore(_dataRoot);
+        _gate = gate ?? new TaskSerialGate();
     }
+
+    /// <summary>本管理器使用的任务级门闩（给自动同步循环共享）。</summary>
+    public TaskSerialGate Gate => _gate;
 
     /// <summary>
     /// 启动一次只读预览。
@@ -407,6 +417,16 @@ public sealed class SyncRunManager : IDisposable
         {
             run.SetPhase(IpcRunPhase.Starting);
 
+            // ★ 任务级串行：同一任务同一时刻只允许一个同步轮次（待办 #39）。
+            //
+            // 手动路径是「排队等」而不是「抢不到就跳过」：
+            // 用户点下去的动作，跳过等于「点了没反应」，比等更差。
+            // 等着期间 phase 停在 Starting，UI 能看到「正在等」而不悬空。
+            //
+            // 预览不拿这个门闩：它只读（写的是自己那个 runId 的预览索引），
+            // 执行期间预览即使拿到旧值，也让后续指纹校验抦住 —— 已有机制。
+            using var serial = await _gate.AcquireAsync(run.TaskId, ct).ConfigureAwait(false);
+
             var definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
             var stateRoot = Path.Combine(_dataRoot, "tasks", run.TaskId);
             var task = TaskLoader.BuildOrThrow(definition, stateRoot);
@@ -652,7 +672,7 @@ public sealed class SyncRunManager : IDisposable
 
         List<KeyValuePair<string, RunRecord>> finished;
 
-        lock (_gate)
+        lock (_lock)
         {
             finished = _runs
                 .Where(pair => pair.Value.Finished)

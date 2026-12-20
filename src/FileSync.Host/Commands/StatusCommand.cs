@@ -140,6 +140,15 @@ public static class StatusCommand
                 ["b"] = journalBytesB,
             },
             ["auditInterval"] = definition.AuditIntervalText,
+
+            // 自动同步（#40）：只加新字段，不改旧字段。
+            // autSync 报的是**生效值**（不是落盘里的 null）——
+            // 用户问「到底开没开」时不应该还要自己推演默认值。
+            ["autoSync"] = definition.AutoSyncEffective,
+            ["autoSyncInterval"] = definition.AutoSyncIntervalTicks is { } autoSyncTicks
+                ? AuditOptions.FormatDuration(TimeSpan.FromTicks(autoSyncTicks))
+                : null,
+
             ["auditMaxRuns"] = definition.AuditIntervalTicks is null
                 ? null
                 : definition.AuditMaxRuns ?? AuditOptions.DefaultMaxRuns,

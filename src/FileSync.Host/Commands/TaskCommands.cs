@@ -25,8 +25,9 @@ public static class TaskCommands
             "recycle-days-a", "recycle-days-b",
             "recycle-max-entries-a", "recycle-max-entries-b",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
+            "auto-sync-interval",
         ],
-        ["no-recycle", "i-accept-unrecoverable-deletes", "lease"])
+        ["no-recycle", "i-accept-unrecoverable-deletes", "lease", "auto-sync", "no-auto-sync"])
     {
         MultiValueOptions = ["exclude"],
     };
@@ -161,6 +162,70 @@ public static class TaskCommands
 
         var taskId = parsed.Value("task-id") ?? GenerateTaskId(name);
 
+        // 自动同步开关（产品决策：默认开，且老任务升级后也开）。
+        //
+        // 三态必须分清楚：
+        //   --auto-sync      → true
+        //   --no-auto-sync   → false
+        //   都不给           → null（落盘不写这个字段，读取时按默认开处理）
+        //
+        // 为什么不「都不给就写 true」：落盘写死 true 会让老任务的「从未配置」
+        // 与「用户显式开启」混为一谈，以后想区分两者（比如升级提示只提醒一次）就没有依据了。
+        var autoSyncFlag = false;
+        bool? autoSync = null;
+
+        if (parsed.Has("auto-sync") && parsed.Has("no-auto-sync"))
+        {
+            return CommandOutput.Fail(
+                context,
+                "task.add",
+                ExitCodes.UsageError,
+                "--auto-sync 与 --no-auto-sync 不能同时用。");
+        }
+
+        if (parsed.Has("auto-sync"))
+        {
+            autoSync = true;
+            autoSyncFlag = true;
+        }
+        else if (parsed.Has("no-auto-sync"))
+        {
+            autoSync = false;
+            autoSyncFlag = true;
+        }
+
+        TimeSpan? autoSyncInterval = null;
+
+        if (parsed.Value("auto-sync-interval") is { Length: > 0 } autoSyncIntervalText)
+        {
+            if (!AuditOptions.TryParseDuration(autoSyncIntervalText, out var parsedAutoSyncInterval))
+            {
+                return CommandOutput.Fail(
+                    context,
+                    "task.add",
+                    ExitCodes.UsageError,
+                    $"无法识别的 --auto-sync-interval「{autoSyncIntervalText}」：请用 15m / 1h / 24h 这类写法。");
+            }
+
+            if (parsedAutoSyncInterval < TimeSpan.FromSeconds(1))
+            {
+                return CommandOutput.Fail(
+                    context,
+                    "task.add",
+                    ExitCodes.UsageError,
+                    "--auto-sync-interval 不能小于 1 秒。");
+            }
+
+            autoSyncInterval = parsedAutoSyncInterval;
+        }
+
+        // 只给间隔、不给开关也没有意义：那不是错（间隔总会被未来的开关用上），
+        // 但不提醒的话用户会以为「给了间隔就等于开了自动同步」。
+        var autoSyncIntervalNote = autoSyncInterval is not null && !autoSyncFlag && autoSync is null
+            ? "注意：只给了 --auto-sync-interval，但没给 --auto-sync / --no-auto-sync；"
+                + "自动同步默认就是开的，这个间隔已经对当前默认生效。"
+            : null;
+
         // 凭据（T2.2）：**按侧**指定。
         //
         // 为什么必须分侧：凭据是「某个远端共享的身份」，本地卷根本没有 SMB 会话可建立。
@@ -267,6 +332,8 @@ public static class TaskCommands
             CredentialTargetA = credentialA,
             CredentialTargetB = credentialB,
             Lease = parsed.Has("lease"),
+            AutoSync = autoSync,
+            AutoSyncIntervalTicks = autoSyncInterval?.Ticks,
             Exclude = excludes,
         };
 
@@ -319,6 +386,10 @@ public static class TaskCommands
             ["credentialA"] = definition.CredentialTargetA,
             ["credentialB"] = definition.CredentialTargetB,
             ["lease"] = definition.Lease,
+            ["autoSync"] = definition.AutoSyncEffective,
+            ["autoSyncInterval"] = definition.AutoSyncIntervalTicks is { } ticks
+                ? AuditOptions.FormatDuration(TimeSpan.FromTicks(ticks))
+                : null,
         };
 
         var lines = new List<string>
@@ -341,6 +412,22 @@ public static class TaskCommands
         lines.Add(definition.AuditIntervalText is { } configuredInterval
             ? $"  周期对账：每 {configuredInterval} 一次 / 最多 {EffectiveAuditMaxRuns(definition)} 轮一次"
             : "  周期对账：未启用（可用 --audit-interval 开启）");
+
+        // 自动同步：**把默认开这件事说出来**。
+        // 用户没给任何开关时它也是开的 —— 不说一声的话，
+        // 「升级后磁盘自己动」会变成一个莫名其妙的惊吓。
+        lines.Add(definition.AutoSyncEffective
+            ? $"  自动同步：开"
+                + (definition.AutoSyncIntervalTicks is { } intervalTicks
+                    ? $"（无变化时每 {AuditOptions.FormatDuration(TimeSpan.FromTicks(intervalTicks))} 对账一次）"
+                    : "（无变化时每 15 分钟对账一次）")
+                + "；关掉用 --no-auto-sync。"
+            : "  自动同步：关（可用 --auto-sync 开启）。");
+
+        if (autoSyncIntervalNote is not null)
+        {
+            lines.Add($"  ⚠ {autoSyncIntervalNote}");
+        }
 
         // 排除规则：**写入时就把它实际会匹配什么说清楚**。
         // 写法合法不等于语义符合意图 —— `node_modules` 语法没问题，却排不掉
@@ -440,6 +527,10 @@ public static class TaskCommands
                 ["credentialA"] = task.CredentialTargetA,
                 ["credentialB"] = task.CredentialTargetB,
                 ["lease"] = task.Lease,
+                ["autoSync"] = task.AutoSyncEffective,
+                ["autoSyncInterval"] = task.AutoSyncIntervalTicks is { } listTicks
+                    ? AuditOptions.FormatDuration(TimeSpan.FromTicks(listTicks))
+                    : null,
 
                 // 排除规则（T4.5）：如实列出（用户要能看见「哪些路径被排除了」）。
                 ["exclude"] = JsonEnvelope.ToArray(task.Exclude),

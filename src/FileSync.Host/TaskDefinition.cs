@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Tasks;
 
@@ -130,6 +131,45 @@ public sealed record TaskDefinition
     /// 能力不成立时运行时明确拒绝（退出码 3）并告知，**不得假装互斥**。
     /// </summary>
     public bool Lease { get; init; }
+
+    /// <summary>
+    /// 是否加入常驻自动同步。
+    ///
+    /// ★ <b>必须是 <c>bool?</c> 而不能是 <c>bool</c></b>：
+    /// 字段缺失（升级前的老任务）必须能与「用户显式关掉」区分开。
+    /// 用 <c>bool</c> 的话反序列化会把缺失当成 <c>false</c>，
+    /// 结果就是「升级后老任务仍然不会自动同步」—— 直接违背产品决策
+    /// （默认开，且老任务也要自动同步）。
+    ///
+    /// <c>null</c> = 老任务，按下开处理（见 <see cref="AutoSyncEffective"/>）。
+    /// <c>true</c> / <c>false</c> = 用户显式选择。
+    ///
+    /// 为什么不升 <c>schemaVersion</c>：升版就得写迁移器，
+    /// 而迁移器本身是新的故障面（写一半失败 = 任务清单全丢），
+    /// 还会推翻 <c>docs/已知限制.md</c> 里「程序不会自动迁移」那句承诺。
+    /// </summary>
+    public bool? AutoSync { get; init; }
+
+    /// <summary>
+    /// 自动同步的**实际生效值**：显式配置优先，字段缺失（老任务）视为开启。
+    ///
+    /// 读代码时请用这个属性而不是直接读 <see cref="AutoSync"/>，
+    /// 否则把 <c>null</c> 当 <c>false</c> 用，就等于把老任务的自动同步静默关掉了。
+    ///
+    /// <c>[JsonIgnore]</c>：它是**派生值**，不是配置。
+    /// 不标的话 <c>tasks.json</c> 里会多出一个 <c>autoSyncEffective</c> 字段，
+    /// 下次加载时还会被当配置读进来 —— 两个字段各说一套，迟早出歧义。
+    /// </summary>
+    [JsonIgnore]
+    public bool AutoSyncEffective => AutoSync ?? true;
+
+    /// <summary>
+    /// 自动同步在「无变化时」的周期对账间隔，以 <see cref="TimeSpan.Ticks"/> 保存；
+    /// null = 用默认值（15 分钟，<c>MonitorLoopOptions.Interval</c>）。
+    ///
+    /// 变化触发的实时轮次不受这个值影响（那是 1 秒轮询脏标记）。
+    /// </summary>
+    public long? AutoSyncIntervalTicks { get; init; }
 
     /// <summary>
     /// 预留字段：排除规则（过滤功能**尚未实现**，见任务计划 T4.5）。
