@@ -141,6 +141,32 @@ public sealed class UiConfigViewTests
         Assert.Equal("改名", view.Draft.Name);
     }
 
+    /// <summary>
+    /// ★ 选中一条排除规则时，提示里必须把「这条规则实际能排掉什么」回显出来。
+    ///
+    /// 光给语法说明不够：<c>node_modules</c> 语法合法却排不掉 <c>node_modules/pkg.js</c>，
+    /// 而 UI 是用户唯一能看到带 ⚠ 警告的地方（status 命令行很多人不看）。
+    /// </summary>
+    [Fact]
+    public void 排除规则提示回显实际生效范围()
+    {
+        var missingSlash = new UiConfigField("exclude:0", "排除规则 1", "node_modules", UiConfigFieldKind.ExcludeRule, 0);
+        var hint = UiConfigView.FieldHint(missingSlash);
+
+        Assert.Contains("⚠", hint, StringComparison.Ordinal);
+        Assert.Contains("node_modules/", hint, StringComparison.Ordinal);
+
+        // 写对了就不该吓用户。
+        var correct = new UiConfigField("exclude:0", "排除规则 1", "node_modules/", UiConfigFieldKind.ExcludeRule, 0);
+        Assert.DoesNotContain("⚠", UiConfigView.FieldHint(correct), StringComparison.Ordinal);
+
+        // 单段通配现在自动跨层，也不再警告。
+        var wildcard = new UiConfigField("exclude:0", "排除规则 1", "*.log", UiConfigFieldKind.ExcludeRule, 0);
+        var wildcardHint = UiConfigView.FieldHint(wildcard);
+        Assert.DoesNotContain("⚠", wildcardHint, StringComparison.Ordinal);
+        Assert.Contains("任意层级", wildcardHint, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void 新增与删除排除规则只改草稿()
     {

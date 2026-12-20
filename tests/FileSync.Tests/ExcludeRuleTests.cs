@@ -90,7 +90,9 @@ public sealed class ExcludeRuleTests : IDisposable
     [Theory]
     [InlineData("*.tmp", "a.tmp", true)]
     [InlineData("*.tmp", "a.txt", false)]
-    [InlineData("*.tmp", "dir/a.tmp", false)] // '*' 不跨 '/'
+    [InlineData("*.tmp", "dir/a.tmp", true)] // ★ 单段通配自动跨层（等价 **/*.tmp）
+    [InlineData("*.tmp", "a/b/c/a.tmp", true)]
+    [InlineData("*.tmp", "dir/a.tmp.bak", false)]
     [InlineData("**/*.tmp", "dir/a.tmp", true)]
     [InlineData("**/*.tmp", "a.tmp", true)]
     [InlineData("a?.txt", "ab.txt", true)]

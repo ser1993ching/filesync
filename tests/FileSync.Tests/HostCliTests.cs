@@ -110,6 +110,36 @@ public sealed class HostCliTests : IDisposable
         Assert.Contains("*.tmp", list.Output, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// ★ 漏写末尾 <c>/</c> 的目录名规则，写入那一刻就要警告。
+    ///
+    /// <c>node_modules</c> 语法合法、也能存，但只匹配根层同名项 —— 用户以为排掉了
+    /// 整个依赖目录，实际全量同步。等用户到 status 里发现时可能已跑过几轮全量。
+    /// 而 <c>*.log</c> 这类单段通配现在自动跨层，不该再报警告。
+    /// </summary>
+    [Fact]
+    public void 排除规则_漏写末尾斜杠_写入时给出警告与正确写法()
+    {
+        var result = Run(
+            "task", "add",
+            "--name", "漏写斜杠",
+            "--root-a", _rootA,
+            "--root-b", _rootB,
+            "--exclude", "node_modules",
+            "--exclude", "*.log");
+
+        Assert.Equal(ExitCodes.Success, result.Code);
+
+        var text = string.Join('\n', result.Output);
+
+        // 目录名漏写 '/'：必须警告并给出正确写法。
+        Assert.Contains("⚠", text, StringComparison.Ordinal);
+        Assert.Contains("node_modules/", text, StringComparison.Ordinal);
+
+        // 单段通配自动跨层，说明里说的是「任意层级」而非警告。
+        Assert.Contains("任意层级", text, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void 排除规则_写法非法_返回2_且不建任务()
     {

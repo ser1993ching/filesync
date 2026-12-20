@@ -3957,3 +3957,91 @@ C:\Users\someone\Documents\Projects\filesync\photos\2026\trip
 
 > 教训：改「份额分配」这种互相牵扯的宽度算法时，`Compute`（判够不够）与 `Build`（真画多宽）
 > 必须继续共用一个函数。§112 已经为此踩过一次（差 1px 导致表头与数据列错位）。
+
+## 115. 排除规则：单段通配自动跨层 + 漏写 `/` 三处回显警告（2026-12-20）
+
+### 115.1 背景：一条真实的静默失效
+
+用户问「排除规则能不能排除下层文件夹」，调研中发现两个问题：
+
+1. **`*.log` 只匹配根层**。用户写 `*.log` 想的是「所有日志」，实际只排掉了根目录下那两三个，
+   深层的照常同步 —— 这就是项目最不能接受的「静默漏同步」。
+2. **漏写末尾 `/` 会静默不递归**。`node_modules` 语法合法、能存进去，但只匹配根层同名项；
+   写对了才知道要 `node_modules/`。`DescribeScope()` 早就带 ⚠，但**只在 `status` 和
+   `task add` 的命令行输出里** —— UI 用户根本看不到。
+
+### 115.2 改法一：`*.log` 这类单段通配自动跨任意层
+
+新增 `ExcludeRule.IsRecursiveWildcard`：**写法只有一段 + 含通配符 + 不带末尾 `/`**
+→ 等价于 `**/*.log`。
+
+匹配实现（`ExcludeRuleSet.Matches`）走一条单独分支：
+
+```csharp
+else if (rule.IsRecursiveWildcard)
+{
+    // 只比最后一段 —— 前面的 ** 允许吞掉任意层（含 0 层）
+    matched = MatchSegment(rule.Segments[0], segments[^1], Comparison);
+}
+```
+
+**为什么不给「不带通配符的单段名」也自动递归**：`node_modules` 更像一个具体的文件/目录名，
+自动递归会让「只想排掉根层那一个同名文件」变得无法表达。所以这条保留原语义 + ⚠ 警告，
+用户想排整个目录就写 `node_modules/`（只有这一种写法能触发扫描层剪枝，见 §115.4）。
+
+真机验证（`work-excl/`，3 个日志分布在 root / `sub/` / `sub/deep/`）：
+规则 `*.log` + `node_modules` + `build/` → 同步后 B 侧只有 `root.txt` 和
+`node_modules/x.js`，**3 个日志一个都没过来**，`node_modules/x.js` 过来了（正是警告说的那件事）。
+
+### 115.3 改法二：漏写 `/` 的警告铺到三处
+
+| 位置 | 改法 |
+|---|---|
+| `task add` 命令行 | 逐条 `DescribeScope()` + **汇总一句**「有 N 条规则没写末尾 '/'…`node_modules` → `node_modules/`」 |
+| `status` | 同上 |
+| **UI 配置页** | `UiConfigView.FieldHint` 在 `ExcludeRule` 字段上追加「当前这条 → {DescribeScope()}」 |
+
+汇总那一条是刻意加的：逐条 ⚠ 淹没在长列表里容易被扫过去，而这类误写的后果是整目录没排掉。
+
+UI 侧的判断用 `field.Value.Contains('（')` 跳过 `（空）` 占位，避免把占位符当规则解析。
+
+真机 `task add` 输出：
+
+```
+排除规则（3 条）：
+  node_modules
+    ⚠ 只匹配根目录下同名文件/目录（不递归）。想排掉整个目录请写成 "node_modules/"
+  *.log
+    任意层级匹配：等价于 "**/*.log"（任何目录深度都命中）
+  build/
+    目录前缀：匹配 build/ 这个目录及其下所有内容
+  ⚠ 有 1 条规则没写末尾 '/'，只匹配根目录下同名项，不会递归：node_modules → node_modules/。
+```
+
+### 115.4 没变的部分（明确记录，避免误以为也改了）
+
+- **扫描层剪枝仍只认目录前缀**：`CoversSubtree` 只看 `IsDirectoryPrefix`。
+  `*.log` 自动跨层**不触发剪枝** —— 它匹配的是文件，剪枝对象是目录，两者不冲突。
+- **`Signature()` 仍按原始 `Pattern` 算**：`*.log` 与 `**/*.log` 语义等价但签名不同。
+  后果只是一次多余的全量重扫（签名不匹配 → 旧 checkpoint 作废），**不影响正确性**。
+  没有归一化：归一化会让「用户看到的规则文本」和「参与签名的文本」分家，将来改语义更容易出错。
+- **排除项仍默认出现在文件双列清单里**（淡色 + 状态「已排除」），Space 切换隐藏。
+
+### 115.5 门禁
+
+- `dotnet build FileSync.sln`：12 项目，0 error，0 warning；
+- `dotnet test FileSync.sln`：**1754 通过 / 32 跳过 / 0 失败**（总 1786）；
+- `dotnet format --verify-no-changes`：干净。
+
+### 115.6 测试改动
+
+- `ExcludeRuleTests`：`*.tmp` 对 `dir/a.tmp` 由 `false` → **`true`**（语义变更点），
+  另加 `a/b/c/a.tmp` 与反向用例 `dir/a.tmp.bak`；
+- `ExcludeRuleScopeTests`：
+  - 「不带斜杠的通配规则_必须警告不跨目录」→ **「单段通配规则_自动跨层不带警告」**；
+  - `匹配行为与说明一致` 里 `*.log` + `sub/x.log` 由 `false` → **`true`**；
+  - 新增 `单段通配与双星前缀完全等价`（4 组深度，两种写法必须同生共死）；
+  - `LooksLikeDirectoryName` 的 ⚠ 断言收窄到只剩 `node_modules` 这一种；
+- `UiConfigViewTests`：新增 `排除规则提示回显实际生效范围`（漏 `/` 有 ⚠ 且给正确写法、
+  写对了不带 ⚠、`*.log` 说「任意层级」）；
+- `HostCliTests`：新增 `排除规则_漏写末尾斜杠_写入时给出警告与正确写法`。

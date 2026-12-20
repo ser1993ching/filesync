@@ -357,6 +357,17 @@ public static class TaskCommands
                 lines.Add($"    {rule.Pattern}");
                 lines.Add($"      {rule.DescribeScope()}");
             }
+
+            // ★ 写入那一刻就把「漏写 '/'」指出来：等用户去 status 里发现就太晚了，
+            //   中间可能已经跑过几轮全量同步。
+            var missingSlash = set.Rules.Where(rule => rule.LooksLikeDirectoryName).ToList();
+            if (missingSlash.Count > 0)
+            {
+                lines.Add(
+                    "    ⚠ 有 " + missingSlash.Count + " 条规则没写末尾 '/'，只匹配根目录下同名项，不会递归："
+                    + string.Join("、", missingSlash.Select(rule => rule.Pattern + " → " + rule.Pattern + "/"))
+                    + "。");
+            }
         }
 
         return CommandOutput.Succeed(

@@ -43,14 +43,19 @@ public sealed class ExcludeRuleScopeTests
         Assert.Contains("⚠", text, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// ★ 单段通配规则（<c>*.log</c>）按「任意层级」匹配，与 <c>**/*.log</c> 等价。
+    ///
+    /// 旧语义是「只匹配根下」，用户以为写了「所有日志」实际只排掉了根层那两三个 ——
+    /// 静默漏同步。现在改成自动跨层，并且回显要把这件事说清楚（不能带 ⚠）。
+    /// </summary>
     [Fact]
-    public void 不带斜杠的通配规则_必须警告不跨目录()
+    public void 单段通配规则_自动跨层不带警告()
     {
         var text = Parse("*.log").DescribeScope();
 
-        Assert.Contains("只匹配根目录下", text, StringComparison.Ordinal);
-        Assert.Contains("**/", text, StringComparison.Ordinal);
-        Assert.Contains("⚠", text, StringComparison.Ordinal);
+        Assert.Contains("任意层级", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("⚠", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -91,7 +96,8 @@ public sealed class ExcludeRuleScopeTests
     [InlineData("node_modules/", "node_modules/pkg.js", true)]
     [InlineData("node_modules", "node_modules", true)]
     [InlineData("*.log", "x.log", true)]
-    [InlineData("*.log", "sub/x.log", false)]
+    [InlineData("*.log", "sub/x.log", true)]
+    [InlineData("*.log", "a/b/c/x.log", true)]
     [InlineData("**/*.log", "sub/x.log", true)]
     [InlineData("**/*.log", "a/b/c/x.log", true)]
     [InlineData("dist/", "dist/a/b.js", true)]
@@ -104,9 +110,27 @@ public sealed class ExcludeRuleScopeTests
 
         // 说明里带 ⚠ 的那些，正好就是「用户可能以为能匹配、实际不能」的那几种写法。
         var describe = Parse(pattern).DescribeScope();
-        if (!expected && pattern is "node_modules" or "*.log")
+        if (!expected && pattern == "node_modules")
         {
             Assert.Contains("⚠", describe, StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>
+    /// ★ <c>*.log</c> 与 <c>**/*.log</c> 行为完全等价（含根下与任意深度）。
+    ///
+    /// 两种写法应该在所有深度上同生共死；只要有一处分歧，说明「自动跨层」没做实。
+    /// </summary>
+    [Theory]
+    [InlineData("x.log")]
+    [InlineData("sub/x.log")]
+    [InlineData("a/b/c/x.log")]
+    [InlineData("a/b/c/x.txt")]
+    public void 单段通配与双星前缀完全等价(string path)
+    {
+        var shortForm = new ExcludeRuleSet(["*.log"]).Matches(RelativePath.Parse(path));
+        var longForm = new ExcludeRuleSet(["**/*.log"]).Matches(RelativePath.Parse(path));
+
+        Assert.Equal(longForm, shortForm);
     }
 }

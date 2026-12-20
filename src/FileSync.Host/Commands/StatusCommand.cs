@@ -277,6 +277,17 @@ public static class StatusCommand
             lines.Add($"      {rule.DescribeScope()}");
         }
 
+        // ★ 漏写末尾 '/' 的汇总提醒：逐条 ⚠ 容易淹没在长列表里，
+        //   而这类误写的后果是「整个目录没排掉、全量同步」—— 必须再说一句。
+        var missingSlash = set.Rules.Where(rule => rule.LooksLikeDirectoryName).ToList();
+        if (missingSlash.Count > 0)
+        {
+            lines.Add(
+                "    ⚠ 有 " + missingSlash.Count + " 条规则没写末尾 '/'，只匹配根目录下同名项，不会递归："
+                + string.Join("、", missingSlash.Select(rule => rule.Pattern + " → " + rule.Pattern + "/"))
+                + "。只想匹配根层那一个文件/目录时保持现状即可。");
+        }
+
         // 写法非法而被跳过的规则必须**明确报出来** —— 构造期不抛，跳过就是静默失效。
         var parsedCount = set.Count;
         if (parsedCount != definition.Exclude.Count)

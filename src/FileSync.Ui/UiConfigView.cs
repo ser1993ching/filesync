@@ -1,6 +1,7 @@
 using System.Globalization;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Ui;
@@ -799,7 +800,18 @@ public sealed class UiConfigView
 
         if (field.Kind == UiConfigFieldKind.ExcludeRule)
         {
-            return "排除规则：相对路径通配（如 *.tmp、build/、**/node_modules/）。";
+            const string Syntax = "排除规则：相对路径通配（* 与 ? 不跨 /；** 跨任意层；末尾 / = 整个目录；*.log 这类单段通配自动跨任意层）。";
+
+            // ★ 选中某条规则时，把**这条规则实际能排掉什么**回显出来。
+            //   光给语法说明不够：「node_modules」语法合法却排不掉 node_modules/pkg.js，
+            //   而这种误写是静默的 —— 用户以为排掉了，实际全量同步。
+            if (!field.Value.Contains('（', StringComparison.Ordinal)
+                && ExcludeRuleSet.TryParse(field.Value, out var rule, out _))
+            {
+                return Syntax + "当前这条 → " + rule.DescribeScope();
+            }
+
+            return Syntax;
         }
 
         return field.Key switch

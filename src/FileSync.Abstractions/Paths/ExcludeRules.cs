@@ -13,7 +13,16 @@ namespace FileSync.Abstractions.Paths;
 /// <item><c>?</c>：一段里的恰好一个字符；</item>
 /// <item><c>**</c>：**整段**的 <c>*</c>，跨任意层目录（含 0 层）；</item>
 /// <item>末尾 <c>/</c>：目录前缀 —— 匹配该目录本身及其下所有内容。</item>
+/// <item>★ **只写一段的通配规则（如 <c>*.log</c>）自动跨任意层**：
+///   等价于 <c>**/*.log</c>，匹配任意层级下的 <c>.log</c> 文件。</item>
 /// </list>
+///
+/// <para>
+/// 最后一条是刻意的「所见即所得」：用户写 <c>*.log</c> 时想的是「所有日志」，
+/// 不是「根目录下那一个日志」。旧语义（只匹配根下）是静默失效的来源 ——
+/// 只有一种情况仍按「根下」解释：<b>不带任何通配符的单段名字</b>（<c>node_modules</c>），
+/// 因为那更像一个具体的文件/目录名，写成目录要加 <c>/</c>（这种情况会给出 ⚠ 警告）。
+/// </para>
 ///
 /// **不做**正则、不做取反（<c>!</c>）、不做嵌套规则文件、不做大小写敏感开关。
 /// 理由：规则是「用户以为排掉了什么」与「实际排掉了什么」之间的契约 ——
@@ -35,6 +44,28 @@ public sealed record ExcludeRule
     /// <summary>按 <c>/</c> 分段后的模式段。</summary>
     public required IReadOnlyList<string> Segments { get; init; }
 
+    /// <summary>模式里是否含通配符（<c>*</c> 或 <c>?</c>）。</summary>
+    public bool HasWildcard => Segments.Any(static s =>
+        s.Contains('*', StringComparison.Ordinal) || s.Contains('?', StringComparison.Ordinal));
+
+    /// <summary>
+    /// 是否是**隐式跨层**的通配规则（写法只有一段、含通配符、不带末尾 <c>/</c>）。
+    ///
+    /// 例如 <c>*.log</c>、<c>~$*</c>、<c>temp?</c> —— 这些按「任意层级」匹配，
+    /// 与显式写成 <c>**/*.log</c> 完全等价。用户写通配时想的是「所有这类文件」，
+    /// 不是「根目录下那一个」；按根下解释是静默漏同步的来源。
+    /// </summary>
+    public bool IsRecursiveWildcard => !IsDirectoryPrefix && Segments.Count == 1 && HasWildcard;
+
+    /// <summary>
+    /// 目录前缀里**一段目录名都不含通配符**（即这条规则只可能命中「真正的某个目录」）。
+    /// 用于「漏写 <c>/</c> 就静默不递归」的 ⚠ 警告判定：
+    /// 只有「像目录名」的写法才警告，通配写法已经自动跨层，不该再吓用户。
+    /// </summary>
+    public bool LooksLikeDirectoryName => !IsDirectoryPrefix
+        && Segments.Count == 1
+        && !HasWildcard;
+
     /// <summary>
     /// 这条规则**实际会匹配什么**的一句话说明（回显给用户看）。
     ///
@@ -55,8 +86,10 @@ public sealed record ExcludeRule
             return $"目录前缀：匹配 {Pattern} 这个目录及其下所有内容";
         }
 
-        var hasWildcard = Segments.Any(s => s.Contains('*', StringComparison.Ordinal)
-            || s.Contains('?', StringComparison.Ordinal));
+        if (IsRecursiveWildcard)
+        {
+            return $"任意层级匹配：等价于 \"**/{Pattern}\"（任何目录深度都命中）";
+        }
 
         if (Segments.Contains("**", StringComparer.Ordinal))
         {
@@ -65,16 +98,12 @@ public sealed record ExcludeRule
 
         var depth = Segments.Count;
 
-        if (!hasWildcard)
+        if (LooksLikeDirectoryName)
         {
-            return depth == 1
-                ? "⚠ 只匹配根目录下同名文件/目录（不递归）。想排掉整个目录请写成 \"" + Pattern + "/\""
-                : $"⚠ 精确匹配 {depth} 层路径（段数必须相等，不递归）";
+            return "⚠ 只匹配根目录下同名文件/目录（不递归）。想排掉整个目录请写成 \"" + Pattern + "/\"";
         }
 
-        return depth == 1
-            ? "⚠ 只匹配根目录下的同名项（不跨目录）。想匹配任意层级请加 \"**/\" 前缀"
-            : $"匹配 {depth} 层路径（段数必须相等）";
+        return $"⚠ 精确匹配 {depth} 层路径（段数必须相等，不递归）";
     }
 }
 
@@ -155,9 +184,23 @@ public sealed class ExcludeRuleSet
 
         foreach (var rule in _rules)
         {
-            var matched = rule.IsDirectoryPrefix
-                ? MatchPrefix(rule.Segments, segments, Comparison)
-                : MatchSegments(rule.Segments, 0, segments, 0, Comparison);
+            bool matched;
+
+            if (rule.IsDirectoryPrefix)
+            {
+                matched = MatchPrefix(rule.Segments, segments, Comparison);
+            }
+            else if (rule.IsRecursiveWildcard)
+            {
+                // <c>*.log</c> 等价于 <c>**/*.log</c>：前面的 ** 允许吞掉任意层（含 0 层）。
+                // 不这样做的后果是静默漏同步 —— 用户以为写的是「所有日志」，
+                // 实际只匹配到了根目录下那一两个。
+                matched = MatchSegment(rule.Segments[0], segments[^1], Comparison);
+            }
+            else
+            {
+                matched = MatchSegments(rule.Segments, 0, segments, 0, Comparison);
+            }
 
             if (matched)
             {
