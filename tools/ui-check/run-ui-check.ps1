@@ -236,7 +236,12 @@ try {
 
     Log 'step 1: create task via CLI (same Host validation path the UI uses)'
     $hostExe = Join-Path $RepoRoot 'artifacts\bin\FileSync.Host\debug\FileSync.Host.exe'
-    & $hostExe --data-root $data task add --name 'ui-check-task' --root-a $rootA --root-b $rootB --task-id ui-check-1 *> (Join-Path $TempDir 'task-add.log')
+    # ★ 2026-12-20（#40）：显式 --no-auto-sync。
+    #   自动同步现在**默认开**（WORKLOG §118-§120），而 UI 保存配置会触发
+    #   实时生效（循环启起来）。那会让本脚本的「Ctrl+Enter 立即同步」断言
+    #   变得不确定（文件可能已经被后台循环同步过去了）。
+    #   本脚本要验的是**手动同步**这条路，所以显式关掉自动同步。
+    & $hostExe --data-root $data task add --name 'ui-check-task' --root-a $rootA --root-b $rootB --task-id ui-check-1 --no-auto-sync *> (Join-Path $TempDir 'task-add.log')
     Check ($LASTEXITCODE -eq 0) 'CLI created the task config'
     Check ((@(Get-Tasks)).Count -eq 1) 'task persisted'
     Shot $h '02-tasklist-one.png'

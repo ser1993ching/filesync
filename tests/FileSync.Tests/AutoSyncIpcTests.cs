@@ -88,7 +88,7 @@ public sealed class AutoSyncIpcTests : IDisposable
         var taskId = saveResponse.Config!.TaskId;
 
         // 还没开 → 不该有循环。
-        Assert.Empty(manager.Snapshot());
+        await WaitForStable(() => manager.Snapshot().Count, 0);
 
         // 改成开 → 实时生效。
         await host.DispatchAsync(
@@ -98,7 +98,7 @@ public sealed class AutoSyncIpcTests : IDisposable
             }),
             CancellationToken.None);
 
-        await WaitUntil(() => manager.Snapshot().Count == 1);
+        await WaitForStable(() => manager.Snapshot().Count, 1);
 
         Assert.Single(manager.Snapshot());
 
@@ -110,7 +110,7 @@ public sealed class AutoSyncIpcTests : IDisposable
             }),
             CancellationToken.None);
 
-        await WaitUntil(() => manager.Snapshot().Count == 0);
+        await WaitForStable(() => manager.Snapshot().Count, 0);
 
         Assert.Empty(manager.Snapshot());
     }
@@ -138,13 +138,13 @@ public sealed class AutoSyncIpcTests : IDisposable
         var saveResponse = Assert.IsType<SaveTaskConfigResponse>(save.Response);
         var taskId = saveResponse.Config!.TaskId;
 
-        await WaitUntil(() => manager.Snapshot().Count == 1);
+        await WaitForStable(() => manager.Snapshot().Count, 1);
 
         await host.DispatchAsync(
             IpcProtocol.Serialize(new DeleteTaskRequest { TaskId = taskId }),
             CancellationToken.None);
 
-        await WaitUntil(() => manager.Snapshot().Count == 0);
+        await WaitForStable(() => manager.Snapshot().Count, 0);
 
         Assert.Empty(manager.Snapshot());
     }
@@ -171,7 +171,7 @@ public sealed class AutoSyncIpcTests : IDisposable
 
         var saveResponse = Assert.IsType<SaveTaskConfigResponse>(save.Response);
 
-        await WaitUntil(() => manager.Snapshot().Count == 1);
+        await WaitForStable(() => manager.Snapshot().Count, 1);
 
         var list = await host.DispatchAsync(
             IpcProtocol.Serialize(new ListTasksRequest { Offset = 0, Limit = 10 }),
@@ -235,20 +235,44 @@ public sealed class AutoSyncIpcTests : IDisposable
         AutoSync = autoSync,
     };
 
-    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 5000)
+    /// <summary>
+    /// 等待状态**稳定**在期望值上（连续一段时间不变）。
+    ///
+    /// ★ 为什么不能只等「条件成立」：保存配置是**异步生效**的
+    /// （<c>RequestApply</c> 是 fire-and-forget），一次保存可能对应多次
+    /// 「起循环 → 停循环」的过渡。看到「循环数为 1」就断言是不行的 ——
+    /// 紧跟着的那次 Apply 会把它停掉。
+    ///
+    /// 等待「稳定」才是正确口径：产品语义是「最后一次保存生效」。
+    /// </summary>
+    /// <param name="count">当前循环数。</param>
+    /// <param name="expected">期望的循环数。</param>
+    /// <param name="stableMs">要连续保持多久才算稳定。</param>
+    private static async Task WaitForStable(Func<int> count, int expected, int stableMs = 400)
     {
-        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        var deadline = DateTime.UtcNow.AddMilliseconds(8000);
+        var last = count();
+        var lastChangeAt = DateTime.UtcNow;
 
         while (DateTime.UtcNow < deadline)
         {
-            if (condition())
+            await Task.Delay(25);
+
+            var current = count();
+
+            if (current != last)
+            {
+                last = current;
+                lastChangeAt = DateTime.UtcNow;
+                continue;
+            }
+
+            if (current == expected && DateTime.UtcNow - lastChangeAt >= TimeSpan.FromMilliseconds(stableMs))
             {
                 return;
             }
-
-            await Task.Delay(25);
         }
 
-        Assert.Fail($"等待条件成立超时（{timeoutMs} ms）。");
+        Assert.Fail($"等待循环数稳定在 {expected} 超时（实际 {last}）。");
     }
 }
