@@ -51,6 +51,13 @@ public sealed class PendingOperation
     /// <summary>冲突副本路径（KeepBoth 才有）：旧版本被改名到这里。</summary>
     public RelativePath? AlternateTargetPath { get; set; }
 
+    /// <summary>
+    /// 改名搬移的来源路径（目标端上的旧路径；只有 Move 动作才有）。
+    ///
+    /// 恢复判定靠它区分「搬成了」（旧路径没了）与「没搬成」（旧路径还在）。
+    /// </summary>
+    public RelativePath? MoveSourcePath { get; set; }
+
     /// <summary>该操作出现过的记录类型。</summary>
     public HashSet<StateRecordType> Records { get; } = [];
 

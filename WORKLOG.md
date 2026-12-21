@@ -5333,3 +5333,52 @@ NTFS 上「卷序列号 + 文件索引」在 rename 后不变、copy 后不同�
 **回退路径已被真用例走过**：`FakeEndpoint.MoveFailure` 精确注入「旧路径 → 新路径」这一次失败，
 断言：整件事仍然成功、新路径内容对、旧路径没了、回收区 0 条、**有 `PermanentDeleteRecorded` 审计**、
 基线有新条目 + 旧墓碑。
+
+## 133. 改名就地搬移（Move）步 6：启动恢复的 Move 分支（2026-12-22）
+
+### 133.1 背景
+
+崩在搬移中间时，启动恢复器要能判断「搬成了没有」。
+原来 `StartupRecovery.Decide` 只按动作类型分支，`SyncAction.Move` 会落进 `default => NothingToDo`。
+
+### 133.2 判定表（详案 §5.6）
+
+| 证据 | 结论 | 处置 |
+|---|---|---|
+| 新路径存在且内容 == 期望，旧路径已消失 | 已提交 | 补记 `TargetCommitted` / `Completed` / `BaselineUpdated`，写 Base（新条目 + 旧墓碑） |
+| 旧路径存在，新路径不存在 | 没搬成 | `NothingToDo` → 重扫重来（下一轮会重新判定） |
+| 旧路径与新路径**都在** | 证据不足 | `RecoveryRequired`（人工） |
+| 两个**都不在** | 证据不足 | `RecoveryRequired`（人工） |
+
+**「两个都在」为什么交人工**：那可能是两种完全不同的情况 ——
+回退路径里的「复制已落地、旧文件还没删」（窗口极窄），或别人刚好建了同名文件。
+两种情况的正确处置不同，证据不足以区分 → 按「证据不足时禁止猜测」交人工。
+
+### 133.3 三处配套改动
+
+| 件 | 改动 |
+|---|---|
+| `RecoveryOperationPayload.MoveSourcePath` / `PendingOperation.MoveSourcePath` | 从 journal 里读回「旧路径」 |
+| `RecoveryEvidence.MoveSourceExists / MoveSourceIsDirectory / MoveSourceHash` | 采集旧路径的状态（只有 Move 操作才采） |
+| `StartupRecovery.CompleteMoveAsync` | 「已提交」的处置：补记记录 + 写 Base |
+
+### 133.4 一个必须小心的地方：旧墓碑只在旧路径真的不在时才写
+
+基线的墓碑说的是「这个路径已确认删除」。**旧文件还在时写墓碑是有害的**：
+下一轮会把它判成「B 侧多出来的文件」→ 反向拷回 A（把旧文件复活）。
+所以旧路径还在时**不写**墓碑，让下一轮按正常删除结论处理。
+
+### 133.5 门禁
+
+- `dotnet build FileSync.sln`：**0 错误 0 警告**
+- `dotnet test FileSync.sln`（**串行全量**）：**1865 项 = 1833 通过 / 32 SMB 跳过 / 0 失败**
+  （本步新增 `RecoveryMoveTests` 4 项）
+- `dotnet format --verify-no-changes`：干净
+
+**一次 flake 的 A/B 证据**（§123.3 那一类，本轮撞上了）：
+串行全量跑时 `AutoSyncIpcTests.任务列表能看到自动同步的开关与运行状态` 偶发红，
+报错在**测试自己的 Dispose**（`UnauthorizedAccessException: Access to the path 'replace-target.txt' is denied`）——
+被锁住的文件全部来自 `EndpointCapabilityProbe`（`replace-target.txt` / `rex-*.txt` / `timestamp.txt`），
+即后台自动同步循环还在探测时，测试就把临时目录删了。
+**与本轮改动无关**（探测发生在扫描阶段，早于任何计划改写）：
+在**改动前的提交 `f4191db`**（worktree 检出）上单跑 20 次同样红 1 次，同频。

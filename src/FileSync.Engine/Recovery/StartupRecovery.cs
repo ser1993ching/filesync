@@ -203,7 +203,9 @@ public sealed class StartupRecovery
 
         return decision switch
         {
-            RecoveryDecision.AlreadyCommitted => await CompleteCopyAsync(operation, evidence, journal, baseChanges, ct).ConfigureAwait(false),
+            RecoveryDecision.AlreadyCommitted => operation.ActionKind == SyncAction.Move
+                ? await CompleteMoveAsync(operation, evidence, journal, baseChanges, ct).ConfigureAwait(false)
+                : await CompleteCopyAsync(operation, evidence, journal, baseChanges, ct).ConfigureAwait(false),
             RecoveryDecision.ReplayCommit => await ReplayCommitAsync(operation, evidence, task, journal, baseChanges, ct).ConfigureAwait(false),
             RecoveryDecision.ReplayCommitAfterRecycle => await ReplayCommitAfterRecycleAsync(operation, evidence, task, journal, baseChanges, ct).ConfigureAwait(false),
             RecoveryDecision.RestoreFromRecycle => await RestoreFromRecycleAsync(operation, evidence, task, journal, baseChanges, ct).ConfigureAwait(false),
@@ -225,11 +227,50 @@ public sealed class StartupRecovery
         operation.ActionKind switch
         {
             SyncAction.Copy or SyncAction.KeepBoth => RecoveryDecider.Decide(evidence),
+            SyncAction.Move => DecideMove(evidence),
             SyncAction.CreateDirectory => DecideDirectoryCreate(evidence),
             SyncAction.DeleteDirectory => DecideDirectoryRecycle(evidence),
             SyncAction.DeleteToRecycle => DecideFileDelete(evidence),
             _ => RecoveryDecision.NothingToDo,
         };
+
+    /// <summary>
+    /// 改名就地搬移的恢复判定（详案 §5.6）。
+    ///
+    /// | 证据 | 结论 |
+    /// |---|---|
+    /// | 新路径存在且内容 == 期望，旧路径已消失 | 已提交 → 补记提交记录 + 写 Base |
+    /// | 旧路径存在，新路径不存在 | 没搬成 → 重扫重来 |
+    /// | 旧路径与新路径都在 | 证据不足 → 人工 |
+    /// | 两个都不在 | 证据不足 → 人工 |
+    ///
+    /// ### 为什么「两个都在」要人工
+    ///
+    /// 那可能是两种完全不同的情况：
+    /// - 回退路径里的「复制已落地、旧文件还没删」（窗口极窄）；
+    /// - 别人刚好在同一个路径上建了同名文件。
+    ///
+    /// 两种情况的正确处置不同，证据不足以区分 → 按规范「证据不足时禁止猜测」交人工。
+    /// </summary>
+    private static RecoveryDecision DecideMove(RecoveryEvidence evidence)
+    {
+        if (evidence.TargetExists && !evidence.MoveSourceExists)
+        {
+            // 新路径在、旧路径没了：搬成了（前提是内容就是预期那份）。
+            return evidence.TargetIsNewVersion
+                ? RecoveryDecision.AlreadyCommitted
+                : RecoveryDecision.TargetChanged;
+        }
+
+        if (!evidence.TargetExists && evidence.MoveSourceExists)
+        {
+            // 旧路径还在、新路径不在：没搬成 → 重扫重来（下一轮会重新判定）。
+            return RecoveryDecision.NothingToDo;
+        }
+
+        // 两个都在 / 两个都不在：证据不足。
+        return RecoveryDecision.RecoveryRequired;
+    }
 
     // ---------------------------------------------------------------- 复制类操作
 
@@ -256,6 +297,52 @@ public sealed class StartupRecovery
             retryable: false,
             rescan: false,
             message: "正式目标已是预期新内容，补记提交记录并幂等推进 Base。",
+            ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 改名就地搬移的「已提交」处理：补记提交记录，写 Base（新条目 + 旧墓碑）。
+    ///
+    /// ### 旧墓碑只在旧路径确实不在时才写
+    ///
+    /// 基线的墓碑说的是「这个路径已经确认删除」。旧文件还在时写墓碑，
+    /// 下一轮会把它判成「B 侧多出来的文件」→ 反向拷回 A（把旧文件复活）。
+    /// 所以旧路径还在时**不写**墓碑，让下一轮按正常删除结论处理。
+    /// </summary>
+    private async Task<RecoveryOutcome> CompleteMoveAsync(
+        PendingOperation operation,
+        RecoveryEvidence evidence,
+        IStateStore journal,
+        List<ScanEntry> baseChanges,
+        CancellationToken ct)
+    {
+        await AppendIfMissingAsync(journal, operation, StateRecordType.OperationTargetCommitted, ct).ConfigureAwait(false);
+        await AppendIfMissingAsync(journal, operation, StateRecordType.OperationCompleted, ct).ConfigureAwait(false);
+        await AppendIfMissingAsync(journal, operation, StateRecordType.OperationBaselineUpdated, ct).ConfigureAwait(false);
+
+        baseChanges.Add(FileBaseEntry(operation, evidence));
+
+        if (operation.MoveSourcePath is { } moveSource && !evidence.MoveSourceExists)
+        {
+            baseChanges.Add(new ScanEntry
+            {
+                Path = moveSource,
+                Kind = EntryKind.File,
+                Length = 0,
+                LastWriteTimeUtc = DateTimeOffset.UtcNow,
+                Attributes = FileAttributes.Normal,
+                IsTombstone = true,
+                LastOperationId = operation.OperationId,
+            });
+        }
+
+        return await ResolveAsync(
+            operation,
+            journal,
+            RecoveryDecision.AlreadyCommitted,
+            retryable: false,
+            rescan: false,
+            message: "改名就地搬移已完成（新路径已是预期内容、旧路径已消失），补记提交记录并幂等推进 Base。",
             ct).ConfigureAwait(false);
     }
 

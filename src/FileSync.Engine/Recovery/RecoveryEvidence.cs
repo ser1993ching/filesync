@@ -92,6 +92,15 @@ public sealed record RecoveryEvidence
 
     /// <summary>冲突副本里是不是预期旧版本。</summary>
     public bool AlternateIsOldVersion { get; init; }
+
+    /// <summary>旧路径（搬移来源）是否存在（只有 Move 操作才有）。</summary>
+    public bool MoveSourceExists { get; init; }
+
+    /// <summary>旧路径是不是目录（只有 Move 操作才有）。</summary>
+    public bool MoveSourceIsDirectory { get; init; }
+
+    /// <summary>旧路径的完整摘要（只有 Move 操作才有）。</summary>
+    public string? MoveSourceHash { get; init; }
 }
 
 /// <summary>
@@ -202,6 +211,23 @@ public static class RecoveryEvidenceCollector
             }
         }
 
+        // 6. 旧路径（只有 Move 操作才有）：恢复判定靠它区分「搬成了没有」。
+        var moveSourceExists = false;
+        var moveSourceIsDirectory = false;
+        string? moveSourceHash = null;
+
+        if (operation.MoveSourcePath is { } moveSource)
+        {
+            var moveSourceMeta = await target.GetMetadataAsync(moveSource, ct).ConfigureAwait(false);
+            moveSourceExists = moveSourceMeta is not null;
+            moveSourceIsDirectory = moveSourceMeta?.Kind == EntryKind.Directory;
+
+            if (moveSourceExists && !moveSourceIsDirectory)
+            {
+                moveSourceHash = await HashAsync(target, moveSource, ct).ConfigureAwait(false);
+            }
+        }
+
         var expectedHash = operation.ExpectedHash;
 
         return new RecoveryEvidence
@@ -248,6 +274,9 @@ public static class RecoveryEvidenceCollector
             AlternateTargetPath = operation.AlternateTargetPath,
             AlternateExists = alternateExists,
             AlternateIsOldVersion = alternateIsOldVersion,
+            MoveSourceExists = moveSourceExists,
+            MoveSourceIsDirectory = moveSourceIsDirectory,
+            MoveSourceHash = moveSourceHash,
         };
     }
 

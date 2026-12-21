@@ -35,6 +35,13 @@ public sealed class RecoveryOperationPayload
 
     public string? AlternateTargetPath { get; init; }
 
+    /// <summary>
+    /// 改名搬移的来源路径（目标端上的旧路径；只有 Move 动作才有）。
+    ///
+    /// 恢复器靠它判断「旧路径现在怎么样」→ 搬成了没有。
+    /// </summary>
+    public string? MoveSourcePath { get; init; }
+
     public string? Side { get; init; }
 }
 
@@ -233,6 +240,12 @@ public sealed class RecoveryJournalIndex
             && RelativePath.TryCreate(payload.AlternateTargetPath, out var alternate))
         {
             operation.AlternateTargetPath = alternate;
+        }
+
+        if (!string.IsNullOrEmpty(payload.MoveSourcePath)
+            && RelativePath.TryCreate(payload.MoveSourcePath, out var moveSource))
+        {
+            operation.MoveSourcePath = moveSource;
         }
 
         if (!string.IsNullOrEmpty(payload.Side))
