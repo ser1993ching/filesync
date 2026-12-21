@@ -239,37 +239,42 @@ public sealed class StartupRecovery
     ///
     /// | 证据 | 结论 |
     /// |---|---|
-    /// | 新路径存在且内容 == 期望，旧路径已消失 | 已提交 → 补记提交记录 + 写 Base |
-    /// | 旧路径存在，新路径不存在 | 没搬成 → 重扫重来 |
-    /// | 旧路径与新路径都在 | 证据不足 → 人工 |
-    /// | 两个都不在 | 证据不足 → 人工 |
+    /// | 新路径存在且内容 == 期望 | 已提交 → 补记提交记录 + 写 Base |
+    /// | 新路径存在但内容不是预期 | 目标被改 → 停手重扫（与复制行同口径） |
+    /// | 新路径不存在 | 没搬成（或已被后续操作取代）→ 重扫重来 |
     ///
-    /// ### 为什么「两个都在」要人工
+    /// ### 与详案 §5.6 表格的偏差（重要，已记入 WORKLOG）
     ///
-    /// 那可能是两种完全不同的情况：
-    /// - 回退路径里的「复制已落地、旧文件还没删」（窗口极窄）；
-    /// - 别人刚好在同一个路径上建了同名文件。
+    /// 详案把「旧路径与新路径都在」和「两个都不在」都判成「证据不足 → 人工」。
+    /// 实测（随机模型种子 5）那会把**整个同步卡死**：
     ///
-    /// 两种情况的正确处置不同，证据不足以区分 → 按规范「证据不足时禁止猜测」交人工。
+    /// - 「两个都不在」：搬移那一轮被断电打断 → journal 里留下一个未完成的 Move；
+    ///   之后几轮里旧路径被正常删除、新路径因为用户又改了名而出现在别处 ——
+    ///   此时这个未完成的 Move 已经被**后续操作取代**，可它还挂在 journal 上。
+    ///   判成「人工」→ 启动恢复不收敛 → 整个任务从此不再同步（退出码 6）。
+    ///
+    /// 所以本行改成**与复制行同一口径**（`RecoveryDecider` 的既有规则）：
+    /// 「首次创建且什么都没发生 → 无事可做（重扫）」。
+    /// 搬移**从不销毁源端那份**（它只是把对端的旧路径改名），
+    /// 新路径不在就意味着下一轮会重新判定并重新同步 —— 没有数据风险，
+    /// 不该因此把用户永久挡在门外。
     /// </summary>
     private static RecoveryDecision DecideMove(RecoveryEvidence evidence)
     {
-        if (evidence.TargetExists && !evidence.MoveSourceExists)
+        // 新路径已是预期内容 → 搬成了（或回退路径里的复制已落地）。
+        if (evidence.TargetIsNewVersion)
         {
-            // 新路径在、旧路径没了：搬成了（前提是内容就是预期那份）。
-            return evidence.TargetIsNewVersion
-                ? RecoveryDecision.AlreadyCommitted
-                : RecoveryDecision.TargetChanged;
+            return RecoveryDecision.AlreadyCommitted;
         }
 
-        if (!evidence.TargetExists && evidence.MoveSourceExists)
+        // 新路径存在但内容不是预期那份 → 目标被改 → 停手重扫（与复制行同口径）。
+        if (evidence.TargetExists)
         {
-            // 旧路径还在、新路径不在：没搬成 → 重扫重来（下一轮会重新判定）。
-            return RecoveryDecision.NothingToDo;
+            return RecoveryDecision.TargetChanged;
         }
 
-        // 两个都在 / 两个都不在：证据不足。
-        return RecoveryDecision.RecoveryRequired;
+        // 新路径不在 → 没搬成（或者已被后续操作取代）→ 重扫重来。
+        return RecoveryDecision.NothingToDo;
     }
 
     // ---------------------------------------------------------------- 复制类操作

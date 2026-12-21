@@ -254,6 +254,46 @@ public sealed class ExecutorMoveTests
         }
     }
 
+    [Theory]
+    [InlineData(EndpointErrorKind.PermanentIo)]
+    [InlineData(EndpointErrorKind.UnsupportedCapability)]
+    [InlineData(EndpointErrorKind.AccessDenied)]
+    public async Task 搬移失败且错误分类是硬失败_照样回退成复制加永久删(EndpointErrorKind kind)
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddFile("new.txt", Content);
+        var target = new FakeEndpoint().AddFile("old.txt", Content);
+        target.IsFlushReliable = true;
+        target.MoveFailureKind = kind;
+        target.MoveFailure = (from, to) => from.Value == "old.txt" && to.Value == "new.txt";
+
+        var journal = new InMemoryStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, MoveItem("new.txt", "old.txt"));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            // 跨卷 / 不支持 / 权限不足 —— 分类不同，但回退的结论必须一样：
+            // 退回今天的「复制 + 永久删」，整件事仍然成功。
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+
+            Assert.True(target.FileExists("new.txt"));
+            Assert.False(target.FileExists("old.txt"));
+            Assert.Equal(0, target.RecycleCount);
+            Assert.Contains(StateRecordType.PermanentDeleteRecorded, journal.Types);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            DeleteIfExists(basePath);
+        }
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     private static SyncPlanItem MoveItem(string newPath, string oldPath) => new()

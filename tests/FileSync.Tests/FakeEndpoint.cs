@@ -111,6 +111,14 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// </summary>
     public Func<RelativePath, RelativePath, bool>? MoveFailure { get; set; }
 
+    /// <summary>
+    /// 移动失败时的错误分类（默认 <see cref="EndpointErrorKind.TransientIo"/>）。
+    ///
+    /// 换卷、端点不支持、权限不足这些场景的错误分类各不相同，
+    /// 而「失败就回退成复制 + 永久删」这条路径必须对**所有**分类都成立。
+    /// </summary>
+    public EndpointErrorKind MoveFailureKind { get; set; } = EndpointErrorKind.TransientIo;
+
     /// <summary>删除时抛出的异常。</summary>
     public Exception? DeleteFailure { get; set; }
 
@@ -541,7 +549,7 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
             {
                 Succeeded = false,
                 UsedAtomicReplace = false,
-                ErrorKind = EndpointErrorKind.TransientIo,
+                ErrorKind = MoveFailureKind,
                 ErrorMessage = "移动失败（注入）。",
             });
         }

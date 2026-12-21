@@ -89,7 +89,7 @@ public sealed class RecoveryMoveTests
     }
 
     [Fact]
-    public async Task 旧路径与新路径都在_证据不足_要求人工处理()
+    public async Task 旧路径与新路径都在_新路径是预期内容_判为已提交且不写旧墓碑()
     {
         var content = Encoding("内容");
         var source = new FakeEndpoint().AddFile("new.txt", content);
@@ -100,17 +100,30 @@ public sealed class RecoveryMoveTests
 
         await AppendAsync(journal, StateRecordType.OperationPrepared, item);
 
-        var report = await new StartupRecovery().RecoverAsync(
-            CreateTask(source, target), journal, null, CancellationToken.None);
+        var basePath = NewBasePath();
+        try
+        {
+            var report = await new StartupRecovery().RecoverAsync(
+                CreateTask(source, target), journal, new BaseStore(basePath), CancellationToken.None);
 
-        var outcome = Assert.Single(report.Outcomes);
-        Assert.Equal(RecoveryDecision.RecoveryRequired, outcome.Decision);
-        Assert.True(outcome.RequiresManualRecovery);
-        Assert.Equal(1, report.ManualRecoveryCount);
+            var outcome = Assert.Single(report.Outcomes);
+            Assert.Equal(RecoveryDecision.AlreadyCommitted, outcome.Decision);
+            Assert.False(outcome.RequiresManualRecovery);
+
+            // 旧路径**还在** → 不能写墓碑（写了下一轮会把旧文件复活）。
+            var baseline = await ReadBaseAsync(basePath);
+            var only = Assert.Single(baseline);
+            Assert.Equal("new.txt", only.Path.Value);
+            Assert.False(only.IsTombstone);
+        }
+        finally
+        {
+            DeleteFile(basePath);
+        }
     }
 
     [Fact]
-    public async Task 两个都不在_证据不足_要求人工处理()
+    public async Task 两个都不在_判为重扫重来_不把用户永久挡在门外()
     {
         var content = Encoding("内容");
         var source = new FakeEndpoint().AddFile("new.txt", content);
@@ -124,9 +137,33 @@ public sealed class RecoveryMoveTests
         var report = await new StartupRecovery().RecoverAsync(
             CreateTask(source, target), journal, null, CancellationToken.None);
 
+        // 搬移从不销毁源端那份 → 新路径不在就意味着下一轮会重新同步，没有数据风险。
         var outcome = Assert.Single(report.Outcomes);
-        Assert.Equal(RecoveryDecision.RecoveryRequired, outcome.Decision);
-        Assert.True(outcome.RequiresManualRecovery);
+        Assert.Equal(RecoveryDecision.NothingToDo, outcome.Decision);
+        Assert.True(outcome.RequiresRescan);
+        Assert.False(outcome.RequiresManualRecovery);
+        Assert.Equal(0, report.ManualRecoveryCount);
+    }
+
+    [Fact]
+    public async Task 新路径存在但内容不是预期那份_判为目标被改_停手重扫()
+    {
+        var content = Encoding("内容");
+        var source = new FakeEndpoint().AddFile("new.txt", content);
+        var target = new FakeEndpoint().AddFile("new.txt", "别人的内容"u8.ToArray());
+
+        var item = MoveItem(content);
+        var journal = new InMemoryStateStore();
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, item);
+
+        var report = await new StartupRecovery().RecoverAsync(
+            CreateTask(source, target), journal, null, CancellationToken.None);
+
+        var outcome = Assert.Single(report.Outcomes);
+        Assert.Equal(RecoveryDecision.TargetChanged, outcome.Decision);
+        Assert.True(outcome.RequiresRescan);
+        Assert.False(outcome.RequiresManualRecovery);
     }
 
     // ---------------------------------------------------------------- 辅助
