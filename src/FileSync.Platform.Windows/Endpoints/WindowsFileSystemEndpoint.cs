@@ -25,6 +25,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 {
     private readonly string _root;
     private readonly bool _resolveFileIds;
+    private readonly bool _fileIdentityTrusted;
 
     public WindowsFileSystemEndpoint(EndpointDescriptor descriptor, bool resolveFileIds = false)
     {
@@ -32,7 +33,22 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
         Descriptor = descriptor;
         _root = descriptor.CanonicalRootPath;
-        _resolveFileIds = resolveFileIds;
+
+        // 文件身份（重命名检测）要不要信，分两道门：
+        //   1) 调用方要求取（resolveFileIds）—— 取身份是一次额外的句柄打开，不能默认打开；
+        //   2) **端点自己探测过**：能力档案声明了「端点生命周期内 ID 稳定」。
+        //
+        // 第二道门是这条链路的关键：文件 ID 稳定是 NTFS 的性质，SMB 服务端各不相同
+        // （fnOS 实测不可用）。没探测到就退化成「删除 + 新建」，绝不错配重命名。
+        _resolveFileIds = resolveFileIds
+            && descriptor.Capabilities.HasFlag(EndpointCapabilities.StableFileId);
+
+        // 第二道门的要求是「端点生命周期内稳定」（IsStable），不要求「重启后仍有效」。
+        // 重命名识别只在**同一进程的多轮之间**比对（本轮索引 vs 上一轮索引），
+        // 进程重启后旧索引里的身份能不能对上并不在它的假设里，所以刻意不拿
+        // PersistentFileId 当门槛 —— 语义上宁可不配对。
+        _fileIdentityTrusted = _resolveFileIds
+            && descriptor.FileIdentity.IsStable;
     }
 
     public EndpointDescriptor Descriptor { get; }
@@ -723,6 +739,28 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     public string QuarantineRootPath => string.IsNullOrEmpty(Descriptor.StateRootPath)
         ? string.Empty
         : Path.Combine(Descriptor.StateRootPath, ReservedPaths.QuarantineDirectoryName);
+
+    /// <summary>
+    /// 取文件身份（重命名检测用）。
+    ///
+    /// 只有在能力探测确认「文件 ID 在端点生命周期内稳定」时才给值；否则一律 null，
+    /// 让调用方退化成「删除 + 新建」。
+    ///
+    /// ★ 这里**不走缓存、也不读枚举结果**：调用方的用法是「扫描完 → 拿路径再取一次」。
+    /// 把上一次枚举到的值缓存起来看起来能省一次句柄打开，但那会让「枚举之后改名」识别不出来 ——
+    /// 而那正是我们要认的东西。
+    /// </summary>
+    public ValueTask<string?> GetFileIdentityAsync(RelativePath path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (!_fileIdentityTrusted)
+        {
+            return ValueTask.FromResult<string?>(null);
+        }
+
+        return ValueTask.FromResult(TryGetFileId(Resolve(path)));
+    }
 
     /// <summary>把回收区路径解析为系统绝对路径。</summary>
     private string ResolveRecycle(RecyclePath path)

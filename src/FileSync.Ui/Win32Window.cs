@@ -75,7 +75,7 @@ internal sealed partial class Win32Window : IDisposable
     private const uint WM_LBUTTONDBLCLK = 0x0203;
     private const uint WM_SETCURSOR = 0x0020;
     private const uint WM_SETFOCUS = 0x0007;
-
+    private const uint WM_KILLFOCUS = 0x0008;
     private const int SB_VERT = 1;
     private const uint SB_LINEUP = 0;
     private const uint SB_LINEDOWN = 1;
@@ -205,6 +205,20 @@ internal sealed partial class Win32Window : IDisposable
 
     /// <summary>最近一次操作发生在哪个画面（<see cref="UiCommandBar.IsCurrent"/> 用来防跨画面串高亮）。</summary>
     private UiScreen? _lastCommandScreen;
+
+    /// <summary>
+    /// 动作栏是否**持有焦点**（决定按钮要不要描强调色）。
+    ///
+    /// 「最近一次操作」与「当前焦点」是两件事，以前混成了一个：
+    /// 点一下「立即同步」就永远亮着橙黄，切到列表、切到别的窗口也不掉，
+    /// 看起来就像「失焦后颜色没清」。现在只有下面两种情形才亮：
+    /// <list type="bullet">
+    /// <item>用 Tab / 方向键把焦点切进底栏（区域 = <see cref="UiRegion.ActionBar"/>）；</item>
+    /// <item>刚刚点了一个底栏按钮（鼠标点击也是给这个按钮焦点）。</item>
+    /// </list>
+    /// 任何把注意力移开的动作（Tab 离开、点列表、窗口失焦）都清掉它。
+    /// </summary>
+    private bool _commandFocused;
 
     /// <summary>最近一次算出的按钮落位（画和点用同一份）。</summary>
     private IReadOnlyList<UiCommandPlacement> _commandBar = [];
@@ -413,6 +427,16 @@ internal sealed partial class Win32Window : IDisposable
 
             case WM_VSCROLL:
                 OnScroll(hwnd, wParam);
+                return IntPtr.Zero;
+
+            case WM_KILLFOCUS:
+                // 窗口失去键盘焦点：不要把「上次点的按钮」继续描成当前操作。
+                if (_commandFocused)
+                {
+                    _commandFocused = false;
+                    InvalidateRect(hwnd, IntPtr.Zero, false);
+                }
+
                 return IntPtr.Zero;
 
             case WM_SETFOCUS:
@@ -718,6 +742,9 @@ internal sealed partial class Win32Window : IDisposable
 
         if (command is not null)
         {
+            // 点底栏按钮 = 把焦点交给动作栏（鼠标点击也是「聚焦」，与键盘 Tab 同一语义）。
+            _commandFocused = true;
+
             Dispatch(0, command.Action);
             UpdateScrollBar();
             InvalidateRect(_windowHandle, IntPtr.Zero, false);
@@ -728,6 +755,7 @@ internal sealed partial class Win32Window : IDisposable
         // 否则灰按钮「点不动又不知道为什么」。
         if (UiCommandBar.HitAny(_commandBar, point.X, point.Y) is { } disabled)
         {
+            _commandFocused = true;
             RecordCommand(disabled.Action);
             InvalidateRect(_windowHandle, IntPtr.Zero, false);
             return;
@@ -736,6 +764,14 @@ internal sealed partial class Win32Window : IDisposable
         if (_input.Active || _confirm.Active || _showHelp)
         {
             return;
+        }
+
+        // 点到按钮以外的地方：焦点离开动作栏，橙黄高亮必须掉。
+        // 放在这里（而不是每个分支里各写一遍）：底栏之下全是「别处」，一处收口不会漏。
+        if (_commandFocused)
+        {
+            _commandFocused = false;
+            InvalidateRect(_windowHandle, IntPtr.Zero, false);
         }
 
         // 文件双列：自己一套几何（工具条控件 / 抽屉盖层 / 双列行）。
@@ -1181,10 +1217,12 @@ internal sealed partial class Win32Window : IDisposable
 
             case UiAction.FocusNext:
                 _region = UiKeyMap.NextRegion(_region);
+                _commandFocused = _region == UiRegion.ActionBar;
                 break;
 
             case UiAction.FocusPrevious:
                 _region = UiKeyMap.NextRegion(_region, backwards: true);
+                _commandFocused = _region == UiRegion.ActionBar;
                 break;
 
             case UiAction.Refresh:
@@ -3244,7 +3282,10 @@ internal sealed partial class Win32Window : IDisposable
     {
         var rect = ToRect(placement.Rect);
         var command = placement.Command;
-        var focused = UiCommandBar.IsCurrent(_screen, command, _lastCommandScreen, _lastCommand);
+        // 只有动作栏**正在持有焦点**时才高亮那个按钮。
+        // 「最近点过哪个」不等于「现在焦点在哪」—— 后者才是用户看到的「当前」。
+        var focused = _commandFocused
+            && UiCommandBar.IsCurrent(_screen, command, _lastCommandScreen, _lastCommand);
 
         var fill = !command.Enabled
             ? ColorPanel

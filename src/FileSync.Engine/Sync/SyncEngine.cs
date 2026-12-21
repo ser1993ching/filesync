@@ -1,6 +1,9 @@
+using System.Runtime.CompilerServices;
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Scans;
 using FileSync.Abstractions.State;
+using FileSync.Abstractions.Tasks;
 using FileSync.Engine.Audit;
 using FileSync.Engine.Availability;
 using FileSync.Engine.Cleanup;
@@ -11,6 +14,8 @@ using FileSync.Engine.Reconcile;
 using FileSync.Engine.Recovery;
 using FileSync.Engine.Scan;
 using FileSync.Engine.State;
+using FileSync.Core.Merge;
+using FileSync.Core.Model;
 using FileSync.Storage.Cleanup;
 using FileSync.Storage.Layout;
 
@@ -846,7 +851,11 @@ public sealed class SyncEngine
         //    否则两侧索引会互相覆盖（同名的 scan-<epoch>.idx 不冲突，但 checkpoint 是同一个 scan.ckpt）。
         //    因此每侧一个 Scanner，共享同一套有界参数。
         Report(SyncProgressPhase.Scanning, 0, 0, "扫描两侧");
-        var (scanA, scanB) = await ScanBothAsync(task, context.ForceFullScan, ct).ConfigureAwait(false);
+        // 重命名识别（现场反馈）：用户只是把文件改了个名字，不应该在对端留下一个回收区副本。
+        // 只在「两侧都支持稳定文件身份」时打开（其它端点退化成删除 + 新建，行为与以前一致）。
+        var renameDetector = CreateRenameDetector(task);
+
+        var (scanA, scanB) = await ScanBothAsync(task, context.ForceFullScan, renameDetector, ct).ConfigureAwait(false);
 
         // 2.5 观察指纹（T4.3 决策契约）：扫描之后、执行之前比对。
         //     这一步的位置是刻意的：**必须在任何写操作之前**，
@@ -903,7 +912,7 @@ public sealed class SyncEngine
 
         Report(SyncProgressPhase.Planning, 0, 0, "生成计划");
         var plan = await planner.PlanAsync(
-            reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct),
+            RenameAdjusted(reconciler.ReconcileAsync(scanA, scanB, baseIndexPath, ct), renameDetector, ct),
             task,
             scanEpochId,
             planPath,
@@ -1082,9 +1091,113 @@ public sealed class SyncEngine
     private static bool IsRemote(IFileSystemEndpoint endpoint) =>
         endpoint.Descriptor.Kind == EndpointKind.SmbUnc;
 
+    /// <summary>
+    /// 要不要打开重命名识别：**两侧都必须支持稳定文件身份**。
+    ///
+    /// 为什么是「两侧都要」而不是「哪侧支持就开哪侧」：重命名只会在**同一侧**发生，
+    /// 但两侧的文件名要建基线才能对得上（基线是双向的）。
+    /// 只要有一侧认不出身份，它自己那一轮的重命名就会变成删除 + 新建，
+    /// 也就是说「行为退化成老样子」—— 那不是错误，只是没优化。
+    ///
+    /// 不支持的端点（多数 NAS）直接返回 null：零开销、零行为变化。
+    /// </summary>
+    private static RenameDetector? CreateRenameDetector(SyncTask task) =>
+        SupportsFileIdentity(task.EndpointA) && SupportsFileIdentity(task.EndpointB)
+            ? new RenameDetector()
+            : null;
+
+    private static bool SupportsFileIdentity(IFileSystemEndpoint endpoint) =>
+        endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.StableFileId)
+        && endpoint.Descriptor.FileIdentity.IsStable;
+
+    /// <summary>
+    /// 这一条判定里**哪一侧没看到这个路径**（= 可能是改名的起点）；不是「某侧缺少」就返回 null。
+    ///
+    /// 两侧都没看到（两侧都删了）不是改名：那就真的没人要这个文件了。
+    /// </summary>
+    private static string? RemovedSide(PathDecision decision)
+    {
+        if (decision.Result.Decision is not (SyncDecision.DeleteOnA or SyncDecision.DeleteOnB))
+        {
+            return null;
+        }
+
+        var aMissing = decision.A is not { Exists: true };
+        var bMissing = decision.B is not { Exists: true };
+
+        if (aMissing == bMissing)
+        {
+            return null;
+        }
+
+        return aMissing ? SideA : SideB;
+    }
+
+    /// <summary>
+    /// 把「重命名」从判定流里摘掉：改名前的旧路径不再产生删除（也就不会进回收区），
+    /// 改名后的新路径照常当新建（对端真的多一个文件，那是正确结果）。
+    ///
+    /// ★ 只翻**同一侧内部**的配对（见 <see cref="RenameDetector"/>）：
+    /// 旧路径消失的那一侧与旧索引同侧。
+    ///
+    /// 整个流程受限在「单侧本地改名」这一个形状上：
+    /// <list type="bullet">
+    /// <item>对侧的同一路径仍然留着 —— 它不会被删（基线会在本轮收口时把它移除，下一轮不再报 Missing）；</item>
+    /// <item>对侧不报「多了个文件」：我们的约定是「两侧各有自己的历史」，不做跨侧删除；</item>
+    /// <item>真正的跨侧删除（用户在 A 删了文件）不受影响：那种情况没有「同一身份的新路径」。</item>
+    /// </list>
+    /// </summary>
+    private static async IAsyncEnumerable<PathDecision> RenameAdjusted(
+        IAsyncEnumerable<PathDecision> decisions,
+        RenameDetector? detector,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        if (detector is null)
+        {
+            await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
+            {
+                yield return decision;
+            }
+
+            yield break;
+        }
+
+        await foreach (var decision in decisions.WithCancellation(ct).ConfigureAwait(false))
+        {
+            var side = RemovedSide(decision);
+
+            // 新路径的存在性不再单独校验：它来自**本轮**索引，
+            // 而判定器给出的删除结论本身就要求该侧扫描完整（Reconciler 的 CanDelete 门）。
+            if (side is null || !detector.TryGetRenamedTo(side, decision.Path, out var renamedTo))
+            {
+                yield return decision;
+                continue;
+            }
+
+            // 这是改名而不是删除：旧路径不进回收区，只把基线里的旧名字摘掉。
+            //
+            // 为什么是 DeleteBoth 而不是 NoAction：
+            // NoAction 什么都不做 —— 基线里会**一直留着**旧名字。于是下一轮又会看到
+            // 「A 没有、B 有、Base 有」→ 再判一次 DeleteOnB → 回收区里又一次多出一份
+            // （实测：改名后第 3 轮就冒出一条）。DeleteBoth 的语义正好是「确认这条路径
+            // 已经没有归属，清掉 Base 记录」：不动任何一端的文件，只让下一轮不再复述它。
+            yield return decision with
+            {
+                Result = new MergeResult
+                {
+                    Decision = SyncDecision.DeleteBoth,
+                    Reason = $"同一文件改名为「{renamedTo.Value}」（文件身份相同）：旧路径不进回收区，仅清理基线记录。",
+                    IsDestructive = false,
+                    RequiresConflictCopy = false,
+                },
+            };
+        }
+    }
+
     private async Task<(ScanResult A, ScanResult B)> ScanBothAsync(
         SyncTask task,
         bool forceFullScan,
+        RenameDetector? renameDetector,
         CancellationToken ct)
     {
         var options = _options.Scan;
@@ -1096,22 +1209,136 @@ public sealed class SyncEngine
             Excludes = task.Excludes,
         };
 
+        // 重命名识别要对比「上一轮的扫描索引」。那个索引是在**扫描内部**（本轮开始写入之前）
+        // 才被改名保留出来的 —— 所以这里**不能**提前去查它（那时它还不叫这个固定名字）。
+        // 判断「有没有可比对象」放到扫完之后（见下面 previousA / previousB）。
+        //
+        // 代价：这一轮的续扫（checkpoint）必须在开重命名识别时关掉 —— 续扫会把旧索引合并/删除，
+        // 保留出来的那份就不再是「上一轮的完整观察」。
+        //
+        // 取舍：断点续扫只省「同一轮里的重复工作」，用户感知不到；而回收区里凭空多出的那份旧版本
+        // 是每改一次名字就多一个，必须消除。因此默认开重命名识别。
+        if (renameDetector is not null)
+        {
+            effective = effective with { ResumeEnabled = false };
+        }
+
         var scannerA = new Scanner(effective with
         {
-            IndexDirectory = Path.Combine(options.IndexDirectory, "a"),
+            IndexDirectory = Path.Combine(options.IndexDirectory, SideA),
             SpillDirectory = Path.Combine(options.SpillDirectory, "a"),
         });
 
         var scannerB = new Scanner(effective with
         {
-            IndexDirectory = Path.Combine(options.IndexDirectory, "b"),
-            SpillDirectory = Path.Combine(options.SpillDirectory, "b"),
+            IndexDirectory = Path.Combine(options.IndexDirectory, SideB),
+            SpillDirectory = Path.Combine(options.SpillDirectory, SideB),
         });
 
-        var a = await ScanSideAsync(SideA, scannerA, task.EndpointA, ct).ConfigureAwait(false);
-        var b = await ScanSideAsync(SideB, scannerB, task.EndpointB, ct).ConfigureAwait(false);
+        // ★ 「上一轮索引」必须在**扫描之前**取走。
+        //
+        // 扫描器跑完会把**本轮**索引复制成 previous/previous.idx（给下一轮用）。
+        // 如果等扫描结束再去找，拿到的就是「刚被覆盖成本轮」的那一份 —— 它与 current 完全相同，
+        // 配不出任何改名，于是每一轮都退化成删除 + 新建（实测就是这个坑：单跑绿、连跑红）。
+        // 这里先把它复制成一份只属于本轮的快照，扫描结束再用快照对比。
+        var previousA = renameDetector is null ? null : SnapshotPreviousIndex(options.IndexDirectory, SideA);
+        var previousB = renameDetector is null ? null : SnapshotPreviousIndex(options.IndexDirectory, SideB);
 
-        return (a, b);
+        try
+        {
+            var a = await ScanSideAsync(SideA, scannerA, task.EndpointA, ct).ConfigureAwait(false);
+            var b = await ScanSideAsync(SideB, scannerB, task.EndpointB, ct).ConfigureAwait(false);
+
+            // 重命名识别：扫完立刻做，结论交给判定层。
+            // 任何一侧失败都**不能**拖垮本轮同步：认不出重命名 = 退化成删除 + 新建（多一份回收区副本），
+            // 方向安全；而因为认重命名失败让整轮同步失败，才是真正的事故。
+            if (renameDetector is not null)
+            {
+                await DetectRenamesAsync(renameDetector, task.EndpointA, SideA, a, previousA, ct).ConfigureAwait(false);
+                await DetectRenamesAsync(renameDetector, task.EndpointB, SideB, b, previousB, ct).ConfigureAwait(false);
+            }
+
+            return (a, b);
+        }
+        finally
+        {
+            if (previousA is not null)
+            {
+                Scanner.SafeDelete(previousA);
+            }
+
+            if (previousB is not null)
+            {
+                Scanner.SafeDelete(previousB);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 把「上一轮索引」复制成一份只属于本轮的快照，返回快照路径（没有上一轮时返回 null）。
+    ///
+    /// 为什么必须复制：扫描器跑完会用**本轮**索引覆盖 <c>previous/previous.idx</c>，
+    /// 扫描之后再读就拿到「本轮自己」，配不出任何改名。
+    /// </summary>
+    private static string? SnapshotPreviousIndex(string indexDirectory, string side)
+    {
+        var source = Path.Combine(
+            indexDirectory,
+            side,
+            Scanner.PreviousIndexDirectoryName,
+            Scanner.PreviousIndexFileName);
+
+        if (!File.Exists(source))
+        {
+            return null;
+        }
+
+        var snapshot = Path.Combine(Path.GetTempPath(), $"filesync-previous-{Guid.NewGuid():N}.idx");
+
+        try
+        {
+            File.Copy(source, snapshot, overwrite: true);
+            return snapshot;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 复制不出来就等于没有可比对象：本轮不认重命名（退化成删除 + 新建，方向安全）。
+            Scanner.SafeDelete(snapshot);
+            return null;
+        }
+    }
+
+    private async Task DetectRenamesAsync(
+        RenameDetector detector,
+        IFileSystemEndpoint endpoint,
+        string side,
+        ScanResult scan,
+        string? previousIndex,
+        CancellationToken ct)
+    {
+
+        if (previousIndex is null || scan.IndexPath is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await detector
+                .DetectAsync(endpoint, side, scan.IndexPath, previousIndex, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or InvalidDataException
+                                      or NotSupportedException)
+        {
+            // 读不懂旧索引 / 端点取不到身份：本轮不认重命名（退化成删除 + 新建）。
+        }
     }
 
     /// <summary>

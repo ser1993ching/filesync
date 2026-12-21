@@ -102,6 +102,27 @@ public interface IFileSystemEndpoint
     /// <summary>流式枚举回收区条目（保留策略用；不得一次性物化全部条目）。</summary>
     IAsyncEnumerable<RecycleEntry> EnumerateRecycleAsync(CancellationToken ct);
 
+    /// <summary>
+    /// 取一个条目的**文件身份**（重命名检测用）。
+    ///
+    /// 契约与「可靠」的定义：
+    /// <list type="bullet">
+    /// <item>同一文件在<b>枚举之后、重命名之前</b>取到的值必须与枚举时写进索引的值相等；</item>
+    /// <item>重命名（甚至跨目录移动）之后取到的仍然是同一个值；</item>
+    /// <item>复制出来的<b>新文件</b>必须是不同的值；</item>
+    /// <item>条目不存在时返回 <c>null</c>（不是抛异常）。</item>
+    /// </list>
+    ///
+    /// 端点<b>不保证</b>上述语义时必须返回 <c>null</c> ——
+    /// 「不知道」不等于「没有重命名」：拿不到身份时同步只会退化成「删除 + 新建」（多一份回收区副本），
+    /// 而**不会**因此丢数据。调用方不得把 <c>null</c> 当成「它是新文件」。
+    ///
+    /// 默认实现返回 <c>null</c>：只有真正满足上述语义的端点才覆写
+    /// （见 <see cref="EndpointCapabilities.StableFileId"/> 与 <c>EndpointDescriptor.FileIdentity</c>）。
+    /// </summary>
+    ValueTask<string?> GetFileIdentityAsync(RelativePath path, CancellationToken ct) =>
+        ValueTask.FromResult<string?>(null);
+
     ValueTask<Stream> OpenReadAsync(RelativePath path, CancellationToken ct);
 
     /// <summary>

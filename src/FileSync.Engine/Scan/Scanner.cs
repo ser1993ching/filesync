@@ -93,6 +93,25 @@ public sealed class Scanner
     public string CheckpointPath => Path.Combine(_options.IndexDirectory, "scan" + ScanCheckpoint.FileExtension);
 
     /// <summary>
+    /// 上一轮**完整**扫描索引的保留名（重命名识别要拿它做对比）。
+    ///
+    /// 落在**子目录** <c>previous/</c> 里，而不是与本轮索引同级：
+    /// <list type="bullet">
+    /// <item><c>StateArtifactPruner</c> 只把 <c>scans/</c> 顶层（或 <c>scans/spill/</c>）的文件
+    /// 认成扫描产物，放进子目录就不会被当成「上一轮遗留的扫描索引」清掉；</item>
+    /// <item>「每侧只剩本轮那一份索引」这条既有不变量（StatePruneTests 守着）也能继续成立。</item>
+    /// </list>
+    /// </summary>
+    public const string PreviousIndexDirectoryName = "previous";
+
+    /// <summary>上一轮索引的文件名（固定名字：本轮无从得知上一轮叫什么）。</summary>
+    public const string PreviousIndexFileName = "previous.idx";
+
+    /// <summary>上一轮完整索引的绝对路径（不存在 = 没有可比对象，例如第一次扫描）。</summary>
+    public string PreviousIndexPath =>
+        Path.Combine(_options.IndexDirectory, PreviousIndexDirectoryName, PreviousIndexFileName);
+
+    /// <summary>
     /// 扫描一个端点，返回扫描结果。扫描结果同时落盘为排序索引。
     ///
     /// 如果存在与本端点匹配的 checkpoint（同一端点、根身份、名称比较规则、扫描器版本），
@@ -189,6 +208,22 @@ public sealed class Scanner
         //    留着只会让下一轮误以为还有半截工作要接着做（v3 低内存存储与扫描架构 §3）。
         ScanCheckpoint.Delete(checkpointPath);
 
+        // 把**本轮**的完整索引记成「下一轮的上一轮」，供重命名识别对比。
+        //
+        // 为什么在这里（跑完之后）而不是开扫之前：索引文件名每轮唯一，但「上一轮叫什么」
+        // 只有跑完才知道 —— 开扫之前去动索引目录会把**别的调用方**刚扫完正要读的那份改走
+        // （判定层在本轮结束后立刻读 IndexPath）。所以等这一轮的 IndexPath 发布之后，
+        // 再复制一份固定名字。
+        //
+        // 为什么是复制而不是移动：本轮的 IndexPath 仍然要交给判定层读（Reconciler 按它取全量条目），
+        // 移动会让调用方拿到一个不存在的路径。
+        //
+        // 失败一律降级（不保留、不抛）：重命名识别是优化，不是正确性前提。
+        if (state.IsComplete)
+        {
+            PreservePreviousIndex(indexPath);
+        }
+
         return new ScanResult
         {
             Epoch = epoch with
@@ -217,6 +252,42 @@ public sealed class Scanner
             TraversalMode = ScanTraversalMode.FullTraversal,
             Duration = DateTimeOffset.UtcNow - epoch.StartedAtUtc,
         };
+    }
+
+    /// <summary>
+    /// 把这一轮的**完整**扫描索引复制成 <see cref="PreviousIndexFileName"/>（重命名识别用）。
+    ///
+    /// 纪律：
+    /// <list type="number">
+    /// <item><b>只保留完整索引</b>：调用方只在 <c>state.IsComplete</c> 时进来，
+    /// 部分索引不是「这一轮的观察」，拿它比会把没扫完的路径当成「消失了」；</item>
+    /// <item><b>只留最近的一份</b>：固定名字覆盖写，永远只有一份可比对象；</item>
+    /// <item><b>复制而不是移动</b>：本轮的 IndexPath 还要交给判定层读。</item>
+    /// </list>
+    ///
+    /// 失败一律降级（不保留、不抛）：下一轮认不出重命名，等于退化成删除 + 新建。
+    /// </summary>
+    private void PreservePreviousIndex(string currentIndexPath)
+    {
+        var preserved = PreviousIndexPath;
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(preserved)!);
+
+            // 先复制到临时名再改名：中途被打断也不会留下一份半截的「上一轮索引」。
+            var temp = preserved + ".tmp";
+            SafeDelete(temp);
+            File.Copy(currentIndexPath, temp, overwrite: true);
+            File.Move(temp, preserved, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or NotSupportedException)
+        {
+            SafeDelete(preserved);
+            SafeDelete(preserved + ".tmp");
+        }
     }
 
     /// <summary>
@@ -411,7 +482,6 @@ public sealed class Scanner
 
             subtreeRoots.Add(candidate);
         }
-
 
         // 被打断目录的身份复核：fileId 可用时必须是同一个目录（端点重置/重建目录 → 不能复用）。
         if (!VerifyPendingDirectoryIdentity(data))

@@ -116,6 +116,53 @@ public sealed class AutoSyncIpcTests : IDisposable
     }
 
     [Fact]
+    public async Task 首次新建任务不写AutoSync字段_也立刻开始自动同步()
+    {
+        // 现场反馈：「首次配置完还要再点一次『立即同步』才开始自动同步」。
+        //
+        // 新建界面**不写** AutoSync 字段（`null` = 用户从没选过 = 生效值 true，
+        // 见 UiNewTaskView）。所以这条链路必须自己把循环起起来 ——
+        // 不能指望用户在界面上再补一次「开」或者按一次「立即同步」。
+        var gate = new TaskSerialGate();
+        await using var manager = new TaskSyncLoopManager(_dataRoot, gate);
+
+        var host = new SessionHost(
+            PagedTaskQuery.ForDataRoot(_dataRoot),
+            onShutdownRequested: null,
+            runs: null,
+            centers: null,
+            settings: null,
+            recycle: null,
+            configs: new TaskConfigService(_dataRoot),
+            autoSync: manager);
+
+        var save = await host.DispatchAsync(
+            IpcProtocol.Serialize(new SaveTaskConfigRequest { Config = NewConfig(autoSync: null) }),
+            CancellationToken.None);
+
+        var response = Assert.IsType<SaveTaskConfigResponse>(save.Response);
+
+        Assert.True(response.Ok);
+        Assert.Null(response.Config!.AutoSync);
+        Assert.True(response.Config.AutoSyncEffective, "不写该字段时生效值必须是「开」。");
+
+        // 保存完就该有循环（不需要重启 Host，也不需要再手动同步一次）。
+        //
+        // 这里用「等到出现」而不是「等到稳定」：本条只保存一次，
+        // 不存在后续 Apply 把它停掉的可能，不需要稳定判据（也免得并行跑时钟窗口不够）。
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+
+        while (manager.Snapshot().Count == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(25);
+        }
+
+        var loop = Assert.Single(manager.Snapshot());
+
+        Assert.Equal(response.Config.TaskId, loop.TaskId);
+    }
+
+    [Fact]
     public async Task 删除任务后_循环停掉不留孤儿()
     {
         var gate = new TaskSerialGate();
