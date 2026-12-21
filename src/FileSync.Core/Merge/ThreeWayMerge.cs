@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Core.Model;
 
@@ -41,6 +42,23 @@ public sealed record MergeResult
     /// 把「落到哪里」放在判定之后再决定，与 <c>ApplyDeleteMode</c> 同一个思路。
     /// </summary>
     public bool IsRenameCleanup { get; init; }
+
+    /// <summary>
+    /// 这条新增路径是**某次改名的终点**，值是同一侧的旧路径。
+    ///
+    /// ### 为什么判定结论本身不变
+    ///
+    /// 判定器看到的仍然是「这一侧多了个文件」→ <c>CreateOnB</c>。
+    /// <c>RenamedFrom</c> 只是**追加一条线索**：告诉计划层
+    /// 「这条新建其实是对端某次改名的终点，对端那份旧副本还在」。
+    ///
+    /// ### 谁来填
+    ///
+    /// <c>SyncEngine.RenameAdjusted</c>：它在改名配对成立时补这个字段
+    /// （配对由 <c>RenameDetector</c> 给出，严格一对一）。
+    /// 判定层自己不知道「谁改名了」——它只做三方比对。
+    /// </summary>
+    public RelativePath? RenamedFrom { get; init; }
 }
 
 /// <summary>

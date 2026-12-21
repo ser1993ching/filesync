@@ -154,6 +154,19 @@ internal sealed class RenameDetector
     private readonly Dictionary<string, (RelativePath From, RelativePath To)> _renamedOnB =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// A 侧的反向索引：终点路径 → 起点路径。
+    ///
+    /// 为什么必须有它：<see cref="TryGetRenamedFrom"/> 原来是在**全部配对**里线性扫一遍。
+    /// 判定流里每条路径都会问一次「你是不是某次改名的终点」，
+    /// 于是 10 万条配对就是 10 亿次比较 —— 直接把判定层拖死。
+    /// 反向索引让它变成一次哈希查找（与 <see cref="TryGetRenamedTo"/> 对称）。
+    /// </summary>
+    private readonly Dictionary<string, RelativePath> _renamedFromOnA = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>B 侧的反向索引：终点路径 → 起点路径（理由同 <see cref="_renamedFromOnA"/>）。</summary>
+    private readonly Dictionary<string, RelativePath> _renamedFromOnB = new(StringComparer.OrdinalIgnoreCase);
+
     private int _renamedCount;
 
     /// <summary>被识别出来的重命名 / 移动条数。</summary>
@@ -335,6 +348,12 @@ internal sealed class RenameDetector
                 _renamedCount++;
             }
         }
+
+        // 6. 建反向索引（终点 → 起点）。
+        //
+        // 必须在**全部配对做完之后**才建：目录展开（ExpandChildren）会往配对表里补子项，
+        // 中途建的索引会漏掉它们。
+        RebuildReverseIndex(names, side == "a" ? _renamedFromOnA : _renamedFromOnB);
 
         // 配完就清：这些路径本轮的结论已经由判定层落定，留着只会在下一轮产生误判。
         candidates.Clear();
@@ -609,18 +628,48 @@ internal sealed class RenameDetector
     /// <param name="from">改名前的路径（不是改名终点时为 default）。</param>
     public bool TryGetRenamedFrom(string side, RelativePath path, out RelativePath from)
     {
-        var names = side == "a" ? _renamedOnA : _renamedOnB;
+        var reverse = side == "a" ? _renamedFromOnA : _renamedFromOnB;
 
-        foreach (var pair in names.Values)
+        if (reverse.TryGetValue(path.Value, out var value))
         {
-            if (string.Equals(pair.To.Value, path.Value, StringComparison.OrdinalIgnoreCase))
-            {
-                from = pair.From;
-                return true;
-            }
+            from = value;
+            return true;
         }
 
         from = default;
         return false;
+    }
+
+    /// <summary>
+    /// 由配对表建反向索引（终点 → 起点）。
+    ///
+    /// **同一个终点被两条起点认领时必须弃用这一条**：那说明配对表本身不自洽
+    /// （例如目录展开补的子项与指纹配对撞上了），此时无法确定「这个终点是谁改过来的」，
+    /// 猜一个就是拿数据冒险 —— 宁可退回「删除 + 新建」。
+    /// </summary>
+    private static void RebuildReverseIndex(
+        Dictionary<string, (RelativePath From, RelativePath To)> names,
+        Dictionary<string, RelativePath> reverse)
+    {
+        reverse.Clear();
+
+        // 同一个终点被两条以上起点认领时，整条弃用（而不是「最后一个赢」）。
+        var ambiguous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pair in names.Values)
+        {
+            var key = pair.To.Value;
+
+            if (ambiguous.Contains(key))
+            {
+                continue;
+            }
+
+            if (!reverse.TryAdd(key, pair.From))
+            {
+                reverse.Remove(key);
+                ambiguous.Add(key);
+            }
+        }
     }
 }

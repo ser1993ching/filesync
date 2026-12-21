@@ -1187,6 +1187,34 @@ public sealed class SyncEngine
             // 而判定器给出的删除结论本身就要求该侧扫描完整（Reconciler 的 CanDelete 门）。
             if (side is null || !detector.TryGetRenamedTo(side, decision.Path, out var renamedTo))
             {
+                // ★ 不是旧路径：那看看它是不是**某次改名的终点**（新路径）。
+                //
+                // 改名发生在**源侧**时，新路径在判定层是「CreateOnX」：
+                //   CreateOnB → 改名发生在 A 侧（要把 A 的东西送到 B）；
+                //   CreateOnA → 改名发生在 B 侧。
+                // 补上 RenamedFrom 后，计划层才知道「这条新建其实是对端改名的终点」，
+                // 可以把「复制 + 删旧副本」改成「原地搬名」（改名就地搬移）。
+                //
+                // 这里**只加线索、不改判定结论**：CreateOnB 仍然是 CreateOnB。
+                if (decision.Result.Decision is SyncDecision.CreateOnB or SyncDecision.CreateOnA)
+                {
+                    var renameSide = decision.Result.Decision == SyncDecision.CreateOnB ? SideA : SideB;
+
+                    if (detector.TryGetRenamedFrom(renameSide, decision.Path, out var renamedFrom))
+                    {
+                        yield return decision with
+                        {
+                            Result = decision.Result with
+                            {
+                                RenamedFrom = renamedFrom,
+                                Reason = $"本路径是「{renamedFrom.Value}」改名后的新位置（同一份文件换了名字）。",
+                            },
+                        };
+
+                        continue;
+                    }
+                }
+
                 yield return decision;
                 continue;
             }
