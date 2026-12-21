@@ -736,6 +736,28 @@ public sealed class UiTaskColumnsTests
         Assert.Equal("开", UiTaskColumns.AutoSyncText(MakeTask(autoSync: true, autoSyncState: "running")));
     }
 
+    // ---------------------------------------------------------------- 状态刷新口径
+
+    /// <summary>
+    /// 「操作 / 不操作」的唯一口径：**窗口在眼前 = 在操作，要刷新**。
+    ///
+    /// 用户的原话：「当打开 UI 界面时就认为是操作，退出 UI 界面、
+    /// 只有后台运行程序时则是不操作」。所以判据是「窗口可见且没最小化」，
+    /// **不是**「鼠标多久没动」—— 人盯着窗口看却不动手，仍然算在操作，
+    /// 「B 端可达性」必须跟着变。
+    ///
+    /// 这条路径直接决定要不要装定时器：装错就是空闲时也空转（违反「空闲 CPU≈0」）。
+    /// </summary>
+    [Theory]
+    [InlineData(true, false, true)]   // 窗口在眼前 → 刷
+    [InlineData(true, true, false)]   // 最小化 → 不刷（用户看不见）
+    [InlineData(false, false, false)] // 隐藏 / 未显示 → 不刷
+    [InlineData(false, true, false)]  // 隐藏且最小化 → 不刷
+    public void 只有窗口在眼前才持续刷新(bool visible, bool iconic, bool expected)
+    {
+        Assert.Equal(expected, UiStatusRefresh.ShouldRefresh(visible, iconic));
+    }
+
     /// <summary>每个列都有非空表头文字（否则列是隐形的）。</summary>
     [Fact]
     public void 每列都有表头()

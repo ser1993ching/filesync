@@ -64,6 +64,8 @@ internal sealed partial class Win32Window : IDisposable
     private const uint WM_CLOSE = 0x0010;
     private const uint WM_DESTROY = 0x0002;
     private const uint WM_SIZE = 0x0005;
+    private const uint WM_TIMER = 0x0113;
+    private const uint WM_SHOWWINDOW = 0x0018;
     private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_CHAR = 0x0102;
     private const uint WM_ERASEBKGND = 0x0014;
@@ -220,6 +222,29 @@ internal sealed partial class Win32Window : IDisposable
     /// </summary>
     private bool _commandFocused;
 
+    /// <summary>
+    /// 界面在眼前时，多久回 Host 取一次任务状态。
+    ///
+    /// ### 为什么这里可以有定时器（而规范里写着「无定时器」）
+    ///
+    /// 规范禁的是「**空闲**时也空转」。用户对这件事的口径说得很清楚：
+    /// **「打开 UI 界面就是操作，退出 UI、只剩后台跑的时候才叫不操作」**。
+    /// 所以判据不是「鼠标多久没动」，而是**窗口在不在眼前**：
+    /// 最小化 / 隐藏 / 关掉 → 立刻 KillTimer，一个 tick 都不跑；
+    /// 只有窗口真的可见时才每 <see cref="StatusRefreshIntervalMs"/> 取一次。
+    ///
+    /// 10 秒的依据：这一列要说的是「NAS 断了没」这种事，
+    /// 比它更细的精度对用户没有意义，而更稀又会让人以为卡住了。
+    /// 每次只发一条 ListTasks（一页），Host 侧不碰端点、不扫盘。
+    /// </summary>
+    private const uint StatusRefreshIntervalMs = 10_000;
+
+    /// <summary>状态刷新定时器的 id（窗口级唯一）。</summary>
+    private const nuint StatusRefreshTimerId = 1;
+
+    /// <summary>状态刷新定时器当前是否装着（避免重复 SetTimer / KillTimer）。</summary>
+    private bool _statusRefreshTimerArmed;
+
     /// <summary>最近一次算出的按钮落位（画和点用同一份）。</summary>
     private IReadOnlyList<UiCommandPlacement> _commandBar = [];
 
@@ -332,6 +357,10 @@ internal sealed partial class Win32Window : IDisposable
         ShowWindow(_windowHandle, SW_SHOW);
         UpdateWindow(_windowHandle);
 
+        // 窗口一显示出来就算「在操作」：立刻装上状态刷新定时器
+        //（用户口径：打开 UI 就是操作，只剩后台跑才叫不操作）。
+        SyncStatusRefreshTimer(_windowHandle);
+
         UpdateScrollBar();
         RequestTaskPageReload(0);
 
@@ -390,8 +419,22 @@ internal sealed partial class Win32Window : IDisposable
                 DrainUiQueue();
                 return IntPtr.Zero;
 
+            case WM_TIMER:
+                // 只有状态刷新这一个定时器（id 对不上就不认，免得将来加了别的也往这里走）。
+                if ((nuint)wParam == StatusRefreshTimerId)
+                {
+                    OnStatusRefreshTick(hwnd);
+                    return IntPtr.Zero;
+                }
+
+                // 不是我们的定时器：交回默认处理（其它 id 将来可能有人用）。
+                return DefWindowProc(hwnd, message, wParam, lParam);
+
             case WM_SIZE:
                 OnSize(hwnd);
+
+                // 最小化 / 还原都经由 WM_SIZE：这里决定要不要继续刷新。
+                SyncStatusRefreshTimer(hwnd);
                 return IntPtr.Zero;
 
             case WM_DPICHANGED:
@@ -429,6 +472,10 @@ internal sealed partial class Win32Window : IDisposable
                 OnScroll(hwnd, wParam);
                 return IntPtr.Zero;
 
+            case WM_SHOWWINDOW:
+                SyncStatusRefreshTimer(hwnd);
+                return IntPtr.Zero;
+
             case WM_KILLFOCUS:
                 // 窗口失去键盘焦点：不要把「上次点的按钮」继续描成当前操作。
                 if (_commandFocused)
@@ -456,6 +503,8 @@ internal sealed partial class Win32Window : IDisposable
                 return IntPtr.Zero;
 
             case WM_DESTROY:
+                // 窗口没了必须先拆定时器：否则消息会打到一个已销毁的 hwnd 上。
+                DisarmStatusRefreshTimer(hwnd);
                 CancelFilePairWork();
                 ReleaseFonts();
                 PostQuitMessage(0);
@@ -479,6 +528,105 @@ internal sealed partial class Win32Window : IDisposable
         var height = _windowHandle != IntPtr.Zero ? ClientHeight(_windowHandle) : _layout.ClientHeight;
 
         _layout = UiLayout.Compute(width, height, _dpi);
+    }
+
+    /// <summary>
+    /// 按「窗口在不在眼前」装 / 拆状态刷新定时器。
+    ///
+    /// ### 这就是「操作」与「不操作」的分界线
+    ///
+    /// 用户的口径：**打开 UI 界面就算在操作；退出 UI、只剩后台跑，才叫不操作**。
+    /// 所以判据不是「鼠标多久没动」——人盯着窗口看却不动手，仍然算在操作，
+    /// 界面上的「B 端可达性」必须跟着变。
+    ///
+    /// 只在这三种情形**不**刷新（一个 tick 都不跑）：
+    /// <list type="bullet">
+    /// <item>窗口最小化（<see cref="IsIconic"/>）—— 用户看不见，刷新毫无意义；</item>
+    /// <item>窗口隐藏（还没显示 / 已隐藏）；</item>
+    /// <item>窗口已销毁（消息循环退出，只剩 Host 后台跑）。</item>
+    /// </list>
+    ///
+    /// ★ 用窗口定时器（<c>SetTimer</c>）而不是后台线程/`Task.Delay` 循环：
+    /// 定时器由消息循环驱动，窗口不可见时**根本没装**，所以空闲时 CPU 仍然是 0；
+    /// 而且它天然活在 UI 线程上，不需要跨线程同步。
+    /// </summary>
+    /// <param name="hwnd">窗口句柄。</param>
+    private void SyncStatusRefreshTimer(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || _windowHandle != hwnd)
+        {
+            return;
+        }
+
+        if (!UiStatusRefresh.ShouldRefresh(IsWindowVisible(hwnd), IsIconic(hwnd)))
+        {
+            DisarmStatusRefreshTimer(hwnd);
+            return;
+        }
+
+        if (_statusRefreshTimerArmed)
+        {
+            // 已经装着：不要重复 SetTimer（会新建一个，旧的永远拆不掉）。
+            return;
+        }
+
+        var id = SetTimer(hwnd, StatusRefreshTimerId, StatusRefreshIntervalMs, IntPtr.Zero);
+
+        // 装不上（极罕见）就当没有这个功能：界面照常可用，只是不会自动刷新。
+        _statusRefreshTimerArmed = id != 0;
+    }
+
+    /// <summary>拆掉状态刷新定时器（幂等）。</summary>
+    /// <param name="hwnd">窗口句柄。</param>
+    private void DisarmStatusRefreshTimer(IntPtr hwnd)
+    {
+        if (!_statusRefreshTimerArmed)
+        {
+            return;
+        }
+
+        _statusRefreshTimerArmed = false;
+
+        if (hwnd != IntPtr.Zero)
+        {
+            KillTimer(hwnd, StatusRefreshTimerId);
+        }
+    }
+
+    /// <summary>
+    /// 定时到了：只重取**当前这一页**任务，别的一律不动。
+    ///
+    /// 刻意做得很轻：
+    /// <list type="bullet">
+    /// <item>只发一条 <c>ListTasks</c>（一页），Host 侧不碰端点、不扫盘；</item>
+    /// <item>保留当前页起点与选中项（绝对下标），不会把用户正在看的那一行刷掉；</item>
+    /// <item>其它画面（配置页 / 日志 / 文件对）不动 —— 那些页面上的编辑不能被后台刷新打断。</item>
+    /// </list>
+    /// </summary>
+    /// <param name="hwnd">窗口句柄。</param>
+    private void OnStatusRefreshTick(IntPtr hwnd)
+    {
+        // 定时器可能与「窗口刚被隐藏」擦肩而过：每次 tick 都再确认一次。
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+        {
+            DisarmStatusRefreshTimer(hwnd);
+            return;
+        }
+
+        if (_screen != UiScreen.TaskList)
+        {
+            return;
+        }
+
+        // 正在输入 / 确认层 / 帮助浮层：不要在这时候换数据（会让人输一半的内容对不上新页）。
+        if (_input.Active || _confirm.Active || _showHelp)
+        {
+            return;
+        }
+
+        RequestTaskPageReload(
+            _selection.PageOffset,
+            keepAbsolute: _selection.AbsoluteIndex);
     }
 
     private void OnSize(IntPtr hwnd)
@@ -4506,6 +4654,26 @@ internal sealed partial class Win32Window : IDisposable
     [DllImport("user32.dll", EntryPoint = "IsIconic", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "IsWindowVisible", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    /// <summary>装一个窗口定时器（<c>WM_TIMER</c> 会带着 id 回到窗口过程）。</summary>
+    /// <param name="hwnd">窗口。</param>
+    /// <param name="id">定时器 id（非 0）。</param>
+    /// <param name="interval">间隔（毫秒）。</param>
+    /// <returns>新 id；失败返回 0。</returns>
+    [DllImport("user32.dll", EntryPoint = "SetTimer", ExactSpelling = true)]
+    private static extern nuint SetTimer(IntPtr hwnd, nuint id, uint interval, IntPtr callback);
+
+    /// <summary>拆掉一个窗口定时器。</summary>
+    /// <param name="hwnd">窗口。</param>
+    /// <param name="id">定时器 id。</param>
+    /// <returns>成功则 true。</returns>
+    [DllImport("user32.dll", EntryPoint = "KillTimer", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool KillTimer(IntPtr hwnd, nuint id);
 
     [DllImport("user32.dll", EntryPoint = "UpdateWindow", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
