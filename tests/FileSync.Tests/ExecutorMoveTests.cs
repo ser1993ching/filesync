@@ -119,11 +119,12 @@ public sealed class ExecutorMoveTests
     }
 
     [Fact]
-    public async Task 目标端旧文件内容变了_不搬()
+    public async Task 目标端旧文件内容变了_不搬_回退复制落地但旧文件拒绝删除()
     {
         var planPath = NewPlanPath();
         var source = new FakeEndpoint().AddFile("new.txt", Content);
         var target = new FakeEndpoint().AddFile("old.txt", "被改过的内容"u8.ToArray());
+        target.IsFlushReliable = true;
         var journal = new InMemoryStateStore();
 
         try
@@ -135,8 +136,11 @@ public sealed class ExecutorMoveTests
 
             Assert.Equal(0, summary.SucceededCount);
             Assert.Equal(1, summary.FailedCount);
+
+            // 回退：复制落地（新路径有内容），但旧文件被改过 → 删除被拒绝（旧文件留着）。
+            // 这与今天的行为一致（复制项成功、删除项失败）。
+            Assert.True(target.FileExists("new.txt"));
             Assert.True(target.FileExists("old.txt"));
-            Assert.False(target.FileExists("new.txt"));
         }
         finally
         {
@@ -171,11 +175,12 @@ public sealed class ExecutorMoveTests
     }
 
     [Fact]
-    public async Task 目标端旧路径已经不在_不搬_失败可重扫()
+    public async Task 目标端旧路径已经不在_回退成复制_旧路径只落墓碑()
     {
         var planPath = NewPlanPath();
         var source = new FakeEndpoint().AddFile("new.txt", Content);
         var target = new FakeEndpoint();
+        target.IsFlushReliable = true;
         var journal = new InMemoryStateStore();
 
         try
@@ -185,15 +190,67 @@ public sealed class ExecutorMoveTests
             var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
                 CreateTask(source, target), planPath, journal, null, CancellationToken.None);
 
-            Assert.Equal(0, summary.SucceededCount);
-
-            // 旧路径不在 = 「文件已经被别人处理了」→ 可重扫（不是硬失败）。
+            // 旧路径已经不在 = 「删除结论已成立」→ 回退后复制成功、旧路径只落墓碑。
+            // 这与今天的行为一致（删除项遇到「目标已不在」也算成功）。
+            Assert.Equal(1, summary.SucceededCount);
             Assert.Equal(0, summary.FailedCount);
-            Assert.Equal(1, summary.SkippedCount);
+            Assert.True(target.FileExists("new.txt"));
         }
         finally
         {
             DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task 搬移失败_回退成复制加永久删_审计先行_结果与今天的行为一致()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var source = new FakeEndpoint().AddFile("new.txt", Content);
+        var target = new FakeEndpoint().AddFile("old.txt", Content);
+        target.IsFlushReliable = true;
+
+        // 只让「旧路径 → 新路径」这一次搬移失败（提交阶段的临时文件改名不受影响）。
+        target.MoveFailure = (from, to) => from.Value == "old.txt" && to.Value == "new.txt";
+
+        var journal = new InMemoryStateStore();
+
+        try
+        {
+            await WritePlanAsync(planPath, MoveItem("new.txt", "old.txt"));
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            // 回退后整件事仍然**成功**（= 今天的行为）。
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+
+            // 新路径靠复制得到，旧路径被永久删掉。
+            Assert.True(target.FileExists("new.txt"));
+            Assert.Equal(Content, target.ReadFile("new.txt"));
+            Assert.False(target.FileExists("old.txt"));
+
+            // 旧路径是**永久删除**（不进回收区），但必须有审计记录。
+            Assert.Equal(0, target.RecycleCount);
+            Assert.Contains(StateRecordType.PermanentDeleteRecorded, journal.Types);
+
+            // 基线：新条目 + 旧墓碑。
+            var entries = new List<ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            Assert.Equal(2, entries.Count);
+            Assert.False(entries.Single(entry => entry.Path.Value == "new.txt").IsTombstone);
+            Assert.True(entries.Single(entry => entry.Path.Value == "old.txt").IsTombstone);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            DeleteIfExists(basePath);
         }
     }
 

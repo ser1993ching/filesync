@@ -835,39 +835,54 @@ public sealed class Executor
         var newMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (newMeta is not null)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端新路径已存在，拒绝搬移（不得覆盖）：{item.RelativePath}");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                $"目标端新路径已存在，拒绝搬移（不得覆盖）：{item.RelativePath}",
+                ct).ConfigureAwait(false);
         }
 
         // 3b. 旧路径必须存在、是文件、且内容仍是计划里那份。
         var oldMeta = await target.GetMetadataAsync(moveSource, ct).ConfigureAwait(false);
         if (oldMeta is null)
         {
-            return Failed(item, EndpointErrorKind.NotFound, $"目标端旧路径已不存在：{moveSource}");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                $"目标端旧路径已不存在：{moveSource}",
+                ct).ConfigureAwait(false);
         }
 
         if (oldMeta.Kind != EntryKind.File)
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端旧路径已不是文件，拒绝搬移：{moveSource}");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                $"目标端旧路径已不是文件，拒绝搬移：{moveSource}",
+                ct).ConfigureAwait(false);
         }
 
         var expectedOld = item.ExpectedTargetFingerprint;
         if (expectedOld is not { Kind: FingerprintKind.Full } || string.IsNullOrEmpty(expectedOld.Value))
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "计划缺少旧文件完整指纹，拒绝搬移。");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                "计划缺少旧文件完整指纹，拒绝搬移。",
+                ct).ConfigureAwait(false);
         }
 
         if (oldMeta.Length != expectedOld.Length)
         {
-            return Failed(
-                item,
-                EndpointErrorKind.PermanentIo,
-                $"目标端旧文件长度已变化（计划 {expectedOld.Length}，实际 {oldMeta.Length}），拒绝搬移。");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                $"目标端旧文件长度已变化（计划 {expectedOld.Length}，实际 {oldMeta.Length}），拒绝搬移。",
+                ct).ConfigureAwait(false);
         }
 
         var oldDigest = await DigestOfAsync(target, moveSource, ct).ConfigureAwait(false);
         if (!ContentDigest.Matches(expectedOld.Value, oldDigest))
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "目标端旧文件内容已变化，拒绝搬移。");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                "目标端旧文件内容已变化，拒绝搬移。",
+                ct).ConfigureAwait(false);
         }
 
         // 4. 搬：旧路径 → 新路径。
@@ -876,10 +891,10 @@ public sealed class Executor
 
         if (!move.Succeeded)
         {
-            return Failed(
-                item,
-                move.ErrorKind ?? EndpointErrorKind.PermanentIo,
-                $"搬移失败：{move.ErrorMessage ?? "未知原因"}");
+            return await FallbackToCopyAndDeleteAsync(
+                item, task, journal, source, target, sourceMeta, moveSource, side,
+                $"搬移失败：{move.ErrorMessage ?? "未知原因"}",
+                ct).ConfigureAwait(false);
         }
 
         // 5. 复核：搬移真的发生了。
@@ -956,6 +971,103 @@ public sealed class Executor
             RetryClass = RetryClass.None,
             BaseEntry = baseEntry,
             ExtraBaseEntries = [oldTombstone],
+        };
+    }
+
+    /// <summary>
+    /// 搬移失败后的**回退**：退回今天的「复制 + 永久删旧路径」。
+    ///
+    /// ### 为什么必须做
+    ///
+    /// 不做回退的话，「搬移」就成了一个**新的失败模式**：
+    /// 跨卷、端点不支持改名、权限不足 —— 这些在复制路径上根本不是问题，
+    /// 有了搬移却变成整轮同步失败。
+    ///
+    /// ### 回退的语义 = 今天的行为
+    ///
+    /// 1. **复制**：源端新路径 → 目标端新路径（复用 <see cref="CopyAndCommitAsync"/>）；
+    /// 2. **永久删旧路径**：审计先行 → 删除 → 复核旧路径已消失
+    ///    （复用 <see cref="ExecuteDeletePermanentAsync"/>，它自带审计先行与墓碑）。
+    ///
+    /// ### 审计不能丢
+    ///
+    /// 旧文件是被直接删掉的（不进回收区），审计记录是它唯一的证据来源。
+    ///
+    /// ### 源端变了不走回退
+    ///
+    /// 源端内容变了 = 本轮计划的前提不成立（回退的复制会因为摘要对不上而失败）。
+    /// 这种情况直接失败，等下一轮重扫 —— 那一轮会拿到新鲜观察。
+    /// </summary>
+    private async Task<ExecutionItemResult> FallbackToCopyAndDeleteAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        IFileSystemEndpoint source,
+        IFileSystemEndpoint target,
+        FileMetadata sourceMeta,
+        RelativePath moveSource,
+        string side,
+        string reason,
+        CancellationToken ct)
+    {
+        // 目标端新路径必须仍然不存在：不得覆盖别人刚写进去的文件。
+        var existing = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (existing is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"回退复制拒绝覆盖已存在的新路径：{item.RelativePath}");
+        }
+
+        var copyItem = item with
+        {
+            Action = SyncAction.Copy,
+            AlternateTargetPath = null,
+            TargetExpectedToExist = false,
+            ExpectedTargetFingerprint = null,
+            ExpectedTargetFileId = null,
+            MoveSourcePath = null,
+            RenameCleanup = false,
+            RecyclePath = null,
+        };
+
+        var copy = await CopyAndCommitAsync(
+            copyItem, task, journal, source, target, sourceMeta, item.RelativePath, side, ct)
+            .ConfigureAwait(false);
+
+        if (!copy.Succeeded)
+        {
+            return copy;
+        }
+
+        var deleteItem = item with
+        {
+            Action = SyncAction.DeletePermanent,
+            RelativePath = moveSource,
+            MoveSourcePath = null,
+            ExpectedSourceFingerprint = null,
+            ExpectedTargetFingerprint = item.ExpectedTargetFingerprint,
+            ExpectedTargetFileId = item.ExpectedTargetFileId,
+            TargetExpectedToExist = true,
+            RecyclePath = null,
+        };
+
+        var deletion = await ExecuteDeletePermanentAsync(deleteItem, task, journal, ct).ConfigureAwait(false);
+
+        if (!deletion.Succeeded)
+        {
+            // 复制已经落地，但旧路径没删掉 → 旧路径还在，这活没干完。
+            // 整体算失败（不许把「旧文件还在」说成成功）。
+            // 下一轮会自己收敛：新路径两边都在且内容相同 → 接纳为共同基线；
+            // 旧路径 → 删除结论。
+            return Failed(
+                item,
+                deletion.ErrorKind ?? EndpointErrorKind.PermanentIo,
+                $"回退后删除旧路径失败（旧路径仍在）：{deletion.ErrorMessage}");
+        }
+
+        return copy with
+        {
+            Item = item,
+            ExtraBaseEntries = deletion.BaseEntry is { } tombstone ? [tombstone] : [],
         };
     }
 
