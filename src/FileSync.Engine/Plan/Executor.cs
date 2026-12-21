@@ -98,6 +98,16 @@ public sealed record ExecutionItemResult
 
     /// <summary>执行成功后对基线产生的变更（墓碑或新指纹）。</summary>
     public ScanEntry? BaseEntry { get; init; }
+
+    /// <summary>
+    /// 执行成功后对基线产生的**额外**变更。
+    ///
+    /// 用在哪：改名就地搬移会同时产生两条基线变更 ——
+    /// 「新路径写新条目」与「旧路径写墓碑」。
+    /// 旧路径的基线记录如果不写，下一轮会自己收敛（两边都没了 → <c>DeleteBoth</c> →
+    /// <c>RemoveBase</c>），但那要多一轮；顺手写掉更干净。
+    /// </summary>
+    public IReadOnlyList<ScanEntry> ExtraBaseEntries { get; init; } = [];
 }
 
 /// <summary>一次执行的结果汇总。</summary>
@@ -162,6 +172,13 @@ public sealed record OperationJournalPayload
     /// 恢复器据此判断「旧版本是否还在冲突副本里」。
     /// </summary>
     public string? AlternateTargetPath { get; init; }
+
+    /// <summary>
+    /// 改名搬移的来源路径（目标端上的旧路径；只有 Move 动作才有）。
+    ///
+    /// 恢复器靠它找到「旧路径现在怎么样」，从而判断「搬成了没有」。
+    /// </summary>
+    public string? MoveSourcePath { get; init; }
 
     public string Side { get; init; } = "b";
 }
@@ -348,6 +365,13 @@ public sealed class Executor
                     if (result.BaseEntry is { } baseEntry)
                     {
                         await sorter.AddAsync(baseEntry, ct).ConfigureAwait(false);
+                        changeCount++;
+                    }
+
+                    // 额外变更（如改名搬移的「旧路径墓碑」）。
+                    foreach (var extra in result.ExtraBaseEntries)
+                    {
+                        await sorter.AddAsync(extra, ct).ConfigureAwait(false);
                         changeCount++;
                     }
                 }
@@ -655,6 +679,7 @@ public sealed class Executor
             return item.Action switch
             {
                 SyncAction.Copy => await ExecuteCopyAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.Move => await ExecuteMoveAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.KeepBoth => await ExecuteKeepBothAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.DeleteToRecycle => await ExecuteDeleteAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.AdoptBase => await ExecuteAdoptBaseAsync(item, task, journal, ct).ConfigureAwait(false),
@@ -724,6 +749,224 @@ public sealed class Executor
             .ConfigureAwait(false);
 
         return commit;
+    }
+
+    /// <summary>
+    /// 改名就地搬移：目标端**原地改名**（不重传内容）。
+    ///
+    /// ### 固定顺序（每一步都可重放）
+    ///
+    /// 1. <c>OperationPrepared</c>（目的地 = 新路径）；
+    /// 2. 复核**源端**（新路径那一侧）：仍在、是文件、长度与完整指纹与预期一致；
+    /// 3. 复核**目标端**：新路径必须不存在；旧路径必须存在、是文件、完整指纹与预期一致；
+    /// 4. <c>MoveAsync</c>（旧路径 → 新路径，<c>replaceExisting: false</c>，**绝不覆盖**）；
+    /// 5. 复核：新路径存在且是文件、长度一致，旧路径已消失；
+    /// 6. <c>OperationCompleted</c> → 旧路径 <c>TombstoneRecorded</c>；
+    /// 7. 基线：新路径写新条目，旧路径写墓碑。
+    ///
+    /// ### 为什么第 3 步要再读一遍旧文件
+    ///
+    /// <c>FileMetadata</c> 里没有内容摘要（只有长度与修改时间）。
+    /// 「旧文件是不是计划里那份」只能靠 OpenRead + 摘要算一遍证明
+    /// （与 <see cref="ValidateTargetPreconditionAsync"/> 同一做法）。
+    /// 这一步是**搬得对不对**的唯一硬保证：搬错了就是把两份不同内容当成一份
+    /// （那比多一份回收区副本严重得多）。
+    ///
+    /// ### 为什么第 5 步不再算一遍摘要
+    ///
+    /// 搬移前后是**同一个文件**（同卷改名不改字节），第 3 步刚证明过它的摘要。
+    /// 再读一遍证明不了新信息，却要多付一次全文读 —— 大文件时这一读就是主要成本。
+    /// 第 5 步只复核「搬移真的发生了」（新路径在、旧路径没了、长度对）。
+    /// </summary>
+    private async Task<ExecutionItemResult> ExecuteMoveAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var source = item.Direction == PlanDirection.ToB ? task.EndpointA : task.EndpointB;
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        if (item.MoveSourcePath is not { } moveSource)
+        {
+            return Skipped(item, "搬移项缺少来源路径（旧路径）。");
+        }
+
+        // 1. Prepared：先把意图落 journal。
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        // 2. 复核源端：源端新路径的内容必须仍是本轮观察到的那份。
+        var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (sourceMeta is null)
+        {
+            return Failed(item, EndpointErrorKind.NotFound, $"源端已不存在：{item.RelativePath}");
+        }
+
+        if (sourceMeta.Kind != EntryKind.File)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"源路径已变成目录，拒绝搬移：{item.RelativePath}");
+        }
+
+        if (item.ExpectedLength > 0 && sourceMeta.Length != item.ExpectedLength)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"源端长度已变化（计划 {item.ExpectedLength}，实际 {sourceMeta.Length}）。");
+        }
+
+        var expectedSource = item.ExpectedSourceFingerprint;
+        if (expectedSource is not { Kind: FingerprintKind.Full } || string.IsNullOrEmpty(expectedSource.Value))
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "计划缺少源端完整指纹，拒绝搬移。");
+        }
+
+        var sourceDigest = await DigestOfAsync(source, item.RelativePath, ct).ConfigureAwait(false);
+        if (!ContentDigest.Matches(expectedSource.Value, sourceDigest))
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "源端内容已变化（与本轮观察不符），拒绝搬移。");
+        }
+
+        // 3. 复核目标端。
+        //
+        // 3a. 新路径必须不存在（replaceExisting: false，无覆盖 —— 绝不覆盖别人刚写的文件）。
+        var newMeta = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (newMeta is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端新路径已存在，拒绝搬移（不得覆盖）：{item.RelativePath}");
+        }
+
+        // 3b. 旧路径必须存在、是文件、且内容仍是计划里那份。
+        var oldMeta = await target.GetMetadataAsync(moveSource, ct).ConfigureAwait(false);
+        if (oldMeta is null)
+        {
+            return Failed(item, EndpointErrorKind.NotFound, $"目标端旧路径已不存在：{moveSource}");
+        }
+
+        if (oldMeta.Kind != EntryKind.File)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端旧路径已不是文件，拒绝搬移：{moveSource}");
+        }
+
+        var expectedOld = item.ExpectedTargetFingerprint;
+        if (expectedOld is not { Kind: FingerprintKind.Full } || string.IsNullOrEmpty(expectedOld.Value))
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "计划缺少旧文件完整指纹，拒绝搬移。");
+        }
+
+        if (oldMeta.Length != expectedOld.Length)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"目标端旧文件长度已变化（计划 {expectedOld.Length}，实际 {oldMeta.Length}），拒绝搬移。");
+        }
+
+        var oldDigest = await DigestOfAsync(target, moveSource, ct).ConfigureAwait(false);
+        if (!ContentDigest.Matches(expectedOld.Value, oldDigest))
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, "目标端旧文件内容已变化，拒绝搬移。");
+        }
+
+        // 4. 搬：旧路径 → 新路径。
+        var move = await target.MoveAsync(moveSource, item.RelativePath, replaceExisting: false, ct)
+            .ConfigureAwait(false);
+
+        if (!move.Succeeded)
+        {
+            return Failed(
+                item,
+                move.ErrorKind ?? EndpointErrorKind.PermanentIo,
+                $"搬移失败：{move.ErrorMessage ?? "未知原因"}");
+        }
+
+        // 5. 复核：搬移真的发生了。
+        var after = await target.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
+        if (after is null || after.Kind != EntryKind.File)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"搬移后新路径复核失败：{item.RelativePath}");
+        }
+
+        if (item.ExpectedLength > 0 && after.Length != item.ExpectedLength)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"搬移后新路径长度 {after.Length} 与预期 {item.ExpectedLength} 不一致。");
+        }
+
+        var stillThere = await target.GetMetadataAsync(moveSource, ct).ConfigureAwait(false);
+        if (stillThere is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"搬移后旧路径仍然存在，搬移未确认：{moveSource}");
+        }
+
+        // 6. 完成 → 旧路径墓碑。
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        // 旧路径的墓碑记录写的是**旧路径**（路径覆盖：这一条讲的是「旧路径没了」）。
+        await AppendAsync(
+            journal,
+            StateRecordType.TombstoneRecorded,
+            task.TaskId,
+            item,
+            moveSource,
+            side,
+            null,
+            null,
+            ct,
+            pathOverride: moveSource.Value).ConfigureAwait(false);
+
+        // 7. 基线：新路径写新条目，旧路径写墓碑。
+        var baseEntry = new ScanEntry
+        {
+            Path = item.RelativePath,
+            Kind = EntryKind.File,
+            Length = after.Length,
+            LastWriteTimeUtc = sourceMeta.LastWriteTimeUtc,
+            Attributes = after.Attributes,
+            FileId = after.FileId ?? sourceMeta.FileId,
+            FullHash = expectedSource.Value,
+            LastOperationId = item.OperationId,
+        };
+
+        var oldTombstone = new ScanEntry
+        {
+            Path = moveSource,
+            Kind = EntryKind.File,
+            Length = 0,
+            LastWriteTimeUtc = DateTimeOffset.UtcNow,
+            Attributes = FileAttributes.Normal,
+            IsTombstone = true,
+            LastOperationId = item.OperationId,
+        };
+
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, task.TaskId, item, item.RelativePath, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = baseEntry,
+            ExtraBaseEntries = [oldTombstone],
+        };
+    }
+
+    /// <summary>算一个端点上某个文件的完整摘要。</summary>
+    private static async Task<string> DigestOfAsync(
+        IFileSystemEndpoint endpoint,
+        RelativePath path,
+        CancellationToken ct)
+    {
+        await using var stream = await endpoint.OpenReadAsync(path, ct).ConfigureAwait(false);
+        return ContentDigest.OfStream(stream, ct);
     }
 
     /// <summary>
@@ -1795,13 +2038,14 @@ public sealed class Executor
         string side,
         RelativePath? tempPath,
         string? recyclePath,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? pathOverride = null)
     {
         var payload = new OperationJournalPayload
         {
             Action = item.Action.ToString(),
             OperationId = item.OperationId,
-            Path = item.RelativePath.Value,
+            Path = pathOverride ?? item.RelativePath.Value,
             TempPath = tempPath?.Value,
             ExpectedHash = item.ExpectedSourceFingerprint?.Value,
             ExpectedLength = item.ExpectedLength,
@@ -1810,6 +2054,7 @@ public sealed class Executor
             TargetExpectedToExist = item.TargetExpectedToExist,
             RecyclePath = recyclePath ?? item.RecyclePath?.Value,
             AlternateTargetPath = item.AlternateTargetPath?.Value,
+            MoveSourcePath = item.MoveSourcePath?.Value,
             Side = side,
         };
 

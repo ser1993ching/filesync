@@ -921,6 +921,13 @@ public sealed class SyncEngine
             planPath,
             ct).ConfigureAwait(false);
 
+        // ★ 计划改写（改名就地搬移）：把「复制新路径 + 永久删旧路径」改成「目标端原地搬名」。
+        //
+        // 为什么在计划生成之后才做：判定流必须按路径前序序到达，而一对改名的
+        // 「旧路径」与「新路径」哪个在前不确定 —— 在流里合成会破坏顺序。
+        // 计划文件已经排好序，读两遍就能改写而不乱序。
+        plan = await RewriteForMovesAsync(planPath, plan, ct).ConfigureAwait(false);
+
         if (_options.PreviewOnly)
         {
             return new SyncRunResult
@@ -1010,6 +1017,62 @@ public sealed class SyncEngine
             LeaseId = lease?.LeaseId,
             LeaseVerifiedBeforeExecution = lease is not null,
             ObservationFingerprint = fingerprint,
+        };
+    }
+
+    /// <summary>
+    /// 把计划里的「复制 + 删旧」改写成「原地搬名」，并把计数调回来。
+    ///
+    /// ### 计数为什么必须调
+    ///
+    /// 预览与审计报告里的数字是**用户看的承诺**：
+    /// 「复制 N 项、删除 M 项」如果不改，就变成撒谎
+    /// （实际搬了 1 项、少删了 1 项，报告却说复制了 1 项、删了 1 项）。
+    /// 所以 CopyCount / DeleteCount / PermanentDeleteCount / ItemCount 都要扣掉被改写的数量。
+    ///
+    /// ### 改写失败怎么办
+    ///
+    /// 退回今天的「复制 + 永久删」——**不引入新的失败模式**（详案 §3）。
+    /// 但必须把原因报出来：静默降级是不允许的。
+    /// </summary>
+    private static async Task<PlanSummary> RewriteForMovesAsync(
+        string planPath,
+        PlanSummary plan,
+        CancellationToken ct)
+    {
+        RenameMoveRewriteResult rewrite;
+
+        try
+        {
+            rewrite = await RenameMoveRewriter.RewriteAsync(planPath, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            // 计划文件本身没被动过（改写是「先写临时文件、最后才替换」），
+            // 所以直接用原计划执行 = 退回「复制 + 永久删」。
+            return plan with
+            {
+                MoveCount = 0,
+                MoveRewriteDiagnostic = $"改名就地搬移的计划改写失败，本轮退回「复制 + 永久删」：{ex.Message}",
+            };
+        }
+
+        if (!rewrite.Changed)
+        {
+            return plan with { MoveCount = 0 };
+        }
+
+        return plan with
+        {
+            ItemCount = plan.ItemCount - rewrite.RemovedDeleteCount,
+            CopyCount = plan.CopyCount - rewrite.ConvertedCopyCount,
+            DeleteCount = plan.DeleteCount - rewrite.RemovedDeleteCount,
+            PermanentDeleteCount = plan.PermanentDeleteCount - rewrite.RemovedPermanentDeleteCount,
+            MoveCount = rewrite.MoveCount,
         };
     }
 

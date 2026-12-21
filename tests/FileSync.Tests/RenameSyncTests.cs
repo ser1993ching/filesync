@@ -119,10 +119,13 @@ public sealed class RenameSyncTests : IDisposable
         // 现场动作：在 A 里把文件改个名字。
         File.Move(PathA("报表-最终版.txt"), PathA("报表-最终版-2.txt"));
 
-        await RunAsync();
+        var renamed = await RunAsync();
 
         Assert.True(FileExistsB("报表-最终版-2.txt"), "改名后的新名字必须出现在 B。");
         Assert.Equal("内容不变", File.ReadAllText(PathB("报表-最终版-2.txt")));
+
+        // ★ 这一轮走的是「原地搬名」（Move），不是「复制 + 删旧」。
+        Assert.Equal(1, renamed.Plan.MoveCount);
 
         // ★ 核心断言：改名**不进回收区**。
         // 旧名字在 B 上留不留副本由「本端真实删除」那条规则决定（与本轮改名识别无关），
@@ -205,9 +208,12 @@ public sealed class RenameSyncTests : IDisposable
         Assert.True(FileExistsB("原名.txt"), "首轮必须同步到 B。");
 
         File.Move(PathA("原名.txt"), PathA("新名.txt"));
-        await RunNoIdAsync();
+        var renamed = await RunNoIdAsync();
 
         Assert.True(FileExistsB("新名.txt"), "新名字必须出现在 B。");
+
+        // ★ 生产配置（无文件身份、只能靠内容指纹配对）也必须走「原地搬名」。
+        Assert.Equal(1, renamed.Plan.MoveCount);
 
         // ★ 对端旧副本必须被直接清掉：否则对端永远新旧两份同时在。
         Assert.False(FileExistsB("原名.txt"), "对端旧副本必须被清掉。");
@@ -275,7 +281,7 @@ public sealed class RenameSyncTests : IDisposable
         Directory.CreateDirectory(PathA("归档"));
         Directory.Move(PathA("项目"), PathA(Path.Combine("归档", "项目")));
 
-        await RunAsync();
+        var moved = await RunAsync();
 
         Assert.True(
             FileExistsB(Path.Combine("归档", "项目", "需求.md")),
@@ -283,6 +289,9 @@ public sealed class RenameSyncTests : IDisposable
         Assert.Equal(
             "需求内容",
             File.ReadAllText(PathB(Path.Combine("归档", "项目", "需求.md"))));
+
+        // ★ 目录挪动时，里面的**每个文件**都走「原地搬名」（不重传内容）。
+        Assert.Equal(3, moved.Plan.MoveCount);
 
         // ★ 核心断言：整个目录挪动**不进回收区**（否则对端会同时留下旧的和新的）。
         Assert.Equal(0, RecycleFileCount());
