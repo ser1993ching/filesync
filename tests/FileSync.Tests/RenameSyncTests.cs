@@ -130,6 +130,42 @@ public sealed class RenameSyncTests : IDisposable
         Assert.Equal(0, RecycleFileCount());
     }
 
+    /// <summary>
+    /// **把文件挪进子文件夹**不该在对端留回收区副本。
+    ///
+    /// ### 现场
+    ///
+    /// 用户整理目录：把 <c>a.txt</c> 挪到 <c>2026.txt</c>。这不是删除，也不是新建，
+    /// 是同一份文件换了个位置 —— 但对端的表现是「旧路径进回收区 + 新路径复制一份」，
+    /// 于是**一份文件变成两份**（这一条是对端最严重的观感问题）。
+    ///
+    /// ### 为什么它和「改名」是同一件事
+    ///
+    /// 判定看的是「路径」，改名换的是文件名、移动换的是父目录，两者在判定层都是
+    /// 「旧路径消失 + 新路径出现」。而文件身份跟路径无关：移动后 FileId 不变。
+    /// 所以识别改名的那套逻辑本来就该覆盖它 —— 前提是配对时不拿路径当前缀比较。
+    /// </summary>
+    [Fact]
+    public async Task 把文件挪进子文件夹_对端不留回收区副本()
+    {
+        WriteFile(_rootA, "a.txt", "内容不变");
+        await RunAsync();
+
+        Assert.True(FileExistsB("a.txt"), "首轮必须把文件同步到 B。");
+
+        // 现场动作：在 A 里把文件挪到下一层文件夹。
+        Directory.CreateDirectory(Path.Combine(_rootA, "2026"));
+        File.Move(PathA("a.txt"), PathA(Path.Combine("2026", "a.txt")));
+
+        await RunAsync();
+
+        Assert.True(FileExistsB(Path.Combine("2026", "a.txt")), "挪动后的新位置必须出现在 B。");
+        Assert.Equal("内容不变", File.ReadAllText(PathB(Path.Combine("2026", "a.txt"))));
+
+        // ★ 核心断言：挪动**不进回收区**（否则对端会同时留下旧的和新的，变成两份）。
+        Assert.Equal(0, RecycleFileCount());
+    }
+
     [Fact]
     public async Task 复制一份再改名_两份都在_回收区为空()
     {
@@ -148,6 +184,189 @@ public sealed class RenameSyncTests : IDisposable
 
         // ★ 这是「复制」不是「移动」：原文件不能被吞掉，也不能进回收区。
         Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// 用**生产配置**（<c>resolveFileIds: false</c>）验证：改名后对端旧副本被直接清掉、且不进回收区。
+    ///
+    /// ### 为什么不能只靠上面的用例
+    ///
+    /// 上面那些用的是 <c>resolveFileIds: true</c> 的端点（文件身份可用），
+    /// 但生产进程是 <c>resolveFileIds: false</c>（<c>CliContext.cs</c>）——
+    /// 只能靠内容指纹配对。两套判定走不同路，只测前者会得出
+    /// 「测试全绿 / 生产仍产生回收区副本」（实测就是如此）。
+    /// </summary>
+    [Fact]
+    public async Task 生产配置无文件身份_改名不进回收区且对端旧副本被清掉()
+    {
+        WriteFile(_rootA, "原名.txt", "内容");
+        await RunNoIdAsync();
+
+        Assert.True(FileExistsB("原名.txt"), "首轮必须同步到 B。");
+
+        File.Move(PathA("原名.txt"), PathA("新名.txt"));
+        await RunNoIdAsync();
+
+        Assert.True(FileExistsB("新名.txt"), "新名字必须出现在 B。");
+
+        // ★ 对端旧副本必须被直接清掉：否则对端永远新旧两份同时在。
+        Assert.False(FileExistsB("原名.txt"), "对端旧副本必须被清掉。");
+
+        // ★ 且不能丢进回收区。
+        Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// 用**生产配置**（<c>resolveFileIds: false</c>）验证：挪动整个目录。
+    ///
+    /// 这条比带身份的版本严格：没有身份就只能靠
+    /// 「子树结构签名」（目录）+「长度 + 修改时间」（文件）配对。
+    /// </summary>
+    [Fact]
+    public async Task 生产配置无文件身份_挪动整个目录不进回收区()
+    {
+        Directory.CreateDirectory(PathA("项目"));
+        WriteFile(_rootA, Path.Combine("项目", "甲.txt"), "甲内容");
+        WriteFile(_rootA, Path.Combine("项目", "乙.txt"), "乙内容");
+        await RunNoIdAsync();
+
+        Assert.True(FileExistsB(Path.Combine("项目", "甲.txt")), "首轮必须同步整个目录。");
+
+        Directory.CreateDirectory(PathA("归档"));
+        Directory.Move(PathA("项目"), PathA(Path.Combine("归档", "项目")));
+        await RunNoIdAsync();
+
+        Assert.True(
+            FileExistsB(Path.Combine("归档", "项目", "甲.txt")),
+            "挪动后的新位置必须出现在 B。");
+
+        // ★ 旧位置必须被清掉（包括旧目录里的文件），否则对端旧新两份同时在。
+        Assert.False(FileExistsB(Path.Combine("项目", "甲.txt")), "旧位置的文件必须被清掉。");
+        Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// **整个文件夹挪进下一层**时，对端不该多出副本。
+    ///
+    /// ### 为什么单独守这条
+    ///
+    /// 目录移动在旧版里是明确「不配对」的（那时只认文件改名，理由是目录不进回收区）。
+    /// 但现场反馈推翻了那个理由：挪一个文件夹，里面的**每个文件**都会走「旧路径没了 +
+    /// 新路径有了」，于是对端每挪一次就多出一整份副本 —— 比单个文件改名严重得多。
+    ///
+    /// ### 这个用例的形状
+    ///
+    /// 目录里有 3 个文件，挪动后**一个副本都不许有**。目录的配对依据是「子树结构签名」
+    /// （相对路径 + 类型），不含长度与时间。
+    /// </summary>
+    [Fact]
+    public async Task 挪动整个文件夹_对端不留副本()
+    {
+        Directory.CreateDirectory(PathA("项目"));
+        WriteFile(_rootA, Path.Combine("项目", "需求.md"), "需求内容");
+        WriteFile(_rootA, Path.Combine("项目", "设计.md"), "设计内容");
+        WriteFile(_rootA, Path.Combine("项目", "计划.md"), "计划内容");
+        await RunAsync();
+
+        Assert.True(FileExistsB(Path.Combine("项目", "需求.md")), "首轮必须同步整个目录。");
+        Assert.Equal(0, RecycleFileCount());
+
+        // 现场动作：把整个文件夹挪进下一层。
+        Directory.CreateDirectory(PathA("归档"));
+        Directory.Move(PathA("项目"), PathA(Path.Combine("归档", "项目")));
+
+        await RunAsync();
+
+        Assert.True(
+            FileExistsB(Path.Combine("归档", "项目", "需求.md")),
+            "挪动后的新位置必须出现在 B。");
+        Assert.Equal(
+            "需求内容",
+            File.ReadAllText(PathB(Path.Combine("归档", "项目", "需求.md"))));
+
+        // ★ 核心断言：整个目录挪动**不进回收区**（否则对端会同时留下旧的和新的）。
+        Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// 目录移动**同时改了文件内容**时，仍然不许在对端留副本。
+    ///
+    /// ### 这条用例存在的意义（区分两种配对）
+    ///
+    /// 上一条「挪动整个文件夹」在**文件指纹也能配上**时会通过（文件长度与时间都没变），
+    /// 所以它不能证明「目录配对真的在工作」。这一条故意把内容改掉：
+    /// 文件指纹全部对不上，只有目录级的结构签名还能认出「这是同一个目录换了个地方」。
+    ///
+    /// 若这条红了而上一条绿，说明目录配对没生效，退化成了逐文件的「删除 + 新建」。
+    /// </summary>
+    [Fact]
+    public async Task 挪动整个文件夹且内容有改动_对端不留副本()
+    {
+        Directory.CreateDirectory(PathA("报告"));
+        WriteFile(_rootA, Path.Combine("报告", "一.md"), "原始一");
+        WriteFile(_rootA, Path.Combine("报告", "二.md"), "原始二");
+        await RunAsync();
+
+        Assert.Equal(0, RecycleFileCount());
+
+        // 挪动 + 改内容：文件指纹（长度/时间）全变，只剩目录结构相同。
+        Directory.CreateDirectory(PathA("存档"));
+        Directory.Move(PathA("报告"), PathA(Path.Combine("存档", "报告")));
+        WriteFile(_rootA, Path.Combine("存档", "报告", "一.md"), "改过的一（更长一些）");
+        WriteFile(_rootA, Path.Combine("存档", "报告", "二.md"), "改过的二");
+
+        await RunAsync();
+
+        Assert.True(
+            FileExistsB(Path.Combine("存档", "报告", "一.md")),
+            "挪动后的新位置必须出现在 B。");
+
+        // ★ 核心断言：挪动本身不进回收区。
+        // （文件内容变化引起的那种「覆盖/新增」由三方判定负责，不由本类断言。）
+        Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// 指纹撞车（长度和修改时间都一样）时**不许乱配**。
+    ///
+    /// 这是兜底方案的安全边界：批量解压出来的文件经常长度相同、时间戳相同。
+    /// 若把它们两两配上，就可能把 A 文件当成 B 文件的「新位置」—— 后果是对端少一个文件，
+    /// 那是静默的数据错位，比「多一个回收区副本」严重得多。
+    /// 所以规则是**严格一对一**：撞车就整组放弃，退回「删除 + 新建」。
+    /// </summary>
+    [Fact]
+    public async Task 指纹相同的两个文件_不误配成移动()
+    {
+        WriteFile(_rootA, "a1.txt", "同样的内容");
+        WriteFile(_rootA, "a2.txt", "同样的内容");
+        await RunAsync();
+
+        Assert.True(FileExistsB("a1.txt"));
+        Assert.True(FileExistsB("a2.txt"));
+
+        // 把两个文件都改成同样的长度和时间，再一起改名 —— 指纹完全撞车。
+        var stamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        foreach (var name in new[] { "a1.txt", "a2.txt" })
+        {
+            File.SetLastWriteTimeUtc(PathA(name), stamp);
+        }
+
+        File.Move(PathA("a1.txt"), PathA("b1.txt"));
+        File.Move(PathA("a2.txt"), PathA("b2.txt"));
+
+        foreach (var name in new[] { "b1.txt", "b2.txt" })
+        {
+            File.SetLastWriteTimeUtc(PathA(name), stamp);
+        }
+
+        await RunAsync();
+
+        // ★ 核心断言：**两个文件都必须在**。乱配会让其中一个消失。
+        Assert.True(FileExistsB("b1.txt"), "b1.txt 必须存在（不许被当成 a2 的新位置而吞掉）。");
+        Assert.True(FileExistsB("b2.txt"), "b2.txt 必须存在。");
+        Assert.Equal("同样的内容", File.ReadAllText(PathB("b1.txt")));
+        Assert.Equal("同样的内容", File.ReadAllText(PathB("b2.txt")));
     }
 
     [Fact]
@@ -240,11 +459,60 @@ public sealed class RenameSyncTests : IDisposable
             },
             resolveFileIds: true);
 
+    /// <summary>
+    /// 与 <see cref="LocalEndpoint"/> 一致，但 <c>resolveFileIds: false</c>——
+    /// 即**生产进程实际用的那一种端点**。
+    /// </summary>
+    private WindowsFileSystemEndpoint LocalEndpointNoId(string root) =>
+        new(
+            new EndpointDescriptor
+            {
+                EndpointId = "LocalNtfs:" + root,
+                Kind = EndpointKind.LocalNtfs,
+                OriginalRootPath = root,
+                CanonicalRootPath = root,
+                FileSystemType = "NTFS",
+                ServerIdentity = Path.GetPathRoot(root)!,
+                RootIdentity = "rename-test",
+                StateRootPath = _state,
+                Comparison = PathComparisonRules.WindowsNtfs,
+                Timestamps = new TimestampSemantics(TimestampPrecision.Nanosecond, true, false),
+                FileIdentity = new FileIdentitySemantics(IsStable: true, Scope: "卷", SurvivesRestart: false),
+                Capabilities = EndpointCapabilities.StableFileId
+                    | EndpointCapabilities.SameDirectoryRename
+                    | EndpointCapabilities.AtomicCreate
+                    | EndpointCapabilities.AtomicReplace,
+                CapabilityVersion = 1,
+            },
+            resolveFileIds: false);
+
     private string? LastDiagnostic { get; set; }
 
     private Task<SyncRunResult> RunAsync() =>
         new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
             .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+    /// <summary>
+    /// 用**生产配置**（<c>resolveFileIds: false</c>）跑一轮。
+    ///
+    /// ### 为什么必须单独有这一条
+    ///
+    /// <see cref="RunAsync"/> 用的端点是 <c>resolveFileIds: true</c>（把能力档案手工打开），
+    /// 而生产进程是 <c>resolveFileIds: false</c>（见 <c>CliContext.cs</c>）。
+    /// 两端走的是**两套判定**：带身份走 <c>FileId</c>，不带身份只能走内容指纹。
+    /// 只用前者会得出「测试全绿 / 生产还产生回收区副本」—— 实测如此。
+    /// </summary>
+    private Task<SyncRunResult> RunNoIdAsync() =>
+        new SyncEngine(_workspace.BuildEngineOptions(runStartupSequence: false))
+            .RunAsync(
+                _task with
+                {
+                    EndpointA = LocalEndpointNoId(_rootA),
+                    EndpointB = LocalEndpointNoId(_rootB),
+                },
+                _workspace.Journal,
+                _workspace.BaseStore,
+                CancellationToken.None);
 
     private string PathA(string relativePath) => Path.Combine(_rootA, relativePath);
 

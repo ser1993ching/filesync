@@ -28,6 +28,19 @@ public sealed record MergeResult
 
     /// <summary>是否因无法判定而必须停止自动处理。</summary>
     public bool IsUnknown => Decision == SyncDecision.Unknown;
+
+    /// <summary>
+    /// 这是「改名 / 移动后的旧路径清理」——目标端那份是同一份文件换了个位置留下的旧副本，
+    /// 必须**直接删除**（不进回收区）。
+    ///
+    /// ### 为什么需要单独一个标记（而不是新开一个 SyncDecision）
+    ///
+    /// 判定结论本身（<c>DeleteOnB</c> / <c>DeleteOnA</c>）是对的：那一侧确实多了一份该清掉的东西。
+    /// 不同的只是**落点**：普通删除进回收区（用户可能反悔），
+    /// 改名清理的旧副本是同一份文件的另一个名字，进回收区只会让用户每改一次名就多一条垃圾。
+    /// 把「落到哪里」放在判定之后再决定，与 <c>ApplyDeleteMode</c> 同一个思路。
+    /// </summary>
+    public bool IsRenameCleanup { get; init; }
 }
 
 /// <summary>

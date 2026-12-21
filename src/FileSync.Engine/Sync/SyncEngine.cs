@@ -1095,23 +1095,21 @@ public sealed class SyncEngine
         endpoint.Descriptor.Kind == EndpointKind.SmbUnc;
 
     /// <summary>
-    /// 要不要打开重命名识别：**两侧都必须支持稳定文件身份**。
+    /// 要不要打开重命名 / 移动识别。
     ///
-    /// 为什么是「两侧都要」而不是「哪侧支持就开哪侧」：重命名只会在**同一侧**发生，
-    /// 但两侧的文件名要建基线才能对得上（基线是双向的）。
-    /// 只要有一侧认不出身份，它自己那一轮的重命名就会变成删除 + 新建，
-    /// 也就是说「行为退化成老样子」—— 那不是错误，只是没优化。
+    /// ★ 2026-12-21 起不再要求「两侧都支持稳定文件身份」。
     ///
-    /// 不支持的端点（多数 NAS）直接返回 null：零开销、零行为变化。
+    /// 旧版的门槛是 <see cref="EndpointCapabilities.StableFileId"/> 两侧都满足，
+    /// 理由是「只要有一侧认不出身份，它自己那一轮的改名就会变成删除 + 新建」。
+    /// 那个理由在白名单式（必须取身份）的实现下成立，但现在 <see cref="RenameDetector"/>
+    /// **有兩级判定**：身份优先，没有身份时用「长度 + 修改时间」的指纹兜底 ——
+    /// 两个值本来就在扫描结果里，**零额外 I/O**，因此 NAS 端点也能用。
+    ///
+    /// 仍然无条件创建的原因：识别器自己会判断「有没有上一轮索引」、
+    /// 「这一轮有没有候选」，没有候选时它就是一趟空跑。把门槛留在这里反而会让
+    /// 「本地 + NAS」这种最常见的组合白失去优化。
     /// </summary>
-    private static RenameDetector? CreateRenameDetector(SyncTask task) =>
-        SupportsFileIdentity(task.EndpointA) && SupportsFileIdentity(task.EndpointB)
-            ? new RenameDetector()
-            : null;
-
-    private static bool SupportsFileIdentity(IFileSystemEndpoint endpoint) =>
-        endpoint.Descriptor.Capabilities.HasFlag(EndpointCapabilities.StableFileId)
-        && endpoint.Descriptor.FileIdentity.IsStable;
+    private static RenameDetector? CreateRenameDetector(SyncTask task) { _ = task; return new RenameDetector(); }
 
     /// <summary>
     /// 这一条判定里**哪一侧没看到这个路径**（= 可能是改名的起点）；不是「某侧缺少」就返回 null。
@@ -1120,7 +1118,12 @@ public sealed class SyncEngine
     /// </summary>
     private static string? RemovedSide(PathDecision decision)
     {
-        if (decision.Result.Decision is not (SyncDecision.DeleteOnA or SyncDecision.DeleteOnB))
+        // 目录删除（DeleteDirectoryOnA/B）也算：挪整个文件夹时判定层先给的是目录删除，
+        // 而后才是目录里每个文件的删除。两个都要能看见，否则目录本身会走回收区。
+        if (decision.Result.Decision is not (SyncDecision.DeleteOnA
+            or SyncDecision.DeleteOnB
+            or SyncDecision.DeleteDirectoryOnA
+            or SyncDecision.DeleteDirectoryOnB))
         {
             return null;
         }
@@ -1137,17 +1140,28 @@ public sealed class SyncEngine
     }
 
     /// <summary>
-    /// 把「重命名」从判定流里摘掉：改名前的旧路径不再产生删除（也就不会进回收区），
-    /// 改名后的新路径照常当新建（对端真的多一个文件，那是正确结果）。
+    /// 把「改名 / 移动」从判定流里摘出来：旧路径不再丢弃副本，
+    /// 只把对端那份旧副本**直接清理**（不进回收区）。
     ///
-    /// ★ 只翻**同一侧内部**的配对（见 <see cref="RenameDetector"/>）：
+    /// ### 改动前后（2026-12-21 现场反馈）
+    ///
+    /// 旧版把旧路径改成 <c>DeleteBoth</c>（= 只清基线、**不动文件**）。
+    /// 结果是：改名 / 挪目录后对端**同时留着新旧两份**，看起来像没清理干净。
+    /// 新版保留原来的删除结论（<c>DeleteOnB</c> / <c>DeleteOnA</c>），
+    /// 只打上 <see cref="MergeResult.IsRenameCleanup"/>，让计划层把它落到
+    /// <c>DeletePermanent</c>：目标端那份直接删（不进回收区），
+    /// 而 <c>ExecuteDeletePermanentAsync</c> 自带「审计先行」，因此不是无痕删除。
+    ///
+    /// ### 为什么仍是「只翻同一侧内部」
+    ///
+    /// 配对只发生在<b>单侧</b>（见 <see cref="RenameDetector"/>）：
     /// 旧路径消失的那一侧与旧索引同侧。
     ///
-    /// 整个流程受限在「单侧本地改名」这一个形状上：
+    /// ### 不处理的形状
+    ///
     /// <list type="bullet">
-    /// <item>对侧的同一路径仍然留着 —— 它不会被删（基线会在本轮收口时把它移除，下一轮不再报 Missing）；</item>
-    /// <item>对侧不报「多了个文件」：我们的约定是「两侧各有自己的历史」，不做跨侧删除；</item>
-    /// <item>真正的跨侧删除（用户在 A 删了文件）不受影响：那种情况没有「同一身份的新路径」。</item>
+    /// <item>真正的跨侧删除（用户在 A 删了文件）不受影响：那种情况没有「同一身份的新路径」；</item>
+    /// <item>对端已经改过内容（<c>DeleteModifyConflict</c>）不进本流程：那要保留修改版让人判。</item>
     /// </list>
     /// </summary>
     private static async IAsyncEnumerable<PathDecision> RenameAdjusted(
@@ -1177,21 +1191,22 @@ public sealed class SyncEngine
                 continue;
             }
 
-            // 这是改名而不是删除：旧路径不进回收区，只把基线里的旧名字摘掉。
+            // 这是改名 / 移动而不是删除：把标记打上，让计划层把「对端旧副本」
+            // 落到 DeletePermanent（不进回收区）。
             //
-            // 为什么是 DeleteBoth 而不是 NoAction：
-            // NoAction 什么都不做 —— 基线里会**一直留着**旧名字。于是下一轮又会看到
-            // 「A 没有、B 有、Base 有」→ 再判一次 DeleteOnB → 回收区里又一次多出一份
-            // （实测：改名后第 3 轮就冒出一条）。DeleteBoth 的语义正好是「确认这条路径
-            // 已经没有归属，清掉 Base 记录」：不动任何一端的文件，只让下一轮不再复述它。
+            // 为什么不再改成 DeleteBoth：
+            // DeleteBoth = 只清基段、**不动文件**。那样对端会永远留着旧名字
+            // （实测：改名后 B 侧新旧两份同时在）。现场要的是「删掉、但别丢进回收区」，
+            // 那正是 DeletePermanent + 审计先行。
+            //
+            // 注意：这里改的是 MergeResult（不是新建一个），因此 Decision / IsDestructive
+            // 这些由判定器算出来的事实全部保留 —— 我们只追加「落到哪里」的意图。
             yield return decision with
             {
-                Result = new MergeResult
+                Result = decision.Result with
                 {
-                    Decision = SyncDecision.DeleteBoth,
-                    Reason = $"同一文件改名为「{renamedTo.Value}」（文件身份相同）：旧路径不进回收区，仅清理基线记录。",
-                    IsDestructive = false,
-                    RequiresConflictCopy = false,
+                    Reason = $"旧路径已改名为「{renamedTo.Value}」（同一份文件换了位置）：对端旧副本直接清理，不进回收区。",
+                    IsRenameCleanup = true,
                 },
             };
         }
@@ -1319,6 +1334,7 @@ public sealed class SyncEngine
         string? previousIndex,
         CancellationToken ct)
     {
+
 
         if (previousIndex is null || scan.IndexPath is null)
         {

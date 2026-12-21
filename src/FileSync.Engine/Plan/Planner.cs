@@ -422,6 +422,28 @@ public sealed class Planner
         // 逐侧删除落点：决策层只说「要删哪一侧」，落点是端点策略决定的（T2.3 延伸）。
         action = ApplyDeleteMode(action, direction, task);
 
+        // 改名 / 移动的旧副本清理：**不进回收区**，直接删。
+        //
+        // 依据：这份东西是「同一份文件换了个位置」留下的旧名字，不是用户主动删的文件。
+        // 丢进回收区只会让用户每改一次名就多一条垃圾（现场反馈）。
+        // 安全上依靠两点：
+        //   1) 判定层只在**严格一对一**配对成功时才打这个标记（见 RenameDetector），
+        //      指纹撞车一律不配；
+        //   2) <c>ExecuteDeletePermanentAsync</c> 自带「审计先行」+ 删后复核，
+        //      因此不是无痕删除（日志里能查到改了什么名）。
+        //
+        // 放在 ApplyDeleteMode 之后：那一步已经把 task 的 deleteMode 算完了，
+        // 这里只做一次更严格的覆盖（Recycle → Permanent），不会反向把 Permanent 改成 Recycle。
+        if (decision.Result.IsRenameCleanup)
+        {
+            action = action switch
+            {
+                SyncAction.DeleteToRecycle => SyncAction.DeletePermanent,
+                SyncAction.DeleteDirectory => SyncAction.DeleteDirectoryPermanent,
+                _ => action,
+            };
+        }
+
         // 删除是破坏性动作：即使上游判定流异常，也必须在计划层再次确认
         // 两侧观察完整且判定明确，避免不完整扫描被转换成删除计划。
         if (IsDeleteAction(action) && (!decision.CanDelete || _options.SuppressDeletions))
