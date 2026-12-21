@@ -24,8 +24,14 @@ public static class PlanFormat
     /// v2：回收位置字段从「端点根下的相对路径」改为「回收区命名空间路径」
     /// （<c>&lt;yyyyMMdd&gt;/&lt;OperationId&gt;/&lt;原名&gt;</c>）。语义变了就不能静默复用旧计划，
     /// 因此 v1 计划直接拒绝。
+    ///
+    /// v3：新增两个字段 —— <see cref="SyncPlanItem.RenameCleanup"/>（这条删除是不是「改名清理」）
+    /// 与 <see cref="SyncPlanItem.MoveSourcePath"/>（改名搬移的来源路径）。
+    /// 两者都直接决定「能不能把「复制 + 删旧」改成「原地搬名」」，
+    /// 旧格式读不出来就没法区分「用户主动删的」与「改名留下的旧副本」——
+    /// 宁可拒绝旧计划（触发重扫），也不能猜。
     /// </summary>
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     public static ReadOnlySpan<byte> FileMagic => "FSPLN\0\0\0"u8;
 
@@ -47,6 +53,7 @@ public static class PlanFormat
         var targetFileId = item.ExpectedTargetFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedTargetFileId);
         var recyclePath = item.RecyclePath is { } recycle ? Encoding.UTF8.GetByteCount(recycle.Value) : 0;
         var alternatePath = Encoding.UTF8.GetByteCount(PathText(item.AlternateTargetPath));
+        var moveSourcePath = Encoding.UTF8.GetByteCount(PathText(item.MoveSourcePath));
 
         var payloadLength = sizeof(int) + operationId
             + sizeof(int) + taskId
@@ -64,6 +71,8 @@ public static class PlanFormat
             + sizeof(byte)
             + sizeof(int) + recyclePath
             + sizeof(int) + alternatePath
+            + sizeof(byte)
+            + sizeof(int) + moveSourcePath
             + sizeof(byte);
 
         if (buffer.Length < payloadLength + sizeof(int))
@@ -96,6 +105,8 @@ public static class PlanFormat
         position = WriteString(buffer, position, item.RecyclePath?.Value);
         position = WriteString(buffer, position, PathText(item.AlternateTargetPath));
         buffer[position++] = (byte)item.RetryClass;
+        position = WriteString(buffer, position, PathText(item.MoveSourcePath));
+        buffer[position++] = item.RenameCleanup ? (byte)1 : (byte)0;
 
         return position;
     }
@@ -161,6 +172,13 @@ public static class PlanFormat
         var alternatePath = ReadString(buffer, ref position, end);
         EnsureAvailable(position, end, sizeof(byte));
         var retryClass = (RetryClass)buffer[position++];
+        var moveSourceText = ReadString(buffer, ref position, end);
+        EnsureAvailable(position, end, sizeof(byte));
+        var renameCleanupByte = buffer[position++];
+        if (renameCleanupByte is not (0 or 1))
+        {
+            throw new InvalidDataException($"计划项改名清理标记无效：{renameCleanupByte}。");
+        }
 
         if (position != end)
         {
@@ -198,6 +216,17 @@ public static class PlanFormat
             recyclePath = parsedRecycle;
         }
 
+        RelativePath? moveSourcePath = null;
+        if (moveSourceText.Length > 0)
+        {
+            if (!RelativePath.TryCreate(moveSourceText, out var parsedMoveSource))
+            {
+                throw new InvalidDataException($"计划项包含非法改名来源路径：{moveSourceText}");
+            }
+
+            moveSourcePath = parsedMoveSource;
+        }
+
         item = new SyncPlanItem
         {
             OperationId = operationId,
@@ -219,6 +248,8 @@ public static class PlanFormat
             RecyclePath = recyclePath,
             AlternateTargetPath = alternatePath.Length > 0 ? RelativePath.Parse(alternatePath) : null,
             RetryClass = retryClass,
+            RenameCleanup = renameCleanupByte == 1,
+            MoveSourcePath = moveSourcePath,
         };
 
         return position;
@@ -282,6 +313,7 @@ public static class PlanFormat
         total += sizeof(int) + (item.ExpectedTargetFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedTargetFileId));
         total += sizeof(int) + (item.RecyclePath is { } recycle ? Encoding.UTF8.GetByteCount(recycle.Value) : 0);
         total += sizeof(int) + Encoding.UTF8.GetByteCount(PathText(item.AlternateTargetPath));
+        total += sizeof(int) + Encoding.UTF8.GetByteCount(PathText(item.MoveSourcePath));
 
         return total;
     }

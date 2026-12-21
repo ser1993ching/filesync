@@ -5101,3 +5101,44 @@ NTFS 上「卷序列号 + 文件索引」在 rename 后不变、copy 后不同�
 - `dotnet test FileSync.sln`（**串行全量**）：**1849 项 = 1817 通过 / 32 SMB 跳过 / 0 失败**
   （本机并行跑时 3 个 IPC/监控用例偶发抖，每次红的不一样 —— 是 §123.3 那个既有现象，
   改动前后同频；用 `-- xUnit.ParallelizeTestCollections=false` 复核为全绿。）
+
+## 129. 改名就地搬移（Move）步 2：计划项带两个字段 + 计划格式 v2→v3（2026-12-22）
+
+### 129.1 背景
+
+步 1 已经把「谁改成了谁」这条线索带到了判定结果里（`MergeResult.RenamedFrom`）。
+但**计划层还不知道**：判定流里一条路径只对应一个计划项，
+而「改名」是**一对**路径（旧路径的删除 + 新路径的复制）。
+
+### 129.2 本步做了什么
+
+| 件 | 位置 | 改动 |
+|---|---|---|
+| 计划项 | `src/FileSync.Engine/Model/SyncPlan.cs` | `SyncPlanItem.RenameCleanup` + `SyncPlanItem.MoveSourcePath` |
+| 磁盘格式 | `src/FileSync.Engine/Plan/PlanStore.cs` | `PlanFormat.CurrentVersion` **2 → 3** |
+| 计划器 | `src/FileSync.Engine/Plan/Planner.cs` | 删除项打 `RenameCleanup`；复制项打 `MoveSourcePath` |
+
+**`RenameCleanup` 为什么必须单独一个标记**：
+
+用户配置的「永久删除」与「改名清理」**都**落到 `DeletePermanent`，从动作上看不出来。
+但只有后者才可能参与「就地搬移」（旧路径不是删，而是改名到新路径）。
+两者混在一起时，**用户主动删的文件会被当成改名而搬走** —— 那是事故。
+
+**`MoveSourcePath` 在计划里只是线索**：写在复制项上，**不改变动作**。
+真正生效在步 3（`RenameMoveRewriter`）——那里要把计划读两遍，
+才能把这一对（旧路径删除 + 新路径复制）合成一个 `Move` 而不破坏路径顺序。
+
+### 129.3 计划格式 2→3 的影响面
+
+- 新计划写 v3；**v2 计划被拒**（`PlanReader.ReadHeader` 对 `version < CurrentVersion` 抛
+  `InvalidDataException`）→ 触发重扫（安全）。
+- 计划文件是**每轮现生成现消费**的，状态目录里不会残留「未执行完的 v2 计划」；
+  现有的 `StateArtifactPruner` 会清掉不再被使用的旧计划文件。
+- 编码格式末尾追加两段（`MoveSourcePath` 字符串 + `RenameCleanup` 字节），
+  `MaxEncodedSize` 已同步；`Decode` 对非法标记抛 `InvalidDataException`。
+
+### 129.4 门禁
+
+- `dotnet build FileSync.sln`：**0 错误 0 警告**
+- `dotnet test FileSync.sln`（**串行全量**）：**1849 项 = 1817 通过 / 32 SMB 跳过 / 0 失败**
+- `dotnet format --verify-no-changes`：干净

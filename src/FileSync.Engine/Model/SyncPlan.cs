@@ -94,6 +94,38 @@ public sealed record SyncPlanItem
 
     /// <summary>重试分类。</summary>
     public RetryClass RetryClass { get; init; } = RetryClass.None;
+
+    /// <summary>
+    /// 这条删除是「改名清理」（对端那份旧副本），不是用户配置的 <see cref="DeleteMode.Permanent"/>。
+    ///
+    /// ### 为什么必须单独一个标记
+    ///
+    /// 两者**都**落到 <see cref="SyncAction.DeletePermanent"/>，从动作上看不出来：
+    /// - 用户配置的永久删除 = 「用户明确要求不可恢复地删掉」；
+    /// - 改名清理 = 「同一份文件换了个位置留下的旧名字」。
+    ///
+    /// 但只有后者才可能参与「改名就地搬移」（旧路径不删，而是改名到新路径）。
+    /// 两者混在一起时，**用户主动删的文件会被当成改名而搬走** —— 那是事故。
+    /// 所以必须能分辨。
+    /// </summary>
+    public bool RenameCleanup { get; init; }
+
+    /// <summary>
+    /// 改名搬移的**来源**（目标端上的旧路径）。
+    ///
+    /// ### 它在计划里只是一个「线索」
+    ///
+    /// 写在 <see cref="SyncAction.Copy"/> 项上，**不改变动作**；
+    /// 真正生效发生在**计划改写阶段**（<c>RenameMoveRewriter</c>：把这一对合成一个
+    /// <see cref="SyncAction.Move"/>，并把旧路径那条删除项丢掉）。
+    ///
+    /// ### 为什么不能直接生成 Move 项
+    ///
+    /// 判定流有强顺序约束（必须按路径前序序到达），而一对改名的「旧路径」与「新路径」
+    /// 哪个在前**不确定**（<c>new.txt</c> &lt; <c>old.txt</c>，但 <c>a.txt</c> &lt; <c>z.txt</c> 反过来）。
+    /// 在流里就地合成会破坏顺序；计划文件已经在磁盘上、已经排好序，读两遍就能改写而不乱序。
+    /// </summary>
+    public RelativePath? MoveSourcePath { get; init; }
 }
 
 /// <summary>重试分类。</summary>

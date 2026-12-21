@@ -511,6 +511,14 @@ public sealed class Planner
                             ? ConflictPath(decision.Path, direction, task.TaskId)
                             : null,
                         RecyclePath = RecyclePathOf(decision.Path, operationId, createdAtUtc),
+
+                        // ★ 改名搬移的来源线索（只写线索，不改动作）。
+                        //
+                        // 「新路径是某次改名的终点」由判定层给出（MergeResult.RenamedFrom）。
+                        // 这里只把它记在计划项上；真正把「复制」改成「搬名」发生在
+                        // 计划改写阶段（RenameMoveRewriter）——那里要先把计划读两遍，
+                        // 才能把这一对（旧路径的删除 + 新路径的复制）合成一个 Move 而不乱序。
+                        MoveSourcePath = action == SyncAction.Copy ? decision.Result.RenamedFrom : null,
                     };
                 }
 
@@ -535,6 +543,13 @@ public sealed class Planner
                         RecyclePath = action == SyncAction.DeleteToRecycle
                             ? RecyclePathOf(decision.Path, operationId, createdAtUtc)
                             : null,
+
+                        // ★ 「这是改名清理」的标记。
+                        //
+                        // 与用户配置的 DeleteMode.Permanent 区分开：只有前者才可能参与
+                        // 「改名就地搬移」（旧路径不是删，而是改名到新路径）。
+                        // 用户主动删的文件永远不参与搬移。
+                        RenameCleanup = decision.Result.IsRenameCleanup,
                     };
                 }
 
