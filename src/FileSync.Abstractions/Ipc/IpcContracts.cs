@@ -84,6 +84,21 @@ public sealed record TaskSummary
     public DateTimeOffset? AutoSyncWaitingSinceUtc { get; init; }
 
     /// <summary>
+    /// 正在等的**是哪一侧**（<c>"a"</c> / <c>"b"</c>）；端点正常或不知道时为 null。
+    ///
+    /// ★ 用户真正想知道的是「我的 NAS 断了还是本地盘掉了」——
+    /// 只说「等待端点恢复」等于没说。而 <c>null</c> 表示**不知道**，
+    /// 界面必须显示成「端点」而不是猜一个侧（猜错比不说更糟）。
+    /// </summary>
+    public string? AutoSyncWaitingSide { get; init; }
+
+    /// <summary>
+    /// 等待期间的错误原文（含 Win32 码，例如「找不到网络路径」(53)）。
+    /// 端点正常时为 null。
+    /// </summary>
+    public string? AutoSyncWaitingError { get; init; }
+
+    /// <summary>
     /// 本任务当前生效的变化提示源类别（如 <c>fsw</c> / <c>smb-cn</c>）；无源为 null。
     ///
     /// 这是**能力上报**，不是保证：源存在只意味着「能早一点知道变了」，

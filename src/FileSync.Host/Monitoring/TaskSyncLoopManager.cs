@@ -20,12 +20,22 @@ namespace FileSync.Host.Monitoring;
 /// 退避后的模式很安静，安静到用户可能忘了这个任务已经几小时没同步。
 /// 没有它就只能说「在跑」——而「在跑」在端点掉了的时候是误导。
 /// </param>
+/// <param name="WaitingSide">
+/// 正在等的**是哪一侧**（<c>"a"</c> / <c>"b"</c>）；不知道时为 null。
+///
+/// 用户问的是「我的 NAS 断了还是本地盘掉了」——只说「等待端点恢复」等于没说。
+/// </param>
+/// <param name="WaitingError">
+/// 等待期间的错误原文（含 Win32 码）。界面上要能回答「为什么连不上」。
+/// </param>
 public sealed record AutoSyncLoopStatus(
     string TaskId,
     string State,
     string? Reason,
     int ConsecutiveFailures,
-    DateTimeOffset? WaitingSinceUtc = null);
+    DateTimeOffset? WaitingSinceUtc = null,
+    string? WaitingSide = null,
+    string? WaitingError = null);
 
 /// <summary>
 /// 常驻形态的**多任务**自动同步循环管理器（#40 方案 A 第 4 步）。
@@ -343,7 +353,9 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
                 handle.State,
                 handle.Reason,
                 handle.ConsecutiveFailures,
-                handle.WaitingSince));
+                handle.WaitingSince,
+                handle.WaitingSide,
+                handle.WaitingError));
         }
 
         foreach (var pair in _overLimit)
@@ -554,6 +566,14 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
             catch (Exception ex) when (IsAvailabilityLoss(ex))
             {
                 // 端点暂时不可达：**不算失败**，退避后重建端点再试。
+                //
+                // ★ 这里也要标「在等」：NAS 刚断时，端点连建立都失败，
+                // 根本走不到「一轮跑完」那个分支。以前漏了这一句，
+                // 界面会一直显示「正在运行」，而实际上一个文件都没动过。
+                handle.MarkWaiting(
+                    ex is FileSync.Abstractions.Endpoints.EndpointException endpoint ? endpoint.Side : null,
+                    Describe(ex));
+
                 _log?.Invoke($"[{handle.TaskId}] 端点暂时不可达，{delay.TotalSeconds:0.#} 秒后重试：{Describe(ex)}");
 
                 try
@@ -597,6 +617,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
         private string? _reason;
         private bool _stopped;
         private DateTimeOffset? _waitingSince;
+        private string? _waitingSide;
+        private string? _waitingError;
         private bool _waitingNotified;
 
         public LoopHandle(string taskId) => TaskId = taskId;
@@ -626,6 +648,35 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
                 lock (_gate)
                 {
                     return _waitingSince;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 正在等的**是哪一侧**（<c>"a"</c> / <c>"b"</c>）；不知道时为 null。
+        ///
+        /// 界面靠它说清「B 侧 NAS 断了」还是「A 侧本地盘掉了」——
+        /// 这两个对用户是完全不同的事，而在此之前链路上没有任何地方记得住。
+        /// </summary>
+        public string? WaitingSide
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _waitingSide;
+                }
+            }
+        }
+
+        /// <summary>等待期间的错误原文（含 Win32 码）；端点正常时为 null。</summary>
+        public string? WaitingError
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _waitingError;
                 }
             }
         }
@@ -663,6 +714,33 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
             }
         }
 
+        /// <summary>
+        /// 标记「正在等端点恢复」。
+        ///
+        /// ★ 两个入口都走这里，不许各写一份：
+        /// <list type="bullet">
+        /// <item>一轮跑完但端点不可达（<see cref="OnRound"/>）；</item>
+        /// <item>**端点连建立都失败**（<see cref="RunLoopAsync"/> 的 catch）——
+        /// 这是 NAS 刚断时最先走到的路径。</item>
+        /// </list>
+        /// 以前只做了第一个，于是「刚断网」那一小段界面会显示「正在运行」而实际一个文件都没动，
+        /// 正好违反「绝不得把等待恢复伪装成一切正常」。
+        /// </summary>
+        /// <param name="side">哪一侧（null = 不知道）。</param>
+        /// <param name="error">错误原文（含 Win32 码）。</param>
+        public void MarkWaiting(string? side, string? error)
+        {
+            lock (_gate)
+            {
+                // 第一次的时间不刷新：用户要看的是「从什么时候开始等的」。
+                _waitingSince ??= DateTimeOffset.UtcNow;
+
+                // 侧别与错误每轮都更新：端点换了错误原因，界面该跟着变。
+                _waitingSide = side ?? _waitingSide;
+                _waitingError = error ?? _waitingError;
+            }
+        }
+
         /// <summary>每轮结束：数连续非端点类失败，到上限就取消自己这条循环。</summary>
         public void OnRound(MonitorRoundEvent evt)
         {
@@ -670,11 +748,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
             {
                 case MonitorRoundOutcome.EndpointUnavailable:
                     // 端点不可达：不是失败，但要记住「从什么时候开始等的」，
-                    // 好在超过阈值时提醒一次。
-                    lock (_gate)
-                    {
-                        _waitingSince ??= DateTimeOffset.UtcNow;
-                    }
+                    // 好在超过阈值时提醒一次、也让界面能显示「已等多久」。
+                    MarkWaiting(evt.Result.Side, evt.Result.Error);
 
                     break;
 
@@ -713,6 +788,8 @@ public sealed class TaskSyncLoopManager : IAsyncDisposable
                     lock (_gate)
                     {
                         _waitingSince = null;
+                        _waitingSide = null;
+                        _waitingError = null;
                         _waitingNotified = false;
                     }
 

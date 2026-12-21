@@ -318,7 +318,9 @@ public sealed class TaskSyncLoop : IAsyncDisposable
                 ? MonitorRoundOutcome.EndpointUnavailable
                 : MonitorRoundOutcome.Failed;
 
-            return new MonitorRoundResult(outcome, ex.Message, ex.Kind);
+            // 侧别来自引擎（EndpointException.Side）：界面要靠它说清是哪一边掉的。
+            // 拿不到就是 null —— 调用方必须显示成「端点」，不许猜。
+            return new MonitorRoundResult(outcome, ex.Message, ex.Kind, Side: ex.Side);
         }
         catch (LeaseNotHeldException ex)
         {

@@ -4283,13 +4283,30 @@ internal sealed partial class Win32Window : IDisposable
             return "自动同步：关";
         }
 
+        // 等待端点恢复：必须说清**哪一侧** + **为什么**。
+        //
+        // 只说「等待端点恢复」等于没说 —— 用户问的是「我的 NAS 断了还是本地盘掉了」。
+        // 而在这一行之前，连「是哪一侧」都没人记得住（引擎内部有，出了引擎就丢）。
+        if (task.AutoSyncWaitingSinceUtc is { } waiting)
+        {
+            var side = string.IsNullOrEmpty(task.AutoSyncWaitingSide)
+                ? "端点"
+                : $"{(string.Equals(task.AutoSyncWaitingSide, "b", StringComparison.OrdinalIgnoreCase) ? "B" : "A")} 端";
+
+            var reason = string.IsNullOrWhiteSpace(task.AutoSyncWaitingError)
+                ? string.Empty
+                : $"｜{task.AutoSyncWaitingError}";
+
+            return $"自动同步：开（等待{side}恢复，已等 {FormatWaited(waiting)}{reason}）";
+        }
+
+        // ★ 这里不要写 Markdown 星号：详情区走的是纯 Win32 GDI 绘制，
+        // 不解析 Markdown，`**已停**` 会原样把星号画到界面上。
         return task.AutoSyncState switch
         {
-            "running" when task.AutoSyncWaitingSinceUtc is { } waiting =>
-                $"自动同步：开（等待端点恢复，已等 {FormatWaited(waiting)}）",
             "running" => "自动同步：开（正在运行）",
-            "stopped" => $"自动同步：开但**已停** —— {task.AutoSyncReason ?? "原因未知"}",
-            "over-limit" => $"自动同步：开但**未启用** —— {task.AutoSyncReason ?? "超出循环数量上限"}",
+            "stopped" => $"自动同步：开但已停 —— {task.AutoSyncReason ?? "原因未知"}",
+            "over-limit" => $"自动同步：开但未启用 —— {task.AutoSyncReason ?? "超出循环数量上限"}",
             _ => "自动同步：开",
         };
     }

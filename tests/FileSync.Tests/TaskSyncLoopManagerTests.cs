@@ -1,6 +1,10 @@
+using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.Ipc;
+using FileSync.Abstractions.Tasks;
 using FileSync.Host;
 using FileSync.Host.Ipc;
 using FileSync.Host.Monitoring;
+using FileSync.Ui;
 
 namespace FileSync.Tests;
 
@@ -116,7 +120,14 @@ public sealed class TaskSyncLoopManagerTests : IDisposable
     {
         AddTask("t1", autoSync: true);
 
-        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate());
+        var logs = new List<string>();
+        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate(), m =>
+        {
+            lock (logs)
+            {
+                logs.Add(m);
+            }
+        });
 
         manager.StartAll(CancellationToken.None);
 
@@ -135,7 +146,14 @@ public sealed class TaskSyncLoopManagerTests : IDisposable
     {
         AddTask("t1", autoSync: false);
 
-        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate());
+        var logs = new List<string>();
+        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate(), m =>
+        {
+            lock (logs)
+            {
+                logs.Add(m);
+            }
+        });
 
         manager.StartAll(CancellationToken.None);
 
@@ -153,7 +171,14 @@ public sealed class TaskSyncLoopManagerTests : IDisposable
     {
         AddTask("t1", autoSync: true);
 
-        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate());
+        var logs = new List<string>();
+        await using var manager = new TaskSyncLoopManager(_dataRoot, new TaskSerialGate(), m =>
+        {
+            lock (logs)
+            {
+                logs.Add(m);
+            }
+        });
 
         manager.StartAll(CancellationToken.None);
 
@@ -184,6 +209,96 @@ public sealed class TaskSyncLoopManagerTests : IDisposable
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// <summary>
+    /// 端点异常必须**带得动侧别**，且「不知道」时如实为 null（不许瞎填）。
+    ///
+    /// ### 这条守的是什么
+    ///
+    /// 现场问的是「我的 NAS 断了还是本地盘掉了」。而侧别在引擎里本来就有，
+    /// 出引擎时被解包丢掉了 —— 于是界面只能说「等待端点恢复」，等于没说。
+    /// 修法是在异常上带 <see cref="EndpointException.Side"/>，由引擎在捕获处补上。
+    ///
+    /// 三条铁律各有对应断言：
+    /// <list type="bullet">
+    /// <item>补上就记得住（<c>WithSide("b")</c> → <c>Side == "b"</c>）；</item>
+    /// <item>**先到先得**：内层已判定过的侧别，外层不得改口；</item>
+    /// <item><c>"?"</c>（引擎内部的 UnknownSide 占位符）一律丢弃 ——
+    ///       宁可说「不知道」，也不能让界面写出「? 侧不可达」。</item>
+    /// </list>
+    /// </summary>
+    [Fact]
+    public void 端点异常带得动侧别_且不认识的占位符被丢弃()
+    {
+        var ex = new EndpointException(EndpointErrorKind.EndpointUnavailable, "拨不通");
+
+        Assert.Null(ex.Side);
+
+        // 补上侧别后返回自身（堆栈不变，只是多了个答案）。
+        Assert.Same(ex, ex.WithSide("b"));
+        Assert.Equal("b", ex.Side);
+
+        // 先到先得：外层再说是 a 也不改口。
+        ex.WithSide("a");
+        Assert.Equal("b", ex.Side);
+    }
+
+    /// <summary><c>"?"</c> 是内部占位符，绝不能流到界面上变成「? 侧不可达」。</summary>
+    [Fact]
+    public void 未知侧占位符不会流到界面上()
+    {
+        var ex = new EndpointException(EndpointErrorKind.EndpointUnavailable, "拨不通")
+            .WithSide("?");
+
+        Assert.Null(ex.Side);
+    }
+
+    /// <summary>
+    /// 「哪一侧掉的」要一路走到快照上（供 UI 显示）。
+    ///
+    /// 这条不拨真网络：现场那台 NAS 回不来时 TCP 超时能卡几十秒，
+    /// 拿它当单测的输入只会得到一条随机红的用例（本文件第一版就是这么红的）。
+    /// 这里直接验证状态对象与 IPC 契约这条**确定性**的链路。
+    /// </summary>
+    [Fact]
+    public void 等待状态带着侧别与错误原因走到IPC契约()
+    {
+        var status = new AutoSyncLoopStatus(
+            "nas-1",
+            "running",
+            Reason: null,
+            ConsecutiveFailures: 0,
+            WaitingSinceUtc: new DateTimeOffset(2026, 12, 21, 10, 0, 0, TimeSpan.Zero),
+            WaitingSide: "b",
+            WaitingError: "找不到网络路径（Win32 53）");
+
+        // Host 把循环状态叠进 TaskSummary 时必须原样带上这两项，
+        // 少带一个，界面上就少一样用户最想知道的信息。
+        var summary = new TaskSummary
+        {
+            TaskId = status.TaskId,
+            Name = "nas-1",
+            RootA = @"C:\a",
+            RootB = @"\\nas\share\b",
+            Direction = SyncDirection.TwoWay,
+            ConflictPolicy = ConflictPolicy.KeepBoth,
+            State = TaskRunState.Idle,
+            AutoSyncEnabled = true,
+            AutoSyncState = status.State,
+            AutoSyncReason = status.Reason,
+            AutoSyncWaitingSinceUtc = status.WaitingSinceUtc,
+            AutoSyncWaitingSide = status.WaitingSide,
+            AutoSyncWaitingError = status.WaitingError,
+        };
+
+        Assert.Equal("b", summary.AutoSyncWaitingSide);
+        Assert.Equal("找不到网络路径（Win32 53）", summary.AutoSyncWaitingError);
+        Assert.NotNull(summary.AutoSyncWaitingSinceUtc);
+
+        // 界面上必须能说出「B 端」和原因。
+        Assert.Equal("A✓ B✗", UiTaskColumns.ReachableText(summary));
+        Assert.Equal("开·等", UiTaskColumns.AutoSyncText(summary));
+    }
 
     private void AddTask(string taskId, bool? autoSync)
     {

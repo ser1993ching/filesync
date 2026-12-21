@@ -631,6 +631,8 @@ public sealed class SessionHost
             AutoSyncState = status.State,
             AutoSyncReason = status.Reason,
             AutoSyncWaitingSinceUtc = status.WaitingSinceUtc,
+            AutoSyncWaitingSide = status.WaitingSide,
+            AutoSyncWaitingError = status.WaitingError,
         };
     }
 

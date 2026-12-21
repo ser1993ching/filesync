@@ -616,7 +616,10 @@ public sealed class SyncEngine
                     }
 
                     // 预算用尽或永久失败：直接把端点错误抛给调用方（CLI 映射为退出码 6）。
-                    throw failure.Failure;
+                    //
+                    // ★ 抛之前补上侧别：调用方（监控循环 / 自动同步）要靠它说清「是 A 还是 B 掉了」。
+                    // 以前在里解包后侧别就丢了，于是 UI 只能说「等待端点恢复」而不敢指侧。
+                    throw failure.Failure.WithSide(failure.Side);
                 }
 
                 retries++;

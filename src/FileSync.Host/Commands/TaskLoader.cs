@@ -192,8 +192,12 @@ internal static class TaskLoader
         var endpointStateRootA = ResolveEndpointStateRoot(definition.StateRootA, definition.RootA, "A");
         var endpointStateRootB = ResolveEndpointStateRoot(definition.StateRootB, definition.RootB, "B");
 
-        var endpointA = EndpointFactory.Create(definition.RootA, endpointStateRootA, definition.CredentialTargetA);
-        var endpointB = EndpointFactory.Create(definition.RootB, endpointStateRootB, definition.CredentialTargetB);
+        // 侧别要传下去：建端点这一步就可能失败（NAS 掉线时最先卡在这里），
+        // 而界面要能说清「是 A 还是 B 掉了」。
+        var endpointA = EndpointFactory.Create(
+            definition.RootA, endpointStateRootA, definition.CredentialTargetA, side: "a");
+        var endpointB = EndpointFactory.Create(
+            definition.RootB, endpointStateRootB, definition.CredentialTargetB, side: "b");
 
         return new SyncTask
         {

@@ -17,6 +17,9 @@ public enum UiTaskColumn
     /// <summary>同步方向。</summary>
     Direction,
 
+    /// <summary>A / B 两侧的可达性（取决于最近一轮同步观察到的结果）。</summary>
+    Reachable,
+
     /// <summary>运行状态。</summary>
     State,
 
@@ -78,6 +81,13 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     public const int NumericWidthPx = 36;
 
     /// <summary>
+    /// 可达性列宽（96 DPI 基准）。
+    ///
+    /// 要放得下最长的「A✓ B✗」（约 6 个半角单元）与表头「可达」2 个汉字。
+    /// </summary>
+    public const int ReachableWidthPx = 58;
+
+    /// <summary>
     /// 自动同步列宽（96 DPI 基准）。
     ///
     /// 最长的取值是「开·停」/「开·限」（3 个字符 + 1 个间隔点），
@@ -122,6 +132,10 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.Conflicts,
         UiTaskColumn.State,
         UiTaskColumn.Direction,
+
+        // 可达性排在目录列**之前**丢：NAS 掉线时整列都在喊，比路径全一点更要紧。
+        // 但也不能永不丢 —— 240px 这种极窄窗口下把它留着会把目录列挤没。
+        UiTaskColumn.Reachable,
         UiTaskColumn.RootB,
         UiTaskColumn.RootA,
     ];
@@ -130,6 +144,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     private static readonly UiTaskColumn[] FixedColumns =
     [
         UiTaskColumn.Direction,
+        UiTaskColumn.Reachable,
         UiTaskColumn.State,
         UiTaskColumn.AutoSync,
         UiTaskColumn.Conflicts,
@@ -143,6 +158,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.RootA,
         UiTaskColumn.RootB,
         UiTaskColumn.Direction,
+        UiTaskColumn.Reachable,
         UiTaskColumn.State,
         UiTaskColumn.AutoSync,
         UiTaskColumn.Conflicts,
@@ -154,6 +170,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     private static int WidthOf(UiTaskColumn column) => column switch
     {
         UiTaskColumn.Direction => DirectionWidthPx,
+        UiTaskColumn.Reachable => ReachableWidthPx,
         UiTaskColumn.State => StateWidthPx,
         UiTaskColumn.AutoSync => AutoSyncWidthPx,
         UiTaskColumn.Conflicts => NumericWidthPx,
@@ -360,6 +377,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.RootA => "文件夹 A",
         UiTaskColumn.RootB => "文件夹 B",
         UiTaskColumn.Direction => "方向",
+        UiTaskColumn.Reachable => "可达",
         UiTaskColumn.State => "状态",
         UiTaskColumn.AutoSync => "自动同步",
         UiTaskColumn.Conflicts => "冲突",
@@ -386,6 +404,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
             UiTaskColumn.RootA => RootText(task.RootA),
             UiTaskColumn.RootB => RootText(task.RootB),
             UiTaskColumn.Direction => DirectionText(task.Direction),
+            UiTaskColumn.Reachable => ReachableText(task),
             UiTaskColumn.State => StateText(task.State),
             UiTaskColumn.AutoSync => AutoSyncText(task),
             UiTaskColumn.Conflicts => task.PendingConflicts.ToString(CultureInfo.InvariantCulture),
@@ -397,6 +416,49 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
                 : "—",
             _ => "",
         };
+    }
+
+    /// <summary>
+    /// 可达性列的文字：<c>A✓ B✗</c> 这种形式，一眼看出**哪一侧**掉了。
+    ///
+    /// ### 数据来源与它的诚实边界
+    ///
+    /// 判定完全来自**最近一轮同步观察到的结果**（<see cref="TaskSummary.AutoSyncWaitingSide"/>），
+    /// 不做任何主动探测 —— 界面空闲时不碰网络、不碰磁盘（用户明确要求「只在操作时刷新」）。
+    ///
+    /// 由此带来的三条铁律：
+    /// <list type="number">
+    /// <item>**没在等 = 两侧都标 ✓** 是最诚实的表达：任务能正常跑完，说明两侧都读到了。
+    ///       注意这是「最近一次真实 IO 成功了」，不是「我此刻 ping 通了」。</item>
+    /// <item>**不知道是哪一侧**（<see cref="TaskSummary.AutoSyncWaitingSide"/> 为 null）时
+    ///       两侧都标 <c>?</c>，绝不猜一个侧 —— 猜错比不说更糟。</item>
+    /// <item>等待态下，非等待的那一侧标 <c>✓</c>：它确实是好的，
+    ///       把它也标坏会让人以为两边都出事了。</item>
+    /// </list>
+    /// </summary>
+    /// <param name="task">任务摘要。</param>
+    /// <returns>该列要画的文字。</returns>
+    public static string ReachableText(TaskSummary task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+
+        if (task.AutoSyncWaitingSinceUtc is null)
+        {
+            // 没在等：最近一轮跑通了（或从没跑过但也没报不可达）。
+            return "A✓ B✓";
+        }
+
+        var side = task.AutoSyncWaitingSide;
+
+        if (string.IsNullOrEmpty(side))
+        {
+            // 知道出事了，但不知道是哪一边 —— 不猜。
+            return "A? B?";
+        }
+
+        return string.Equals(side, "b", StringComparison.OrdinalIgnoreCase)
+            ? "A✓ B✗"
+            : "A✗ B✓";
     }
 
     /// <summary>
@@ -425,6 +487,14 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         if (!task.AutoSyncEnabled)
         {
             return "关";
+        }
+
+        // 等待态必须单独一档：它以前被兜成「开」，于是
+        // 「NAS 掉线已等 2 小时」和「一切正常在同步」在列表里长得一模一样 ——
+        // 而这两件事对用户的意义完全相反。
+        if (task.AutoSyncWaitingSinceUtc is not null)
+        {
+            return "开·等";
         }
 
         return task.AutoSyncState switch

@@ -62,8 +62,22 @@ public static class EndpointFactory
     /// 注意：能力探测会**在 root 内创建并删除临时文件**（探测原子替换、文件锁等能力必须写权限才能测），
     /// 所以只在真正要跑任务时才探测；<c>task add</c> 只校验路径，不探测、不写用户目录。
     /// </summary>
+    /// <param name="root">该侧的同步根。</param>
+    /// <param name="stateRoot">该侧的数据目录。</param>
+    /// <param name="credentialTarget">该侧的凭据目标（可选）。</param>
+    /// <param name="side">
+    /// 这一侧是哪一边（<c>"a"</c> / <c>"b"</c>）。
+    ///
+    /// ★ 建端点**本身**就可能失败（NAS 掉线时第一步就卡在这里），
+    /// 而这个工厂并不天然知道自己在为哪一侧服务 —— 不传就永远只能报
+    /// 「端点不可达」，界面也就永远说不清是 A 还是 B 掉了。
+    /// </param>
     /// <exception cref="EndpointException">端点不可用（路径不可达、权限不足等）。</exception>
-    public static IFileSystemEndpoint Create(string root, string stateRoot, string? credentialTarget = null)
+    public static IFileSystemEndpoint Create(
+        string root,
+        string stateRoot,
+        string? credentialTarget = null,
+        string? side = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(root);
         ArgumentException.ThrowIfNullOrEmpty(stateRoot);
@@ -87,7 +101,9 @@ public static class EndpointFactory
             throw new EndpointException(
                 EndpointErrorKind.EndpointUnavailable,
                 EndpointDiagnostics.Describe(root, ex),
-                RelativePath.Root);
+                RelativePath.Root,
+                innerException: null,
+                side: side);
         }
     }
 }

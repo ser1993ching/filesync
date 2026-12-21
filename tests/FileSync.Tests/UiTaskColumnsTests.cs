@@ -31,12 +31,13 @@ public sealed class UiTaskColumnsTests
     {
         var columns = UiTaskColumns.Compute(width, 100);
 
-        Assert.Equal(8, columns.Specs.Count);
+        Assert.Equal(9, columns.Specs.Count);
 
         foreach (var column in new[]
                  {
                      UiTaskColumn.RootA, UiTaskColumn.RootB,
-                     UiTaskColumn.Direction, UiTaskColumn.State, UiTaskColumn.AutoSync,
+                     UiTaskColumn.Direction, UiTaskColumn.Reachable,
+                     UiTaskColumn.State, UiTaskColumn.AutoSync,
                      UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
                  })
         {
@@ -116,6 +117,7 @@ public sealed class UiTaskColumnsTests
                 UiTaskColumn.Conflicts,
                 UiTaskColumn.State,
                 UiTaskColumn.Direction,
+                UiTaskColumn.Reachable,
                 UiTaskColumn.RootB,
                 UiTaskColumn.RootA,
             },
@@ -680,6 +682,60 @@ public sealed class UiTaskColumnsTests
         Assert.True(width >= headerPx, $"自动同步列宽 {width}px 放不下表头「自动同步」（约需 {headerPx}px）");
     }
 
+    /// <summary>
+    /// 可达性列：**必须能指出是哪一侧掉的**。
+    ///
+    /// 这是用户唯一关心的问题（「我的 NAS 断了还是本地盘掉了」）。
+    /// 只说「等待端点恢复」等于没说。
+    /// </summary>
+    [Fact]
+    public void 可达性列指出是哪一侧掉了()
+    {
+        // 一切正常：两侧都在（最近一轮真实 IO 跑通了）。
+        Assert.Equal("A✓ B✓", UiTaskColumns.ReachableText(MakeTask(autoSync: true, waitingSince: null)));
+
+        // B 侧掉了（NAS 断网）—— 非等待的那一侧仍然是好的，不能也标坏。
+        Assert.Equal(
+            "A✓ B✗",
+            UiTaskColumns.ReachableText(MakeTask(autoSync: true, waitingSince: DateTimeOffset.UtcNow, waitingSide: "b")));
+
+        // A 侧掉了（本地盘）。
+        Assert.Equal(
+            "A✗ B✓",
+            UiTaskColumns.ReachableText(MakeTask(autoSync: true, waitingSince: DateTimeOffset.UtcNow, waitingSide: "a")));
+    }
+
+    /// <summary>
+    /// 不知道是哪一侧时**不许猜**：两侧都标 <c>?</c>。
+    ///
+    /// 猜错比不说更糟 —— 用户会照着错误的结论去查 NAS，而问题在本地盘。
+    /// </summary>
+    [Fact]
+    public void 可达性列不知道哪一侧时两侧都标问号()
+    {
+        var task = MakeTask(autoSync: true, waitingSince: DateTimeOffset.UtcNow, waitingSide: null);
+
+        Assert.Equal("A? B?", UiTaskColumns.ReachableText(task));
+    }
+
+    /// <summary>
+    /// 自动同步列：**等待端点恢复**必须与「正常在跑」区分开。
+    ///
+    /// 这一档是现场事故的修复：以前 `_ => "开"` 把等待态兜成了「开」，
+    /// 于是「NAS 掉线已等 2 小时」和「一切正常在同步」在列表里长得一模一样。
+    /// </summary>
+    [Fact]
+    public void 自动同步列把等待端点恢复单列一档()
+    {
+        Assert.Equal(
+            "开·等",
+            UiTaskColumns.AutoSyncText(
+                MakeTask(autoSync: true, autoSyncState: "running", waitingSince: DateTimeOffset.UtcNow)));
+
+        // 对照：正常在跑还是「开」。
+        Assert.Equal("开", UiTaskColumns.AutoSyncText(MakeTask(autoSync: true, autoSyncState: "running")));
+    }
+
     /// <summary>每个列都有非空表头文字（否则列是隐形的）。</summary>
     [Fact]
     public void 每列都有表头()
@@ -776,7 +832,9 @@ public sealed class UiTaskColumnsTests
         string rootA = @"C:\a",
         string rootB = @"C:\b",
         bool autoSync = true,
-        string? autoSyncState = "running") => new()
+        string? autoSyncState = "running",
+        DateTimeOffset? waitingSince = null,
+        string? waitingSide = null) => new()
         {
             TaskId = "id-" + name,
             Name = name,
@@ -790,5 +848,7 @@ public sealed class UiTaskColumnsTests
             LastCompleteScanAtUtc = lastScan,
             AutoSyncEnabled = autoSync,
             AutoSyncState = autoSyncState,
+            AutoSyncWaitingSinceUtc = waitingSince,
+            AutoSyncWaitingSide = waitingSide,
         };
 }

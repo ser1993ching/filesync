@@ -51,12 +51,21 @@ public enum MonitorRoundOutcome
 /// <param name="ErrorKind">错误类别（不可达时用于退避与诊断）。</param>
 /// <param name="ItemCount">计划项数（展示用）。</param>
 /// <param name="ReconcileForced">本轮是否因监控标记而强制全量（展示用）。</param>
+/// <param name="Side">
+/// 出问题的是哪一侧（<c>"a"</c> / <c>"b"</c>）；归不到具体侧时为 <c>null</c>。
+///
+/// ★ 这个字段存在的唯一理由是**让界面能说清是哪一边掉了**：
+/// 「B 侧 NAS 断网」和「A 侧本地盘掉了」对用户是完全不同的事，
+/// 而在此之前这条链路上没有任何地方记得住侧别（引擎内部有，出了引擎就丢）。
+/// <c>null</c> 只能显示成「端点」，不得猜一个侧。
+/// </param>
 public sealed record MonitorRoundResult(
     MonitorRoundOutcome Outcome,
     string? Error = null,
     EndpointErrorKind? ErrorKind = null,
     int ItemCount = 0,
-    bool ReconcileForced = false);
+    bool ReconcileForced = false,
+    string? Side = null);
 
 /// <summary>一轮监控的请求（告诉执行方「为什么跑」和「要不要先恢复」）。</summary>
 /// <param name="Trigger">触发原因。</param>
