@@ -55,10 +55,6 @@ internal static class ShellNative
     internal const uint NifMessage = 0x00000001;
     internal const uint NifIcon = 0x00000002;
     internal const uint NifTip = 0x00000004;
-    internal const uint NifInfo = 0x00000010;
-
-    /// <summary>气泡提示的「有信息」标志（<c>NIIF_INFO</c>）。</summary>
-    internal const uint NiifInfo = 0x00000001;
 
     internal const int IdiApplication = 32512;
     internal const uint HwndBroadcast = 0xFFFF;

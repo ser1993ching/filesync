@@ -219,29 +219,6 @@ public static class IpcCommand
             context.Error.WriteLine("自动同步：已用 --no-auto-sync 全局关闭（手动同步不受影响）。");
         }
 
-        // 首次升级提示（#40 第 10 步）：默认开了自动同步，老任务升级后也会自动同步 ——
-        // 用户没授权过这件事，至少得让 ta 知道。
-        // **只提示一次**（标记文件），**只托盘气泡不弹系统窗**，没有托盘就静默跳过。
-        if (wantAutoSync && shell is not null)
-        {
-            var notice = new AutoSyncUpgradeNotice(context.DataRoot);
-
-            try
-            {
-                var tasks = context.Store.Load();
-                var text = notice.Prepare(tasks);
-
-                if (text is not null)
-                {
-                    shell.ShowBalloon("FileSync", text);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TaskStoreException)
-            {
-                // 提示不了就算了：功能不受影响。
-            }
-        }
-
         try
         {
             await host.RunAsync(pipeName, stopping.Token, first).ConfigureAwait(false);

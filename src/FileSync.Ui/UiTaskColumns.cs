@@ -20,6 +20,9 @@ public enum UiTaskColumn
     /// <summary>运行状态。</summary>
     State,
 
+    /// <summary>自动同步（开/关 + 是否真的在跑）。</summary>
+    AutoSync,
+
     /// <summary>待处理冲突数。</summary>
     Conflicts,
 
@@ -75,6 +78,16 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     public const int NumericWidthPx = 36;
 
     /// <summary>
+    /// 自动同步列宽（96 DPI 基准）。
+    ///
+    /// 最长的取值是「开·停」/「开·限」（3 个字符 + 1 个间隔点），
+    /// 表头「自动同步」4 个字比数据宽，所以约束来自表头 —— 按 9pt UI 字体的
+    /// 半角 7px / 全角 14px 估，4 个汉字约 56px，留一点余量取 60
+    /// （再窄表头会被 DT_END_ELLIPSIS 砍成「自动…」）。
+    /// </summary>
+    public const int AutoSyncWidthPx = 60;
+
+    /// <summary>
     /// 上次扫描列宽（96 DPI 基准）。要放得下「12-18 13:20」（11 个半角字符）。
     ///
     /// 表头「上次扫描」比这个窄，数据才是列宽的约束；92 是 11 字符在 9pt UI 字体下的实测下限。
@@ -104,6 +117,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     private static readonly UiTaskColumn[] DropOrder =
     [
         UiTaskColumn.Scanned,
+        UiTaskColumn.AutoSync,
         UiTaskColumn.Recovery,
         UiTaskColumn.Conflicts,
         UiTaskColumn.State,
@@ -117,6 +131,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     [
         UiTaskColumn.Direction,
         UiTaskColumn.State,
+        UiTaskColumn.AutoSync,
         UiTaskColumn.Conflicts,
         UiTaskColumn.Recovery,
         UiTaskColumn.Scanned,
@@ -129,6 +144,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.RootB,
         UiTaskColumn.Direction,
         UiTaskColumn.State,
+        UiTaskColumn.AutoSync,
         UiTaskColumn.Conflicts,
         UiTaskColumn.Recovery,
         UiTaskColumn.Scanned,
@@ -139,6 +155,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
     {
         UiTaskColumn.Direction => DirectionWidthPx,
         UiTaskColumn.State => StateWidthPx,
+        UiTaskColumn.AutoSync => AutoSyncWidthPx,
         UiTaskColumn.Conflicts => NumericWidthPx,
         UiTaskColumn.Recovery => NumericWidthPx,
         UiTaskColumn.Scanned => ScannedWidthPx,
@@ -344,6 +361,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
         UiTaskColumn.RootB => "文件夹 B",
         UiTaskColumn.Direction => "方向",
         UiTaskColumn.State => "状态",
+        UiTaskColumn.AutoSync => "自动同步",
         UiTaskColumn.Conflicts => "冲突",
         UiTaskColumn.Recovery => "恢复",
         UiTaskColumn.Scanned => "上次扫描",
@@ -369,6 +387,7 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
             UiTaskColumn.RootB => RootText(task.RootB),
             UiTaskColumn.Direction => DirectionText(task.Direction),
             UiTaskColumn.State => StateText(task.State),
+            UiTaskColumn.AutoSync => AutoSyncText(task),
             UiTaskColumn.Conflicts => task.PendingConflicts.ToString(CultureInfo.InvariantCulture),
             UiTaskColumn.Recovery => task.PendingRecoveryItems.ToString(CultureInfo.InvariantCulture),
 
@@ -377,6 +396,42 @@ public sealed record UiTaskColumns(IReadOnlyList<UiTaskColumnSpec> Specs)
                 ? scan.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)
                 : "—",
             _ => "",
+        };
+    }
+
+    /// <summary>
+    /// 自动同步列的文字。
+    ///
+    /// ### 为什么不是简单的「开 / 关」
+    ///
+    /// 配置说「开」和「真的在跑」是**两件事**（见 <see cref="TaskSummary.AutoSyncEnabled"/>
+    /// 与 <see cref="TaskSummary.AutoSyncState"/> 分开的理由）。只显示「开」的话，
+    /// 「配置开着但循环停了」这种最需要人管的状况在列表里完全隐形 ——
+    /// 用户会以为它在同步，其实一个文件都没在动。
+    ///
+    /// 所以分三档，且**用字不用色**（列表里颜色已经承载状态色点，不再叠一层）：
+    /// <list type="bullet">
+    /// <item><c>关</c>：用户关了自动同步（只跑手动）；</item>
+    /// <item><c>开</c>：开着且正在跑（<c>running</c>，或本 Host 没装配循环管理器、无从判断）；</item>
+    /// <item><c>开·停</c> / <c>开·限</c>：开着但没跑起来，需要人看一眼（原因在详情区）。</item>
+    /// </list>
+    /// </summary>
+    /// <param name="task">任务摘要。</param>
+    /// <returns>该列要画的文字。</returns>
+    public static string AutoSyncText(TaskSummary task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+
+        if (!task.AutoSyncEnabled)
+        {
+            return "关";
+        }
+
+        return task.AutoSyncState switch
+        {
+            "stopped" => "开·停",
+            "over-limit" => "开·限",
+            _ => "开",
         };
     }
 

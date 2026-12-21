@@ -127,14 +127,6 @@ public sealed class BackgroundShell : IDisposable
         }
     }
 
-    /// <summary>
-    /// 弹一个托盘气泡通知（不抢焦点、不弹系统窗）。
-    /// </summary>
-    /// <param name="title">标题。</param>
-    /// <param name="text">正文。</param>
-    /// <returns>true = 系统接收了请求。</returns>
-    public bool ShowBalloon(string title, string text) => _tray.ShowBalloon(title, text);
-
     /// <summary>移除托盘图标。</summary>
     public void Dispose() => _tray.Dispose();
 }

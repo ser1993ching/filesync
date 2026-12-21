@@ -31,12 +31,12 @@ public sealed class UiTaskColumnsTests
     {
         var columns = UiTaskColumns.Compute(width, 100);
 
-        Assert.Equal(7, columns.Specs.Count);
+        Assert.Equal(8, columns.Specs.Count);
 
         foreach (var column in new[]
                  {
                      UiTaskColumn.RootA, UiTaskColumn.RootB,
-                     UiTaskColumn.Direction, UiTaskColumn.State,
+                     UiTaskColumn.Direction, UiTaskColumn.State, UiTaskColumn.AutoSync,
                      UiTaskColumn.Conflicts, UiTaskColumn.Recovery, UiTaskColumn.Scanned,
                  })
         {
@@ -111,6 +111,7 @@ public sealed class UiTaskColumnsTests
             new[]
             {
                 UiTaskColumn.Scanned,
+                UiTaskColumn.AutoSync,
                 UiTaskColumn.Recovery,
                 UiTaskColumn.Conflicts,
                 UiTaskColumn.State,
@@ -122,7 +123,7 @@ public sealed class UiTaskColumnsTests
     }
 
     /// <summary>
-    /// 窗口变宽：**两个目录列一起变宽**，固定列（方向 / 状态 / 冲突 / 恢复 / 上次扫描）不变。
+    /// 窗口变宽：**两个目录列一起变宽**，固定列（方向 / 状态 / 自动同步 / 冲突 / 恢复 / 上次扫描）不变。
     /// </summary>
     [Fact]
     public void 窗口变宽只加宽目录列()
@@ -626,6 +627,59 @@ public sealed class UiTaskColumnsTests
         Assert.All(texts, text => Assert.False(string.IsNullOrWhiteSpace(text)));
     }
 
+    /// <summary>
+    /// 自动同步列：**开 / 关**要说清，且「配置开着但其实没在跑」必须能看出来。
+    ///
+    /// 这是这一列存在的全部理由。只显示「开」的话，
+    /// 「配置开着但循环停了」在列表里完全隐形 —— 用户会以为它在同步。
+    /// </summary>
+    [Fact]
+    public void 自动同步列分得清开着在跑与开着没跑()
+    {
+        Assert.Equal("关", UiTaskColumns.CellText(UiTaskColumn.AutoSync, MakeTask(autoSync: false, autoSyncState: null)));
+        Assert.Equal("开", UiTaskColumns.CellText(UiTaskColumn.AutoSync, MakeTask(autoSync: true, autoSyncState: "running")));
+
+        // 本 Host 没装配循环管理器（无从判断）→ 只能说「开」，不假装在跑也不谎报停了。
+        Assert.Equal("开", UiTaskColumns.CellText(UiTaskColumn.AutoSync, MakeTask(autoSync: true, autoSyncState: null)));
+
+        Assert.Equal("开·停", UiTaskColumns.CellText(UiTaskColumn.AutoSync, MakeTask(autoSync: true, autoSyncState: "stopped")));
+        Assert.Equal("开·限", UiTaskColumns.CellText(UiTaskColumn.AutoSync, MakeTask(autoSync: true, autoSyncState: "over-limit")));
+    }
+
+    /// <summary>自动同步列的四种取值互不重复（不能有两档画成一样的字）。</summary>
+    [Fact]
+    public void 自动同步列四种取值互不重复()
+    {
+        var texts = new[]
+        {
+            MakeTask(autoSync: false, autoSyncState: null),
+            MakeTask(autoSync: true, autoSyncState: "running"),
+            MakeTask(autoSync: true, autoSyncState: "stopped"),
+            MakeTask(autoSync: true, autoSyncState: "over-limit"),
+        }.Select(UiTaskColumns.AutoSyncText).ToList();
+
+        Assert.Equal(4, texts.Distinct(StringComparer.Ordinal).Count());
+        Assert.All(texts, text => Assert.False(string.IsNullOrWhiteSpace(text)));
+    }
+
+    /// <summary>
+    /// 自动同步列的宽度要放得下：表头「自动同步」4 个汉字，以及最长的数据「开·停」。
+    /// </summary>
+    [Fact]
+    public void 自动同步列宽放得下表头与最长数据()
+    {
+        var wide = UiTaskColumns.Compute(1600, 100).Find(UiTaskColumn.AutoSync)
+            ?? throw new InvalidOperationException("1600px 下自动同步列不该被丢掉");
+
+        var width = wide.Right - wide.Left;
+
+        // 与目录列测试同一套估算：半角 7px，汉字按全角（2 个半角单元）。
+        const int UnitPx = 7;
+        var headerPx = 4 * 2 * UnitPx;
+
+        Assert.True(width >= headerPx, $"自动同步列宽 {width}px 放不下表头「自动同步」（约需 {headerPx}px）");
+    }
+
     /// <summary>每个列都有非空表头文字（否则列是隐形的）。</summary>
     [Fact]
     public void 每列都有表头()
@@ -720,7 +774,9 @@ public sealed class UiTaskColumnsTests
         int recovery = 0,
         DateTimeOffset? lastScan = null,
         string rootA = @"C:\a",
-        string rootB = @"C:\b") => new()
+        string rootB = @"C:\b",
+        bool autoSync = true,
+        string? autoSyncState = "running") => new()
         {
             TaskId = "id-" + name,
             Name = name,
@@ -732,5 +788,7 @@ public sealed class UiTaskColumnsTests
             PendingConflicts = conflicts,
             PendingRecoveryItems = recovery,
             LastCompleteScanAtUtc = lastScan,
+            AutoSyncEnabled = autoSync,
+            AutoSyncState = autoSyncState,
         };
 }
