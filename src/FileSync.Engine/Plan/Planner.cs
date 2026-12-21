@@ -80,6 +80,23 @@ public sealed record PlanSummary
 
     public required int CopyCount { get; init; }
 
+    /// <summary>
+    /// 改名就地搬移的项数（目标端原地搬名，不重传内容）。
+    ///
+    /// 这个数是**计划改写之后**的：<c>Planner</c> 自己不产生 Move 项
+    /// （判定流有顺序约束，成对合成只能在计划文件上做），
+    /// 所以计划器写出来的永远是 0，由 <c>RenameMoveRewriter</c> 补上。
+    /// </summary>
+    public required int MoveCount { get; init; }
+
+    /// <summary>
+    /// 改名就地搬移的计划改写失败时的原因（正常情况为 null）。
+    ///
+    /// 非 null 时本轮**退回**「复制 + 永久删」（= 今天的行为），并且原因必须能被报出来 ——
+    /// 静默降级是不允许的。
+    /// </summary>
+    public string? MoveRewriteDiagnostic { get; init; }
+
     /// <summary>目录删除动作数量（执行阶段尚不启用，等待 T1.5 仅空目录回收能力）。</summary>
     public required int DirectoryDeleteCount { get; init; }
 
@@ -311,6 +328,7 @@ public sealed class Planner
                 PermanentDeleteCount = permanentDeleteCount,
                 SuspendedDeleteCount = suspendedDeletes,
                 CopyCount = copyCount,
+                MoveCount = 0,
                 DirectoryDeleteCount = directoryDeleteCount,
                 ExcludedCount = excludedCount,
             };

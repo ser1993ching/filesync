@@ -534,6 +534,7 @@ public static partial class AuditReportWriter
         builder.AppendLine("|---|---|");
         builder.AppendLine($"| 计划项合计 | {result.Plan.ItemCount} |");
         builder.AppendLine($"| 复制 / 更新 | {result.Plan.CopyCount} |");
+        builder.AppendLine($"| 改名就地搬移（不重传内容） | {result.Plan.MoveCount} |");
         builder.AppendLine($"| 删除 | {result.Plan.DeleteCount} |");
         builder.AppendLine($"| 其中永久删除（不可恢复） | {result.Plan.PermanentDeleteCount} |");
         builder.AppendLine($"| 被安全门禁抑制的删除 | {result.Plan.SuspendedDeleteCount} |");

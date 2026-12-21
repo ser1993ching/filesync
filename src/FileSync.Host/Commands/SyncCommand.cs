@@ -236,6 +236,7 @@ public static class SyncCommand
                     ["deleteCount"] = result.Plan.DeleteCount,
                     ["permanentDeleteCount"] = result.Plan.PermanentDeleteCount,
                     ["copyCount"] = result.Plan.CopyCount,
+                    ["moveCount"] = result.Plan.MoveCount,
                     ["attentionPaths"] = JsonEnvelope.ToArray(result.Plan.AttentionPaths),
                 },
                 ["execution"] = result.Execution is null
@@ -438,6 +439,18 @@ public static class SyncCommand
         {
             $"计划：{result.Plan.ItemCount} 项（复制 {result.Plan.CopyCount}、删除 {result.Plan.DeleteCount}、无需处理或跳过 {result.Plan.SkippedCount}）",
         };
+
+        // 改名就地搬移：搬了多少项（这些项**没有**重传内容）。
+        if (result.Plan.MoveCount > 0)
+        {
+            lines.Add($"其中 {result.Plan.MoveCount} 项为改名就地搬移（对端原地改名，未重传内容）。");
+        }
+
+        // 改名搬移的计划改写失败：必须说出来（不许静默降级）。
+        if (result.Plan.MoveRewriteDiagnostic is { } moveDiagnostic)
+        {
+            lines.Add($"⚠ {moveDiagnostic}");
+        }
 
         // 命令行覆盖了任务定义里的审计配置：必须说出来，否则用户会以为改的是任务配置。
         if (result.LeaseId is { } leaseId)
