@@ -521,6 +521,13 @@ public sealed class Planner
                     {
                         ExpectedSourceFingerprint = source.Fingerprint,
                         ExpectedSourceFileId = source.FileId,
+
+                        // 源端预期的最后修改时间（扫描那一刻的值）。
+                        // 搬移时源端只读不动，复核只做到元数据级（长度 + 时间 + 身份），
+                        // 这一项就是那份「时间」。
+                        ExpectedSourceLastWriteTimeUtc = source.LastWriteTimeUtc == DateTimeOffset.MinValue
+                            ? null
+                            : source.LastWriteTimeUtc,
                         ExpectedLength = source.Length,
                         ExpectedTargetFingerprint = target?.Fingerprint,
                         ExpectedTargetFileId = target?.FileId,

@@ -74,6 +74,20 @@ public sealed record SyncPlanItem
 
     public string? ExpectedSourceFileId { get; init; }
 
+    /// <summary>
+    /// 源端预期的最后修改时间（扫描那一刻的值）。
+    ///
+    /// ### 它是干什么的
+    ///
+    /// 搬移（<see cref="SyncAction.Move"/>）在**目标端**改名，源端只读不动。
+    /// 源端的复核因此只做**元数据级**（长度 + 修改时间 + 文件身份）：
+    /// 源端变了最坏的结果是「这一轮搬了旧内容，下一轮重新同步一次」，
+    /// 不会丢数据（详见 <c>Executor.ExecuteMoveAsync</c> 的注释）。
+    ///
+    /// 目标端那一侧仍然做**内容级**复核（完整摘要）—— 那一侧是我们要动的。
+    /// </summary>
+    public DateTimeOffset? ExpectedSourceLastWriteTimeUtc { get; init; }
+
     public long ExpectedLength { get; init; }
 
     /// <summary>目标端预期状态（不存在，或预期旧版本指纹）。</summary>

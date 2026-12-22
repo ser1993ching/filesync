@@ -149,10 +149,10 @@ public sealed class ExecutorMoveTests
     }
 
     [Fact]
-    public async Task 源端内容变了_不搬()
+    public async Task 源端长度变了_不搬()
     {
         var planPath = NewPlanPath();
-        var source = new FakeEndpoint().AddFile("new.txt", "源端已改"u8.ToArray());
+        var source = new FakeEndpoint().AddFile("new.txt", "源端已改内容变了"u8.ToArray());
         var target = new FakeEndpoint().AddFile("old.txt", Content);
         var journal = new InMemoryStateStore();
 
@@ -171,6 +171,109 @@ public sealed class ExecutorMoveTests
         finally
         {
             DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task 源端修改时间变了_不搬()
+    {
+        var planPath = NewPlanPath();
+        var scannedAt = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero);
+        var source = new FakeEndpoint().AddFile("new.txt", Content, scannedAt.AddMinutes(5));
+        var target = new FakeEndpoint().AddFile("old.txt", Content);
+        var journal = new InMemoryStateStore();
+
+        try
+        {
+            var item = MoveItem("new.txt", "old.txt") with { ExpectedSourceLastWriteTimeUtc = scannedAt };
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            // 扫完之后源端被改过（哪怕长度一样）→ 不搬，下一轮重做。
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.True(target.FileExists("old.txt"));
+            Assert.False(target.FileExists("new.txt"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task 源端文件身份变了_不搬()
+    {
+        var planPath = NewPlanPath();
+        var source = new FakeEndpoint().AddFile("new.txt", Content);
+        var target = new FakeEndpoint().AddFile("old.txt", Content);
+        var journal = new InMemoryStateStore();
+
+        try
+        {
+            // 计划里的身份与当前读到的身份不一致（文件被换掉了）。
+            var item = MoveItem("new.txt", "old.txt") with { ExpectedSourceFileId = "身份-不是这一个" };
+            await WritePlanAsync(planPath, item);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, null, CancellationToken.None);
+
+            Assert.Equal(0, summary.SucceededCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.True(target.FileExists("old.txt"));
+            Assert.False(target.FileExists("new.txt"));
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+        }
+    }
+
+    [Fact]
+    public async Task 源端内容变了但长度与修改时间都没变_仍然搬_基线写的是扫描时那份()
+    {
+        var planPath = NewPlanPath();
+        var basePath = planPath + ".base";
+        var scannedAt = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero);
+        var source = new FakeEndpoint().AddFile("new.txt", Content, scannedAt);
+        var target = new FakeEndpoint().AddFile("old.txt", Content);
+        var journal = new InMemoryStateStore();
+
+        try
+        {
+            var item = MoveItem("new.txt", "old.txt") with { ExpectedSourceLastWriteTimeUtc = scannedAt };
+            await WritePlanAsync(planPath, item);
+
+            // 扫完之后源端被**就地**改了：长度一样、修改时间一样，只有内容变了。
+            source.AddFile("new.txt", "HELLO RENAME"u8.ToArray(), scannedAt);
+
+            var summary = await new Executor(new ExecutionOptions()).ExecuteAsync(
+                CreateTask(source, target), planPath, journal, new BaseStore(basePath), CancellationToken.None);
+
+            // 源端只做**元数据级**复核（长度 + 修改时间 + 身份）→ 内容变了拦不住 → 仍然搬。
+            // 这是本特性刻意接受的语义：搬移不销毁源端那份，基线也仍然写着「目标端持有扫描时那份」，
+            // 下一轮扫描会算出源端的新摘要 → 三方判定把新内容同步过去 → 收敛（不丢数据）。
+            Assert.Equal(1, summary.SucceededCount);
+            Assert.Equal(0, summary.FailedCount);
+            Assert.True(target.FileExists("new.txt"));
+            Assert.False(target.FileExists("old.txt"));
+
+            // 基线记的是**扫描时**那份内容的摘要（= 目标端新路径实际持有的内容）。
+            var entries = new List<ScanEntry>();
+            await foreach (var entry in new BaseStore(basePath).ReadAsync(CancellationToken.None))
+            {
+                entries.Add(entry);
+            }
+
+            var newEntry = entries.Single(entry => entry.Path.Value == "new.txt");
+            Assert.Equal(DigestOf(Content), newEntry.FullHash);
+        }
+        finally
+        {
+            DeletePlanFiles(planPath);
+            DeleteIfExists(basePath);
         }
     }
 

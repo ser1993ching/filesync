@@ -31,7 +31,7 @@ public static class PlanFormat
     /// 旧格式读不出来就没法区分「用户主动删的」与「改名留下的旧副本」——
     /// 宁可拒绝旧计划（触发重扫），也不能猜。
     /// </summary>
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     public static ReadOnlySpan<byte> FileMagic => "FSPLN\0\0\0"u8;
 
@@ -65,6 +65,7 @@ public static class PlanFormat
             + sizeof(long)
             + sizeof(int) + sourceFileId
             + sizeof(long)
+            + sizeof(long)
             + sizeof(int) + targetHash
             + sizeof(long)
             + sizeof(int) + targetFileId
@@ -95,6 +96,8 @@ public static class PlanFormat
         BinaryPrimitives.WriteInt64LittleEndian(buffer[position..], item.ExpectedSourceFingerprint?.Length ?? 0);
         position += sizeof(long);
         position = WriteString(buffer, position, item.ExpectedSourceFileId);
+        BinaryPrimitives.WriteInt64LittleEndian(buffer[position..], SourceMtimeTicks(item.ExpectedSourceLastWriteTimeUtc));
+        position += sizeof(long);
         BinaryPrimitives.WriteInt64LittleEndian(buffer[position..], item.ExpectedLength);
         position += sizeof(long);
         position = WriteString(buffer, position, item.ExpectedTargetFingerprint?.Value);
@@ -152,6 +155,9 @@ public static class PlanFormat
         var sourceHashLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
         var sourceFileId = ReadString(buffer, ref position, end);
+        EnsureAvailable(position, end, sizeof(long));
+        var sourceMtimeTicks = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
+        position += sizeof(long);
         EnsureAvailable(position, end, sizeof(long));
         var expectedLength = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(position, sizeof(long)));
         position += sizeof(long);
@@ -239,6 +245,9 @@ public static class PlanFormat
                 ? new ContentFingerprint { Kind = FingerprintKind.Full, Value = sourceHash, Length = sourceHashLength }
                 : null,
             ExpectedSourceFileId = sourceFileId,
+            ExpectedSourceLastWriteTimeUtc = sourceMtimeTicks == MissingMtimeTicks
+                ? null
+                : new DateTimeOffset(sourceMtimeTicks, TimeSpan.Zero),
             ExpectedLength = expectedLength,
             ExpectedTargetFingerprint = targetHash.Length > 0
                 ? new ContentFingerprint { Kind = FingerprintKind.Full, Value = targetHash, Length = targetHashLength }
@@ -308,6 +317,7 @@ public static class PlanFormat
         total += sizeof(int) + (item.ExpectedSourceFingerprint?.Value is { Length: > 0 } sh ? Encoding.UTF8.GetByteCount(sh) : 0);
         total += sizeof(long);
         total += sizeof(int) + (item.ExpectedSourceFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedSourceFileId));
+        total += sizeof(long);
         total += sizeof(int) + (item.ExpectedTargetFingerprint?.Value is { Length: > 0 } th ? Encoding.UTF8.GetByteCount(th) : 0);
         total += sizeof(long);
         total += sizeof(int) + (item.ExpectedTargetFileId is null ? 0 : Encoding.UTF8.GetByteCount(item.ExpectedTargetFileId));
@@ -320,6 +330,12 @@ public static class PlanFormat
 
     /// <summary>可空相对路径的文本表示（空串表示无）。</summary>
     private static string PathText(RelativePath? path) => path.HasValue ? path.Value.Value : string.Empty;
+
+    /// <summary>「源端修改时间不存在」的哨兵值（<see cref="long.MinValue"/>）。</summary>
+    private const long MissingMtimeTicks = long.MinValue;
+
+    /// <summary>把可空的修改时间编码成 ticks（不存在时用哨兵值）。</summary>
+    private static long SourceMtimeTicks(DateTimeOffset? value) => value?.UtcTicks ?? MissingMtimeTicks;
 }
 
 /// <summary>计划文件头。</summary>

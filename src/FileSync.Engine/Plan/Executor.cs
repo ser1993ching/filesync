@@ -757,12 +757,29 @@ public sealed class Executor
     /// ### 固定顺序（每一步都可重放）
     ///
     /// 1. <c>OperationPrepared</c>（目的地 = 新路径）；
-    /// 2. 复核**源端**（新路径那一侧）：仍在、是文件、长度与完整指纹与预期一致；
-    /// 3. 复核**目标端**：新路径必须不存在；旧路径必须存在、是文件、完整指纹与预期一致；
+    /// 2. 复核**源端**（新路径那一侧）：仍在、是文件、长度 / 修改时间 / 文件身份与预期一致
+    ///    （**元数据级**，不读内容 —— 理由见下面「为什么源端只查元数据」）；
+    /// 3. 复核**目标端**：新路径必须不存在；旧路径必须存在、是文件、完整指纹与预期一致
+    ///    （**内容级** —— 这一侧是我们要动的）；
     /// 4. <c>MoveAsync</c>（旧路径 → 新路径，<c>replaceExisting: false</c>，**绝不覆盖**）；
     /// 5. 复核：新路径存在且是文件、长度一致，旧路径已消失；
     /// 6. <c>OperationCompleted</c> → 旧路径 <c>TombstoneRecorded</c>；
     /// 7. 基线：新路径写新条目，旧路径写墓碑。
+    ///
+    /// ### 为什么源端只查元数据，目标端要算完整摘要
+    ///
+    /// **判据：改哪一侧，就对那一侧做内容级证明；只读的那一侧，元数据够了。**
+    ///
+    /// - **目标端**（第 3 步）：我们要动它（改名）。用户在扫描后改了旧路径上的文件时，
+    ///   没有这一遍就会把被改过的文件搬到新路径，下一轮的复制再把它盖掉 →
+    ///   **用户的编辑被悄悄回退**。今天的流程里这个编辑是被「删前校验」挡住的
+    ///   （拒绝删除、报错、用户看得见），所以这一遍保留它**不增加任何成本**。
+    /// - **源端**（第 2 步）：我们只读、不动它。源端变了的后果是**可自愈**的：
+    ///   基线记的仍然是「目标端持有扫描时那份」（所以基线始终是对的），
+    ///   下一轮扫描算出源端的新摘要 → 三方判定看到「源端变了、目标端没变」
+    ///   → 把新内容同步过去 → 收敛。**不丢数据**。
+    ///   而算一遍完整摘要意味着再把整个文件读一遍 —— 那正是本特性要消灭的动作
+    ///   （NAS 在源端时，这一下就是整个文件从 NAS 拉回来）。
     ///
     /// ### 为什么第 3 步要再读一遍旧文件
     ///
@@ -797,7 +814,24 @@ public sealed class Executor
         await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, item.RelativePath, side, null, ct)
             .ConfigureAwait(false);
 
-        // 2. 复核源端：源端新路径的内容必须仍是本轮观察到的那份。
+        // 2. 复核源端：**元数据级**（长度 + 修改时间 + 文件身份）。
+        //
+        // ### 为什么源端只查元数据，不算完整摘要
+        //
+        // 搬移在**目标端**改名，源端我们只读、根本不动它。
+        // 源端复核要回答的只有一个问题：「源端是不是已经变了？」
+        // 而「变了」的后果是可自愈的：
+        //
+        // - 基线写的是**扫描时**那份摘要（= 搬过去的那份内容的摘要），**基线始终是对的**；
+        // - 下一轮扫描会算出源端的新摘要 → 三方判定看到「源端变了、目标端没变」
+        //   → 把源端的新内容同步过去 → 收敛。
+        //
+        // 也就是说，源端变了最坏的结果是「这一轮搬了旧内容，下一轮变成一次复制」，
+        // **不丢数据**。而算一遍完整摘要意味着再把整个文件读一遍 ——
+        // 那正是本特性要消灭的动作（NAS 在源端时，这一下就是整个文件从 NAS 拉回来）。
+        //
+        // 目标端那一侧仍然做**内容级**复核（见第 3 步）：那一侧是我们要动的，
+        // 用户在扫描后改了旧路径上的文件时，必须挡住。
         var sourceMeta = await source.GetMetadataAsync(item.RelativePath, ct).ConfigureAwait(false);
         if (sourceMeta is null)
         {
@@ -823,10 +857,22 @@ public sealed class Executor
             return Failed(item, EndpointErrorKind.PermanentIo, "计划缺少源端完整指纹，拒绝搬移。");
         }
 
-        var sourceDigest = await DigestOfAsync(source, item.RelativePath, ct).ConfigureAwait(false);
-        if (!ContentDigest.Matches(expectedSource.Value, sourceDigest))
+        // 文件身份：可用时额外比较（与 ValidateTargetPreconditionAsync 同一做法）。
+        if (item.ExpectedSourceFileId is { Length: > 0 } expectedSourceFileId
+            && sourceMeta.FileId is { Length: > 0 } actualSourceFileId
+            && !string.Equals(expectedSourceFileId, actualSourceFileId, StringComparison.Ordinal))
         {
-            return Failed(item, EndpointErrorKind.PermanentIo, "源端内容已变化（与本轮观察不符），拒绝搬移。");
+            return Failed(item, EndpointErrorKind.PermanentIo, $"源端文件身份已变化，拒绝搬移：{item.RelativePath}");
+        }
+
+        // 修改时间：扫完之后源端被改过（哪怕长度没变）→ 不搬，下一轮重做。
+        if (item.ExpectedSourceLastWriteTimeUtc is { } expectedSourceMtime
+            && sourceMeta.LastWriteTimeUtc != expectedSourceMtime)
+        {
+            return Failed(
+                item,
+                EndpointErrorKind.PermanentIo,
+                $"源端修改时间已变化（计划 {expectedSourceMtime:O}，实际 {sourceMeta.LastWriteTimeUtc:O}），拒绝搬移。");
         }
 
         // 3. 复核目标端。

@@ -2,6 +2,7 @@ using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
 using FileSync.Engine.Sync;
 using FileSync.Platform.Windows.Endpoints;
 
@@ -183,6 +184,60 @@ public sealed class RenameMoveTests : IDisposable
 
         Assert.Equal(identityBefore, identityAfter);
         Assert.Equal(0, RecycleFileCount());
+    }
+
+    /// <summary>
+    /// 源端在**扫描之后**被改（长度一样、修改时间还原成扫描那一刻）→ 这一轮仍然搬，
+    /// 搬过去的是**旧内容**；但**下一轮**会把新内容同步过去 —— 不丢数据。
+    ///
+    /// ### 这是什么
+    ///
+    /// 搬移在目标端改名，源端只读不动，所以源端复核只做到**元数据级**
+    /// （长度 + 修改时间 + 文件身份）。同长度、同修改时间的内容改动
+    /// （只有完整摘要能发现的那种）拦不住 —— 这是本特性刻意接受的取舍。
+    ///
+    /// 本测试是那个取舍的兜底证明：拦不住不等于丢数据 ——
+    /// 基线记的仍然是「目标端持有扫描时那份」（所以不会误判成已同步），
+    /// 下一轮三方判定看到「源端变了、目标端没变」就把新内容同步过去。
+    /// </summary>
+    [Fact]
+    public async Task 源端在扫描后被改_这一轮搬的是旧内容_下一轮自动同步新内容()
+    {
+        WriteFile(_rootA, "old.txt", "内容不变");
+        await RunAsync();
+
+        Assert.True(FileExistsB("old.txt"), "首轮必须把文件同步到 B。");
+
+        // 改名 → 下一轮会识别成改名（计划里是一条搬移项）。
+        File.Move(PathA("old.txt"), PathA("new.txt"));
+
+        // 只出计划，不执行（相当于用户还没点「执行」）。
+        var preview = await new SyncEngine(_workspace.BuildEngineOptions(previewOnly: true, runStartupSequence: false))
+            .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.Equal(1, preview.Plan.MoveCount);
+
+        // ★ 现场动作：源端被**就地**改了 —— 长度一样（都是 12 字节）、修改时间还原成扫描那一刻。
+        //    这是最刁钻的一种改动：只有完整摘要能发现它，而源端现在只查元数据。
+        var sourcePath = PathA("new.txt");
+        File.WriteAllText(sourcePath, "内容已改");
+        File.SetLastWriteTimeUtc(sourcePath, new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+
+        // 执行刚才那份计划（「用户批了预览之后、执行之前文件变了」）。
+        var execution = await new Executor(new ExecutionOptions()).ExecuteAsync(
+            _task, preview.PlanPath, _workspace.Journal, _workspace.BaseStore, CancellationToken.None);
+
+        Assert.Equal(1, execution.SucceededCount);
+        Assert.False(FileExistsB("old.txt"));
+        Assert.True(FileExistsB("new.txt"));
+
+        // 这一轮搬过去的是**旧内容**（目标端搬的是它自己那份旧文件）。
+        Assert.Equal("内容不变", File.ReadAllText(PathB("new.txt")));
+
+        // ★ 下一轮：源端的新内容必须自动同步过去（自愈，不丢数据）。
+        await RunAsync();
+
+        Assert.Equal("内容已改", File.ReadAllText(PathB("new.txt")));
     }
 
     // ---------------------------------------------------------------- 辅助
