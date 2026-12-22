@@ -1,4 +1,5 @@
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 using FileSync.Abstractions.Paths;
 using FileSync.Platform.Windows.Endpoints;
@@ -91,6 +92,7 @@ public static class TaskValidation
         // 回收区保留策略：同样要挡住手改 tasks.json 造出的非法形状。
         ValidateRecyclePolicy(definition.RecycleCleanupA, "A");
         ValidateRecyclePolicy(definition.RecycleCleanupB, "B");
+        ValidateStateDirectoryPolicy(definition.StateDirectory);
 
         var rootA = NormalizeRoot(definition.RootA, "A", resolver);
         var rootB = NormalizeRoot(definition.RootB, "B", resolver);
@@ -147,6 +149,40 @@ public static class TaskValidation
             throw new TaskConfigurationException(
                 $"{side} 侧回收区单轮清理条数必须 ≥ 1（当前 {policy.MaxEntriesPerRun}）；"
                 + "0 会让回收区永远不清理，不接受。");
+        }
+    }
+
+    /// <summary>
+    /// 校验任务状态目录的瘦身策略（待办 #32）。
+    ///
+    /// 三条：总量上限 ≥ 0（0 = 不限）；年龄门槛 ≥ 0（0 = 不按年龄跳过）；
+    /// 单轮文件数 ≥ 1（0 会让清理一轮都不做 —— 那是「静默不清理」，不许）。
+    /// </summary>
+    private static void ValidateStateDirectoryPolicy(StateDirectoryPolicy? policy)
+    {
+        if (policy is null)
+        {
+            return;
+        }
+
+        if (policy.MaxTotalBytes < 0)
+        {
+            throw new TaskConfigurationException(
+                $"状态目录总量上限不能为负（当前 {policy.MaxTotalBytes}）；0 表示不限。");
+        }
+
+        if (policy.MinimumAgeMinutes < 0)
+        {
+            throw new TaskConfigurationException(
+                $"状态目录「不在用中」年龄门槛不能为负（当前 {policy.MinimumAgeMinutes} 分钟）；"
+                + "0 表示不按年龄跳过。");
+        }
+
+        if (policy.MaxFilesPerPass < 1)
+        {
+            throw new TaskConfigurationException(
+                $"状态目录单轮清理文件数必须 ≥ 1（当前 {policy.MaxFilesPerPass}）；"
+                + "0 会让状态目录永远不瘦身，不接受。");
         }
     }
 

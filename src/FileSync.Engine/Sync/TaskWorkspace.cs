@@ -1,5 +1,6 @@
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Engine.Model;
 using FileSync.Engine.Plan;
 using FileSync.Engine.Reconcile;
@@ -33,7 +34,8 @@ public sealed class TaskWorkspace : IDisposable
         JournalStateStore journal,
         SnapshotStore snapshots,
         RecycleCleanupPolicy recycleCleanupA,
-        RecycleCleanupPolicy recycleCleanupB)
+        RecycleCleanupPolicy recycleCleanupB,
+        StateDirectoryPolicy stateDirectory)
     {
         Layout = layout;
         BaseStore = baseStore;
@@ -41,6 +43,7 @@ public sealed class TaskWorkspace : IDisposable
         _snapshots = snapshots;
         RecycleCleanupA = recycleCleanupA;
         RecycleCleanupB = recycleCleanupB;
+        StateDirectory = stateDirectory;
     }
 
     /// <summary>A 侧回收区保留策略（来自任务定义，逐侧各一份）。</summary>
@@ -48,6 +51,14 @@ public sealed class TaskWorkspace : IDisposable
 
     /// <summary>B 侧回收区保留策略（来自任务定义，逐侧各一份）。</summary>
     public RecycleCleanupPolicy RecycleCleanupB { get; }
+
+    /// <summary>
+    /// 任务状态目录瘦身策略（来自任务定义）。
+    ///
+    /// 任务级一份：状态目录是每任务一个（<c>&lt;数据根&gt;/tasks/&lt;task-id&gt;</c>），
+    /// 不逐侧。
+    /// </summary>
+    public StateDirectoryPolicy StateDirectory { get; }
 
     /// <summary>任务数据布局（数据根、扫描目录、计划目录等）。</summary>
     public StateLayout Layout { get; }
@@ -104,7 +115,7 @@ public sealed class TaskWorkspace : IDisposable
         var journal = new JournalStateStore(Path.Combine(layout.JournalDirectory, "state.log"), snapshots);
         var baseStore = new BaseStore(Path.Combine(layout.SnapshotDirectory, "base.idx"), comparison);
 
-        return new TaskWorkspace(layout, baseStore, journal, snapshots, task.RecycleCleanupA, task.RecycleCleanupB)
+        return new TaskWorkspace(layout, baseStore, journal, snapshots, task.RecycleCleanupA, task.RecycleCleanupB, task.StateDirectory)
         {
             Comparison = comparison,
         };
@@ -180,7 +191,11 @@ public sealed class TaskWorkspace : IDisposable
             // 任务状态目录瘦身（待办 #31）：每轮开头删掉上一轮遗留的扫描索引，
             // 并在总量超上限（默认 4 GB）时按最旧继续清理自己生成的产物。
             // 数据根就是本任务的数据目录 —— 清理只认本工具自己的命名，不碰别的。
-            StatePrune = new StatePruneOptions { DataRoot = Layout.DataRoot },
+            //
+            // 三个阀（总量上限 / 年龄门槛 / 单轮文件数）**来自任务定义**（待办 #32）：
+            // 调用方注入的选项不覆盖它们，否则「status 显示的阈值」与
+            // 「引擎实际用的阈值」会分家。
+            StatePrune = StatePruneOptions.FromPolicy(Layout.DataRoot, StateDirectory),
         };
     }
 

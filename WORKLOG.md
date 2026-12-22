@@ -34,7 +34,16 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-23，§137 AOT 对照实验 + CI 门禁）**：Build 12 项目 0 错误 0 警告；
+- **最新本地门禁（2026-12-23，§138 状态目录三阀可配）**：Build 12 项目 0 错误 0 警告；
+  Test **1895 项 = 1863 通过 / 32 SMB 跳过 / 0 失败**（并行全量；首轮并行有 6 个红 = 2 个 UI 下标问题（已修）
+  + 4 个 §123.3 既有偶发抖，重跑全绿）；`dotnet format` 干净。
+  ★ **任务状态目录三个阀改成可配（§138，待办 #32）**：总量上限 4 GB / 年龄门槛 10 分钟 / 单轮 200 个文件
+  从代码常量变成**每任务一份配置**（`StateDirectoryPolicy`）：CLI 三个选项
+  （`--state-dir-max-mb` / `--state-dir-min-age-minutes` / `--state-dir-max-files`）+
+  UI 三个字段（放字段列表最后，不挪别人下标）+ `status` 可见（新增 `stateDirectory` 段：
+  当前占用 / 上限 / 门槛 / 单轮上限）。**安全纪律一点没放宽**（只删自己生成的、只删不在用中的、删了写审计）。
+  新增测试 19 项（`StateDirectoryPolicyTests`）。
+- **上一轮本地门禁（2026-12-23，§137 AOT 对照实验 + CI 门禁）**：Build 12 项目 0 错误 0 警告；
   Test **1876 项 = 1844 通过 / 32 SMB 跳过 / 0 失败**（串行全量；并行跑时 IPC/监控用例偶发抖，
   红的每次都不一样，是 §123.3 那个既有现象，不是本轮回归）；`dotnet format` 干净。
   ★ **AOT vs 自包含对照实验已落（§137，待办 #23）**：整包 zip **38.51 MB → 6.79 MB（小 5.67×）**、
@@ -179,6 +188,13 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**任务状态目录三阀已可配（§138，2026-12-23）**：待办 #32 收口。
+`StateDirectoryPolicy`（Abstractions，可落盘）+ `StatePruneOptions.FromPolicy`（唯一映射点）+
+`SyncTask.StateDirectory` → `TaskWorkspace` → 引擎；
+CLI 三个选项（`--state-dir-max-mb` / `--state-dir-min-age-minutes` / `--state-dir-max-files`）、
+UI 三个字段（**放字段列表最后**，不挪别人下标）、`status` 新增 `stateDirectory` 段（占用 + 上限 + 门槛）。
+安全纪律没放宽；新增测试 19 项。**下一步**：待办 #24（CLI 四项缺口）→ 待办 #42 阶段 2（目录级 Move）。
 
 **AOT 对照实验 + AOT 持续门禁已落地（§137，2026-12-23）**：待办 #23 收口。
 报告 `docs/experiments/30-AOT与自包含对照实验.md`（AOT 整包 6.79 MB vs 自包含 38.51 MB，
@@ -5698,3 +5714,105 @@ r5 那一轮：用户改名 + 断电打断 → journal 里留下一个**未完�
 本轮自建的 `work-aot-cmp/` 与 `work-aot-exp/`（共约 940 MB：AOT/自包含发布目录、探针、逐次测量数据、两个 zip）
 **已在报告落库后删除**。仓库根其余 `work-*`（`work-flk` / `work-pe` / `work-t3` / `work-verify` /
 `work-verify-move` / `work-wake-minimax`）**不是本轮建的，没动**。
+
+## 138. 任务状态目录的三个阀改成可配（待办 #32，2026-12-23）
+
+### 138.1 背景
+
+§107 落了任务状态目录瘦身（只删自己生成的 `scan-<hex>.idx` / `plan-<hex>.plan` / `run-*.tmp`，
+只删「不在用中」的，删了写审计），但三个阀全是**代码常量**：
+
+| 阀 | 原值 | 位置 |
+|---|---:|---|
+| 状态目录总量上限 | 4 GB | `StateArtifactPruner.StatePruneOptions.DefaultMaxTotalBytes` |
+| 「不在用中」年龄门槛 | 10 分钟 | `StateArtifactPruner.StatePruneOptions.MinimumAge` |
+| 单次清理文件数上限 | 200 | `StateArtifactPruner.StatePruneOptions.MaxFilesPerPass` |
+
+用户改不了，CLI / UI 没有入口，`status --json` 也看不到状态目录**现在占多少 / 上限是多少**。
+待办 #32 要求按 §104 的做法做成可配（配置持久化 + CLI 选项 + UI 字段 + status 可见），
+**且不得放宽安全纪律**。
+
+### 138.2 做法：配置类型与运行时选项分层，映射只此一处
+
+```
+src/FileSync.Abstractions/State/StateDirectoryPolicy.cs   ← 用户可见、可落盘的配置（新增）
+        │  MaxTotalBytes / MinimumAgeMinutes / MaxFilesPerPass
+        │  默认：4 GB / 10 分钟 / 200 个（常量直接被旧常量引用，值没变）
+        ▼
+src/FileSync.Storage/Cleanup/StateArtifactPruner.cs
+        StatePruneOptions.FromPolicy(dataRoot, policy)     ← 唯一的映射点（新增）
+        ▼
+src/FileSync.Engine/Sync/TaskWorkspace.cs
+        BuildEngineOptions(): StatePrune = StatePruneOptions.FromPolicy(Layout.DataRoot, StateDirectory)
+```
+
+**为什么分两层**：配置类型住在 Abstractions（用户看得见、能落盘、能跨进程传），
+运行时选项住在 Storage（引擎内部，还带 `Clock` 这类测试注入）。
+如果不分层，两边各写一份阈值就会**分叉** —— 用户在 UI 上看的是 4 GB、引擎按 10 GB 跑，
+这种 bug 要等到磁盘满了才暴露。测试 `默认策略是4GB_10分钟_200个文件` 与
+`引擎侧的默认值跟配置侧一致_不出现两套口径` 专门盯这条。
+
+**落盘链路**：`TaskDefinition.StateDirectory`（nullable = 未配置）
+→ `tasks.json` → `TaskLoader` 装进 `SyncTask.StateDirectory` → `TaskWorkspace` → 引擎。
+
+### 138.3 三个入口
+
+**① CLI**（`task add`，值选项，单位见括号）：
+
+```
+--state-dir-max-mb <MB>            状态目录总量上限（0 = 不限）
+--state-dir-min-age-minutes <分钟> 「不在用中」年龄门槛（0 = 不按年龄跳过）
+--state-dir-max-files <个>         单次清理文件数上限（≥ 1）
+```
+
+- 三项都没给 → **未配置**（`configured: false`），引擎用默认值；
+- 给任意一项 → 其余用默认值补齐；
+- 非法值（负数 / 非数字 / 文件数 0）→ **用法错误，退出码 2**，不静默忽略（与 §104 的回收区选项同口径）。
+
+**② UI**（配置页新增三个文本字段，**放在字段列表最后**）：状态目录上限（MB）／年龄门槛（分钟）／单轮文件数。
+留空 = 未配置；非法输入在 `TryBuildConfig` 阶段就挡住并说清原因（与回收区三项同套路）。
+
+**③ status**（新增 `stateDirectory` 段，**只加不改**既有字段）：
+
+```json
+"stateDirectory": {
+  "configured": true,
+  "totalBytes": 123456,        // 当前占用（null = 统计不出来，不是 0）
+  "fileCount": 7,
+  "maxTotalBytes": 536870912,
+  "minimumAgeMinutes": 20,
+  "maxFilesPerPass": 33
+}
+```
+
+文本多一行：`状态目录：1.20 MB / 7 个文件（上限 512.00 MB；年龄门槛 20 分钟，单轮最多删 33 个文件）`。
+
+### 138.4 安全纪律：**一点没放宽**
+
+- 只删自己生成的命名（`StateArtifactPruner` 的识别逻辑一行没改）；
+- 只删「不在用中」的（年龄门槛仍在判定里，默认值也没变）；
+- 删了写审计（journal 记录照旧）；
+- 上限调大只是「允许留更多」，**不会删得更多**；上限调小到当前占用以下时，清理器按最旧优先删自己的产物，
+  删不动的东西（不是自己生成的）照样不动。
+
+### 138.5 坑
+
+1. **UI 字段列表的下标是契约**。新字段最初插在回收区三项之后，结果 `autoSync` 的下标从 20 挪到 23，
+   `UiConfigViewTests` 直接红。已改成**新字段一律放最后**，前面的下标不动。
+   （字段总数断言 `24 + 2` 改成 `27 + 2`，这是**新增字段**导致的正常更新，不是放宽断言。）
+2. **`status` 现在会递归枚举状态目录**算总量。产物是每轮几份，代价可忽略；
+   将来状态目录堆到十万级文件时 `status` 会变慢（届时可加缓存）。
+3. **「统计不出来」≠「0」**。目录读不到（权限 / 并发删）时 `totalBytes` 给 `null` 而不是 `0` ——
+   「没数出来」和「目录是空的」处置完全不同。
+4. `TaskConfig`（IPC 契约）加了 `StateDirectory` 字段，属于**加字段**；
+   `TaskConfigService.SameConfig` 里也补了比较，否则 UI 改完策略会被判成「没变」而不落盘。
+
+### 138.6 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（并行）：**1895 项 = 1863 通过 / 32 跳过 / 0 失败**
+  （首轮并行跑有 6 个红：2 个是上面那条下标问题（已修），另 4 个是 §123.3 那个既有偶发抖
+  —— IPC / 监控 / 内存采样的时间敏感用例，单跑全过，重跑全量即绿。）
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 新增测试 `tests/FileSync.Tests/StateDirectoryPolicyTests.cs`（**19 项**）：默认值 / CLI 三项 / 只给一项补齐 /
+  非法值退出码 2 / 落盘 / 配置校验 / 引擎接线 / status JSON 与文本 / UI 四条。

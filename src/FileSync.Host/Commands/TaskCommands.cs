@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 using FileSync.Platform.Windows.Credentials;
 using FileSync.Platform.Windows.Endpoints;
@@ -24,6 +25,7 @@ public static class TaskCommands
             "recycle-max-mb-a", "recycle-max-mb-b",
             "recycle-days-a", "recycle-days-b",
             "recycle-max-entries-a", "recycle-max-entries-b",
+            "state-dir-max-mb", "state-dir-min-age-minutes", "state-dir-max-files",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
             "auto-sync-interval",
         ],
@@ -308,6 +310,13 @@ public static class TaskCommands
             return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, recycleErrorB!);
         }
 
+        // 状态目录瘦身策略（待办 #32）：三个阀都可以不给，不给的那一项用默认值。
+        // 全都不给 → 整个字段留 null（落盘也是 null），「未配置」与「显式配成默认值」能区分开。
+        if (!TryParseStateDirectoryPolicy(parsed, out var stateDirectory, out var stateDirectoryError))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, stateDirectoryError!);
+        }
+
         var definition = new TaskDefinition
         {
             TaskId = taskId,
@@ -322,6 +331,7 @@ public static class TaskCommands
             DeleteModeB = deleteModeB,
             RecycleCleanupA = recycleA,
             RecycleCleanupB = recycleB,
+            StateDirectory = stateDirectory,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
@@ -381,6 +391,7 @@ public static class TaskCommands
                 ["b"] = definition.StateRootB,
             },
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
+            ["stateDirectory"] = StateDirectoryPolicyJson(definition.StateDirectory),
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
             ["credentialA"] = definition.CredentialTargetA,
@@ -412,6 +423,18 @@ public static class TaskCommands
         lines.Add(definition.AuditIntervalText is { } configuredInterval
             ? $"  周期对账：每 {configuredInterval} 一次 / 最多 {EffectiveAuditMaxRuns(definition)} 轮一次"
             : "  周期对账：未启用（可用 --audit-interval 开启）");
+
+        // 状态目录瘦身策略（待办 #32）：写进去就说清楚，用户不用再去 status 里猜。
+        var stateDirectoryEffective = definition.StateDirectory ?? new StateDirectoryPolicy();
+        lines.Add(definition.StateDirectory is null
+            ? "  状态目录瘦身：默认（总量上限 4096 MB / 年龄门槛 10 分钟 / 单轮 200 个文件）"
+            : "  状态目录瘦身：总量上限 "
+                + FormatMegabytes(stateDirectoryEffective.MaxTotalBytes)
+                + " / 年龄门槛 "
+                + stateDirectoryEffective.MinimumAgeMinutes.ToString(CultureInfo.InvariantCulture)
+                + " 分钟 / 单轮 "
+                + stateDirectoryEffective.MaxFilesPerPass.ToString(CultureInfo.InvariantCulture)
+                + " 个文件");
 
         // 自动同步：**把默认开这件事说出来**。
         // 用户没给任何开关时它也是开的 —— 不说一声的话，
@@ -522,6 +545,9 @@ public static class TaskCommands
                     ["a"] = RecyclePolicyJson(task.RecycleCleanupA),
                     ["b"] = RecyclePolicyJson(task.RecycleCleanupB),
                 },
+
+                // 状态目录瘦身策略（待办 #32）：null = 未配置（用默认 4 GB / 10 分钟 / 200 个文件）。
+                ["stateDirectory"] = StateDirectoryPolicyJson(task.StateDirectory),
                 ["auditInterval"] = task.AuditIntervalText,
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
                 ["credentialA"] = task.CredentialTargetA,
@@ -705,6 +731,119 @@ public static class TaskCommands
             ["retentionDays"] = effective.RetentionDays,
             ["maxEntriesPerRun"] = effective.MaxEntriesPerRun,
         };
+    }
+
+    /// <summary>
+    /// 字节 → 「MB」文本（向上取整，不让已配的上限因为显示而变小）。
+    /// </summary>
+    private static string FormatMegabytes(long bytes)
+    {
+        const long oneMb = 1024 * 1024;
+
+        if (bytes <= 0)
+        {
+            return "不限";
+        }
+
+        return ((bytes + oneMb - 1) / oneMb).ToString(CultureInfo.InvariantCulture) + " MB";
+    }
+
+    /// <summary>
+    /// 任务状态目录瘦身策略 → JSON（待办 #32）。
+    ///
+    /// null（未配置）时回填**生效值**（默认 4 GB / 10 分钟 / 200 个文件），
+    /// 但用 <c>configured: false</c> 标出来 —— 用户要能看出「这是默认值，不是我配的」。
+    /// </summary>
+    private static JsonObject StateDirectoryPolicyJson(StateDirectoryPolicy? policy)
+    {
+        var effective = policy ?? new StateDirectoryPolicy();
+
+        return new JsonObject
+        {
+            ["configured"] = policy is not null,
+            ["maxTotalBytes"] = effective.MaxTotalBytes,
+            ["minimumAgeMinutes"] = effective.MinimumAgeMinutes,
+            ["maxFilesPerPass"] = effective.MaxFilesPerPass,
+        };
+    }
+
+    /// <summary>
+    /// 解析任务状态目录瘦身策略（<c>--state-dir-max-mb</c> /
+    /// <c>--state-dir-min-age-minutes</c> / <c>--state-dir-max-files</c>）。
+    ///
+    /// 三项都没给 → 输出 null（表示「未配置」，用默认值）；
+    /// 给了任意一项 → 其余用默认值补齐。
+    /// 字节上限在 CLI 上用 **MB 整数**（UI 同）：用户看的是 MB，落盘的是字节；0 表示不限。
+    /// </summary>
+    private static bool TryParseStateDirectoryPolicy(
+        CliParseResult parsed,
+        out StateDirectoryPolicy? policy,
+        out string? error)
+    {
+        var defaults = new StateDirectoryPolicy();
+        policy = null;
+        error = null;
+
+        var maxMbText = parsed.Value("state-dir-max-mb");
+        var ageText = parsed.Value("state-dir-min-age-minutes");
+        var filesText = parsed.Value("state-dir-max-files");
+
+        if (maxMbText is null && ageText is null && filesText is null)
+        {
+            return true;
+        }
+
+        var maxBytes = defaults.MaxTotalBytes;
+        var age = defaults.MinimumAgeMinutes;
+        var files = defaults.MaxFilesPerPass;
+
+        if (maxMbText is not null)
+        {
+            if (!long.TryParse(maxMbText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mb) || mb < 0)
+            {
+                error = $"--state-dir-max-mb 必须是 ≥ 0 的整数（单位 MB；0 表示不限）。当前值：「{maxMbText}」。";
+                return false;
+            }
+
+            if (mb > long.MaxValue / (1024 * 1024))
+            {
+                error = $"--state-dir-max-mb 太大（{mb} MB）—— 换算成字节会溢出。";
+                return false;
+            }
+
+            maxBytes = mb * 1024 * 1024;
+        }
+
+        if (ageText is not null)
+        {
+            if (!int.TryParse(ageText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedAge) || parsedAge < 0)
+            {
+                error = $"--state-dir-min-age-minutes 必须是 ≥ 0 的整数（0 表示不按年龄跳过）。当前值：「{ageText}」。";
+                return false;
+            }
+
+            age = parsedAge;
+        }
+
+        if (filesText is not null)
+        {
+            if (!int.TryParse(filesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedFiles) || parsedFiles < 1)
+            {
+                error = $"--state-dir-max-files 必须是 ≥ 1 的整数（0 会让状态目录永远不瘦身，不接受）。当前值：「{filesText}」。";
+                return false;
+            }
+
+            files = parsedFiles;
+        }
+
+        policy = new StateDirectoryPolicy
+        {
+            MaxTotalBytes = maxBytes,
+            MinimumAgeMinutes = age,
+            MaxFilesPerPass = files,
+        };
+
+        return true;
     }
 
     private static JsonObject DeleteModeJson(TaskDefinition definition) => new()

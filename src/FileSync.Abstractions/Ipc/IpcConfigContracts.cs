@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using FileSync.Abstractions.Endpoints;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Abstractions.Ipc;
@@ -57,6 +58,13 @@ public sealed record TaskConfig
 
     /// <summary>B 侧回收区保留策略；语义同 <see cref="RecycleCleanupA"/>。</summary>
     public RecycleCleanupPolicy? RecycleCleanupB { get; init; }
+
+    /// <summary>
+    /// 任务状态目录瘦身策略（总量上限 / 年龄门槛 / 单轮文件数）。
+    ///
+    /// 空 = 用默认值（4 GB / 10 分钟 / 200 个文件）。任务级一份（不逐侧）。
+    /// </summary>
+    public StateDirectoryPolicy? StateDirectory { get; init; }
 
     /// <summary>传输并发上限。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;

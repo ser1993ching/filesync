@@ -27,7 +27,7 @@ public enum StateArtifactKind
 public sealed record StatePruneOptions
 {
     /// <summary>默认总量上限：4 GB。</summary>
-    public const long DefaultMaxTotalBytes = 4L * 1024 * 1024 * 1024;
+    public const long DefaultMaxTotalBytes = StateDirectoryPolicy.DefaultMaxTotalBytes;
 
     /// <summary>任务状态目录（数据根）。</summary>
     public required string DataRoot { get; init; }
@@ -39,7 +39,7 @@ public sealed record StatePruneOptions
     public long MaxTotalBytes { get; init; } = DefaultMaxTotalBytes;
 
     /// <summary>单次清理最多删多少个文件（同时限制审计记录条数，防止 journal 被撑爆）。</summary>
-    public int MaxFilesPerPass { get; init; } = 200;
+    public int MaxFilesPerPass { get; init; } = StateDirectoryPolicy.DefaultMaxFilesPerPass;
 
     /// <summary>
     /// 「不在使用中」的判定门槛：最后修改时间落在门槛内的文件一律**视为在用，不删**。
@@ -49,10 +49,33 @@ public sealed record StatePruneOptions
     /// 预览轮次又**不拿租约**（只读、不写），所以确实存在「清理器与预览读同一份索引」的窗口。
     /// 门槛把「刚刚写出来的东西」挡在清理之外，代价只是多留几分钟的旧产物。
     /// </summary>
-    public TimeSpan MinimumAge { get; init; } = TimeSpan.FromMinutes(10);
+    public TimeSpan MinimumAge { get; init; } = TimeSpan.FromMinutes(StateDirectoryPolicy.DefaultMinimumAgeMinutes);
 
     /// <summary>时钟注入（测试用；默认 UTC now）。</summary>
     public Func<DateTimeOffset>? Clock { get; init; }
+
+    /// <summary>
+    /// 由用户配置（<see cref="StateDirectoryPolicy"/>）装配运行时选项。
+    ///
+    /// 为什么要有这一层：配置类型住在 Abstractions（用户可见、可落盘），
+    /// 运行时选项住在 Storage（引擎内部）。**映射只此一处**，
+    /// 免得「UI 显示的阈值」与「引擎实际用的阈值」分叉。
+    /// </summary>
+    /// <param name="dataRoot">任务状态目录（数据根）。</param>
+    /// <param name="policy">用户配置。</param>
+    public static StatePruneOptions FromPolicy(string dataRoot, StateDirectoryPolicy policy)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(dataRoot);
+        ArgumentNullException.ThrowIfNull(policy);
+
+        return new StatePruneOptions
+        {
+            DataRoot = dataRoot,
+            MaxTotalBytes = policy.MaxTotalBytes,
+            MaxFilesPerPass = policy.MaxFilesPerPass,
+            MinimumAge = TimeSpan.FromMinutes(policy.MinimumAgeMinutes),
+        };
+    }
 }
 
 /// <summary>一个被清理掉的产物（审计明细）。</summary>

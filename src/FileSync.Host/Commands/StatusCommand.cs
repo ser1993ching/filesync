@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Engine.State;
 
 namespace FileSync.Host.Commands;
@@ -68,6 +69,13 @@ public static class StatusCommand
         var journalPath = Path.Combine(stateRoot, "journal", "state.log");
         var journalBytes = File.Exists(journalPath) ? new FileInfo(journalPath).Length : 0;
 
+        // 状态目录总量（待办 #32）：用户要能看见「占了多少 / 上限是多少」。
+        // null = 统计不出来（目录读不到）；0 = 目录还不存在或确实是空的。
+        var stateDirectoryUsage = MeasureStateDirectory(stateRoot);
+
+        // 生效策略：未配置 = 默认值（4 GB / 10 分钟 / 200 个文件）。
+        var stateDirectoryPolicy = definition.StateDirectory ?? new StateDirectoryPolicy();
+
         // 生效落点（待办 #29 第 3 条）：stateRoots 显示的是**配置值**（null = 用默认落点），
         // effectiveStateRoots 显示**实际生效**的路径（默认 = <root>\.filesync-trash）。
         //
@@ -130,6 +138,18 @@ public static class StatusCommand
             ["baseEntryCount"] = baseEntryCount,
             ["planFileCount"] = planFileCount,
             ["failureLedgerEntryCount"] = failureCount,
+
+            // 状态目录瘦身策略与当前占用（待办 #32）：只加新字段，不改旧字段。
+            // totalBytes 为 null = 统计不出来（目录读不到），不是 0。
+            ["stateDirectory"] = new JsonObject
+            {
+                ["configured"] = definition.StateDirectory is not null,
+                ["totalBytes"] = stateDirectoryUsage?.TotalBytes,
+                ["fileCount"] = stateDirectoryUsage?.FileCount,
+                ["maxTotalBytes"] = stateDirectoryPolicy.MaxTotalBytes,
+                ["minimumAgeMinutes"] = stateDirectoryPolicy.MinimumAgeMinutes,
+                ["maxFilesPerPass"] = stateDirectoryPolicy.MaxFilesPerPass,
+            },
             // journalBytes 是既有稳定字段（默认那份），**保留不改**：破坏既有 --json 字段等于破坏契约。
             // journals 是 Card J 新增的三份字节，default 与 journalBytes 恒相等。
             ["journalBytes"] = journalBytes,
@@ -196,9 +216,98 @@ public static class StatusCommand
                 $"  连续失败台账：{failureCount} 条",
                 $"  journal：{journalBytes / 1024d:0.0} KB（只增不减；可用 journal --compact 压缩）",
                 .. DescribeJournalLines(definition, journalBytesA, journalBytesB),
+                .. DescribeStateDirectoryLines(stateDirectoryUsage, stateDirectoryPolicy),
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
                 .. DescribeAutoSyncLines(definition),
             ]);
+    }
+
+    /// <summary>
+    /// 状态目录的当前占用（总量字节 + 文件数）。
+    ///
+    /// ★ **null = 统计不出来**，不是 0：目录读不到（权限、并发删、路径坏了）时返回 null，
+    /// 让用户知道「没数出来」而不是「目录是空的」—— 这两件事的处置完全不同。
+    /// 目录**不存在**才算 0（任务还没跑过，状态目录还没建）。
+    ///
+    /// 只读、尽量宽容：单个文件读不到就跳过，不让 status 崩掉
+    /// （status 的契约是「端点挂了、目录坏了也能用」）。
+    /// </summary>
+    private static (long TotalBytes, int FileCount)? MeasureStateDirectory(string stateRoot)
+    {
+        try
+        {
+            if (!Directory.Exists(stateRoot))
+            {
+                return (0L, 0);
+            }
+
+            long total = 0;
+            var count = 0;
+
+            foreach (var file in Directory.EnumerateFiles(stateRoot, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    total += new FileInfo(file).Length;
+                    count++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // 单个文件读不到就跳过（并发删除 / 权限）；不影响其余统计。
+                }
+            }
+
+            return (total, count);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 状态目录的文本展示（待办 #32）。
+    ///
+    /// 说清三件事：**现在占多少**、**上限多少**、**清理时删多旧 / 一轮删几个**。
+    /// </summary>
+    private static List<string> DescribeStateDirectoryLines(
+        (long TotalBytes, int FileCount)? usage,
+        StateDirectoryPolicy policy)
+    {
+        var usageText = usage is { } measured
+            ? $"{FormatBytes(measured.TotalBytes)} / {measured.FileCount} 个文件"
+            : "统计不出来（目录读不到）";
+
+        var limitText = policy.MaxTotalBytes > 0
+            ? FormatBytes(policy.MaxTotalBytes)
+            : "不限";
+
+        return
+        [
+            $"  状态目录：{usageText}（上限 {limitText}；"
+                + $"年龄门槛 {policy.MinimumAgeMinutes} 分钟，单轮最多删 {policy.MaxFilesPerPass} 个文件）",
+        ];
+    }
+
+    /// <summary>字节 → 人话（MB / GB）。</summary>
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024)
+        {
+            return $"{bytes / (1024d * 1024 * 1024):0.00} GB";
+        }
+
+        if (bytes >= 1024L * 1024)
+        {
+            return $"{bytes / (1024d * 1024):0.00} MB";
+        }
+
+        if (bytes >= 1024)
+        {
+            return $"{bytes / 1024d:0.00} KB";
+        }
+
+        return $"{bytes} B";
     }
 
     /// <summary>

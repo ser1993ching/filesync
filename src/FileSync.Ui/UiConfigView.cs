@@ -2,6 +2,7 @@ using System.Globalization;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Ui;
@@ -70,6 +71,12 @@ public sealed class UiConfigView
     private string _recycleMaxMbB = string.Empty;
     private string _recycleDaysB = string.Empty;
     private string _recycleEntriesB = string.Empty;
+
+    // 任务状态目录瘦身策略（待办 #32）：总量上限 MB / 年龄门槛（分钟）/ 单轮文件数。
+    // 三项都留空 = 未配置（用默认值）；改任何一项 = 整份策略显式化。
+    private string _stateDirMaxMb = string.Empty;
+    private string _stateDirMinAge = string.Empty;
+    private string _stateDirMaxFiles = string.Empty;
 
     private string? _editKey;
     private bool _addingRule;
@@ -402,6 +409,18 @@ public sealed class UiConfigView
                 _editKey = field.Key;
                 return _recycleEntriesB;
 
+            case "stateDirMaxMb":
+                _editKey = field.Key;
+                return _stateDirMaxMb;
+
+            case "stateDirMinAge":
+                _editKey = field.Key;
+                return _stateDirMinAge;
+
+            case "stateDirMaxFiles":
+                _editKey = field.Key;
+                return _stateDirMaxFiles;
+
             case "auditInterval":
                 _editKey = field.Key;
                 return _draft.AuditIntervalText ?? string.Empty;
@@ -515,6 +534,18 @@ public sealed class UiConfigView
 
             case "recycleEntriesB":
                 _recycleEntriesB = text;
+                break;
+
+            case "stateDirMaxMb":
+                _stateDirMaxMb = text;
+                break;
+
+            case "stateDirMinAge":
+                _stateDirMinAge = text;
+                break;
+
+            case "stateDirMaxFiles":
+                _stateDirMaxFiles = text;
                 break;
 
             case "auditInterval":
@@ -687,6 +718,18 @@ public sealed class UiConfigView
             return false;
         }
 
+        // 状态目录瘦身策略（待办 #32）：三项都空 = 未配置（用默认）；改一项 = 整份显式化。
+        if (!TryBuildStateDirectoryPolicy(
+                _stateDirMaxMb,
+                _stateDirMinAge,
+                _stateDirMaxFiles,
+                out var stateDirectory,
+                out var stateDirectoryError))
+        {
+            error = stateDirectoryError;
+            return false;
+        }
+
         config = _draft with
         {
             TaskId = (_draft.TaskId ?? string.Empty).Trim(),
@@ -702,6 +745,7 @@ public sealed class UiConfigView
             CredentialTargetB = NullIfBlank(_draft.CredentialTargetB),
             RecycleCleanupA = recycleA,
             RecycleCleanupB = recycleB,
+            StateDirectory = stateDirectory,
             Exclude = [.. _excludes],
         };
 
@@ -789,6 +833,87 @@ public sealed class UiConfigView
         return true;
     }
 
+    /// <summary>
+    /// 把三个输入框拼成状态目录瘦身策略（待办 #32）。
+    ///
+    /// 三项都空 → 输出 null（未配置，引擎用默认 4 GB / 10 分钟 / 200 个）；
+    /// 只填一项 → 其余用默认值补齐。
+    ///
+    /// ⚠ 上限以 MB 编辑：**0 表示不限**（不是 0 字节上限）。
+    /// </summary>
+    private static bool TryBuildStateDirectoryPolicy(
+        string maxMbText,
+        string minAgeText,
+        string maxFilesText,
+        out StateDirectoryPolicy? policy,
+        out string? error)
+    {
+        policy = null;
+        error = null;
+
+        var defaults = new StateDirectoryPolicy();
+
+        if (string.IsNullOrWhiteSpace(maxMbText)
+            && string.IsNullOrWhiteSpace(minAgeText)
+            && string.IsNullOrWhiteSpace(maxFilesText))
+        {
+            return true;
+        }
+
+        const long oneMb = 1024 * 1024;
+        var maxBytes = defaults.MaxTotalBytes;
+        var minAge = defaults.MinimumAgeMinutes;
+        var maxFiles = defaults.MaxFilesPerPass;
+
+        if (!string.IsNullOrWhiteSpace(maxMbText))
+        {
+            if (!long.TryParse(maxMbText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var mb) || mb < 0)
+            {
+                error = $"状态目录总量上限必须是 ≥ 0 的整数（单位 MB；0 表示不限）。当前输入「{maxMbText.Trim()}」。";
+                return false;
+            }
+
+            if (mb > long.MaxValue / oneMb)
+            {
+                error = $"状态目录总量上限太大（{mb} MB）—— 换算成字节会溢出。";
+                return false;
+            }
+
+            maxBytes = mb * oneMb;
+        }
+
+        if (!string.IsNullOrWhiteSpace(minAgeText))
+        {
+            if (!int.TryParse(minAgeText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedAge) || parsedAge < 0)
+            {
+                error = $"状态目录年龄门槛必须是 ≥ 0 的整数（单位分钟；0 表示不用年龄门槛）。当前输入「{minAgeText.Trim()}」。";
+                return false;
+            }
+
+            minAge = parsedAge;
+        }
+
+        if (!string.IsNullOrWhiteSpace(maxFilesText))
+        {
+            if (!int.TryParse(maxFilesText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedFiles) || parsedFiles < 1)
+            {
+                error = $"状态目录单轮文件数必须是 ≥ 1 的整数。当前输入「{maxFilesText.Trim()}」。";
+                return false;
+            }
+
+            maxFiles = parsedFiles;
+        }
+
+        policy = new StateDirectoryPolicy
+        {
+            MaxTotalBytes = maxBytes,
+            MinimumAgeMinutes = minAge,
+            MaxFilesPerPass = maxFiles,
+        };
+
+        return true;
+    }
+
     private static string DisplayRecycleMb(string text) =>
         string.IsNullOrWhiteSpace(text) ? "（默认 2048）" : text.Trim();
 
@@ -797,6 +922,15 @@ public sealed class UiConfigView
 
     private static string DisplayRecycleEntries(string text) =>
         string.IsNullOrWhiteSpace(text) ? "（默认 1000）" : text.Trim();
+
+    private static string DisplayStateDirMb(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 4096）" : text.Trim();
+
+    private static string DisplayStateDirAge(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 10）" : text.Trim();
+
+    private static string DisplayStateDirFiles(string text) =>
+        string.IsNullOrWhiteSpace(text) ? "（默认 200）" : text.Trim();
 
     /// <summary>取字段的说明文字（给右下详情区显示）。</summary>
     /// <param name="field">字段。</param>
@@ -840,6 +974,9 @@ public sealed class UiConfigView
             "recycleMaxMbB" => "B 侧回收区字节上限（MB）；0 = 不限。留空 = 默认 2048 MB（2 GB）。",
             "recycleDaysB" => "B 侧回收区条目保留天数；0 = 不按时间清理。留空 = 默认 120 天。",
             "recycleEntriesB" => "B 侧回收区单轮最多清理几条（≥ 1）。留空 = 默认 1000。",
+            "stateDirMaxMb" => "任务状态目录总量上限（MB）；0 = 不限。留空 = 默认 4096 MB（4 GB）。",
+            "stateDirMinAge" => "状态目录里「不在用中」的年龄门槛（分钟）；不足这个时长的文件本轮跳过。留空 = 默认 10 分钟。",
+            "stateDirMaxFiles" => "状态目录单轮最多清理几个文件（≥ 1）。留空 = 默认 200。",
             "auditInterval" => "周期对账间隔（如 24h / 90m / 7d）；留空 = 不启用。",
             "auditMaxRuns" => "距上次审计最多允许跑多少轮；留空 = 默认 24。",
             "credentialA" => "A 侧凭据目标名（仅远端共享可设；只存目标名，不存密钥）。",
@@ -878,6 +1015,30 @@ public sealed class UiConfigView
 
         LoadRecycleTexts(ref _recycleMaxMbA, ref _recycleDaysA, ref _recycleEntriesA, config.RecycleCleanupA);
         LoadRecycleTexts(ref _recycleMaxMbB, ref _recycleDaysB, ref _recycleEntriesB, config.RecycleCleanupB);
+
+        LoadStateDirectoryTexts(config.StateDirectory);
+    }
+
+    /// <summary>
+    /// 把状态目录瘦身策略灌进三个输入框（null = 未配置 → 三个框都空）。
+    /// </summary>
+    private void LoadStateDirectoryTexts(StateDirectoryPolicy? policy)
+    {
+        if (policy is null)
+        {
+            _stateDirMaxMb = string.Empty;
+            _stateDirMinAge = string.Empty;
+            _stateDirMaxFiles = string.Empty;
+            return;
+        }
+
+        // 上限以 MB 编辑（用户看的是 MB）；向上取整，不让已配的上限因为显示而变小。
+        const long oneMb = 1024 * 1024;
+        var mb = policy.MaxTotalBytes <= 0 ? 0 : (policy.MaxTotalBytes + oneMb - 1) / oneMb;
+
+        _stateDirMaxMb = mb.ToString(CultureInfo.InvariantCulture);
+        _stateDirMinAge = policy.MinimumAgeMinutes.ToString(CultureInfo.InvariantCulture);
+        _stateDirMaxFiles = policy.MaxFilesPerPass.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -907,7 +1068,7 @@ public sealed class UiConfigView
     }
 
     /// <summary>主字段数（不含排除规则）。</summary>
-    private const int MainFieldCountValue = 24;
+    private const int MainFieldCountValue = 27;
 
     private int MainFieldCount => MainFieldCountValue;
 
@@ -939,6 +1100,11 @@ public sealed class UiConfigView
             new("credentialA", "A 端凭据目标", _draft.CredentialTargetA ?? "（未设置）", UiConfigFieldKind.Text),
             new("credentialB", "B 端凭据目标", _draft.CredentialTargetB ?? "（未设置）", UiConfigFieldKind.Text),
             new("lease", "任务租约", _draft.Lease ? "是" : "否", UiConfigFieldKind.Bool),
+            // 状态目录瘦身（待办 #32）放在**最后**：前面的字段下标是 UI 契约的一部分
+            // （测试与「跳转到第 N 项」的操作都按位置来），插在中间会挪动别人的下标。
+            new("stateDirMaxMb", "状态目录上限（MB）", DisplayStateDirMb(_stateDirMaxMb), UiConfigFieldKind.Text),
+            new("stateDirMinAge", "状态目录年龄门槛（分钟）", DisplayStateDirAge(_stateDirMinAge), UiConfigFieldKind.Text),
+            new("stateDirMaxFiles", "状态目录单轮文件数", DisplayStateDirFiles(_stateDirMaxFiles), UiConfigFieldKind.Text),
         };
 
         for (var i = 0; i < _excludes.Count; i++)

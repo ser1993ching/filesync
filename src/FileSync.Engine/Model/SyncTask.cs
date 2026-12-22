@@ -1,5 +1,6 @@
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 
 namespace FileSync.Engine.Model;
@@ -40,6 +41,14 @@ public sealed record SyncTask
 
     /// <summary>单次运行的传输并发上限；默认 1。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;
+
+    /// <summary>
+    /// 任务状态目录的瘦身策略（总量上限 / 「不在用中」年龄门槛 / 单次清理文件数上限）。
+    ///
+    /// 任务级（不逐侧）：状态目录是**每个任务一份**（<c>&lt;数据根&gt;/tasks/&lt;task-id&gt;</c>），
+    /// 两个端点的回收区在各自的卷上，与状态目录不是一回事。
+    /// </summary>
+    public StateDirectoryPolicy StateDirectory { get; init; } = new();
 
     /// <summary>
     /// 排除规则（T4.5）：这些相对路径**在判定表里不存在**。

@@ -2,6 +2,7 @@ using System.Globalization;
 using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Paths;
+using FileSync.Abstractions.State;
 using FileSync.Abstractions.Tasks;
 using FileSync.Host.Commands;
 using FileSync.Platform.Windows.Credentials;
@@ -152,6 +153,7 @@ public sealed class TaskConfigService
             StateRootB = NormalizeOptionalPath(config.StateRootB),
             RecycleCleanupA = config.RecycleCleanupA,
             RecycleCleanupB = config.RecycleCleanupB,
+            StateDirectory = config.StateDirectory,
             MaxTransferConcurrency = config.MaxTransferConcurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
             AuditIntervalText = auditInterval is { } parsedInterval
@@ -236,6 +238,7 @@ public sealed class TaskConfigService
             StateRootB = definition.StateRootB,
             RecycleCleanupA = definition.RecycleCleanupA,
             RecycleCleanupB = definition.RecycleCleanupB,
+            StateDirectory = definition.StateDirectory,
             MaxTransferConcurrency = definition.MaxTransferConcurrency,
             AuditIntervalText = definition.AuditIntervalText,
             AuditMaxRuns = definition.AuditMaxRuns,
@@ -288,6 +291,19 @@ public sealed class TaskConfigService
             && left.MaxEntriesPerRun == right.MaxEntriesPerRun;
     }
 
+    /// <summary>状态目录策略比较：两个都空 = 相同；一个空一个不空 = 不同（null = 用默认值）。</summary>
+    private static bool SameStateDirectoryPolicy(StateDirectoryPolicy? left, StateDirectoryPolicy? right)
+    {
+        if (left is null || right is null)
+        {
+            return left is null && right is null;
+        }
+
+        return left.MaxTotalBytes == right.MaxTotalBytes
+            && left.MinimumAgeMinutes == right.MinimumAgeMinutes
+            && left.MaxFilesPerPass == right.MaxFilesPerPass;
+    }
+
     private static bool SameConfig(TaskConfig left, TaskConfig right) =>
         string.Equals(left.TaskId, right.TaskId, StringComparison.Ordinal)
         && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
@@ -302,6 +318,7 @@ public sealed class TaskConfigService
         && string.Equals(left.StateRootB, right.StateRootB, StringComparison.Ordinal)
         && SameRecyclePolicy(left.RecycleCleanupA, right.RecycleCleanupA)
         && SameRecyclePolicy(left.RecycleCleanupB, right.RecycleCleanupB)
+        && SameStateDirectoryPolicy(left.StateDirectory, right.StateDirectory)
         && left.MaxTransferConcurrency == right.MaxTransferConcurrency
         && string.Equals(left.AuditIntervalText, right.AuditIntervalText, StringComparison.Ordinal)
         && left.AuditMaxRuns == right.AuditMaxRuns
