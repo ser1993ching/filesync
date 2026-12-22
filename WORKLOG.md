@@ -34,7 +34,14 @@
 - **目标框架已迁移到 .NET 11**（`net8.0` → `net11.0`，见 §23）：SDK 钉在 11.0.101，`docs/` 规范里的 .NET 8 约束
   由用户 2026-12-13 的决定覆盖。
 - 主线基线 `main`：以推送记录为准。
-- **最新本地门禁（2026-12-22，§136）**：Build 0 错误 0 警告；
+- **最新本地门禁（2026-12-23，§137 AOT 对照实验 + CI 门禁）**：Build 12 项目 0 错误 0 警告；
+  Test **1876 项 = 1844 通过 / 32 SMB 跳过 / 0 失败**（串行全量；并行跑时 IPC/监控用例偶发抖，
+  红的每次都不一样，是 §123.3 那个既有现象，不是本轮回归）；`dotnet format` 干净。
+  ★ **AOT vs 自包含对照实验已落（§137，待办 #23）**：整包 zip **38.51 MB → 6.79 MB（小 5.67×）**、
+  启动中位 **278.26 ms → 107.75 ms（快 2.58×）**、峰值 WS **−58.6 % ~ −61.0 %**、CLI 27 场景退出码全一致；
+  **结论：不建议现在把 AOT 设为默认分发**（默认继续自包含，AOT 作可选轻量通道 + CI 门禁防腐化）。
+  报告 `docs/experiments/30-AOT与自包含对照实验.md`；门禁 `.github/workflows/aot-gate.yml`。
+- **上一轮本地门禁（2026-12-22，§136）**：Build 0 错误 0 警告；
   Test **1876 项 = 1844 通过 / 32 SMB 跳过 / 0 失败**（串行全量；并行跑时 3 个 IPC/监控用例偶发抖，
   红的每次都不一样，是 §123.3 那个既有现象，不是本轮回归）；`dotnet format` 干净；
   随机模型 **1..40 种子全绿**。
@@ -172,6 +179,14 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**AOT 对照实验 + AOT 持续门禁已落地（§137，2026-12-23）**：待办 #23 收口。
+报告 `docs/experiments/30-AOT与自包含对照实验.md`（AOT 整包 6.79 MB vs 自包含 38.51 MB，
+启动快 2.58×/5.05×，峰值 WS −58.6 %~−61.0 %，CLI 27 场景退出码全一致）。
+**结论：不改默认分发形态** —— 默认继续普通自包含，AOT 作可选轻量通道；用
+`.github/workflows/aot-gate.yml`（AOT publish + 冒烟 + 体积门禁）持续防 AOT 通道腐化。
+复评条件 5 条见 §137.4；**未做 11 项**见 §137.6（真 NAS / GUI / daemon 长跑 / AOT dump / 反射静态审计等）。
+**下一步建议**：把「全仓反射依赖静态审计」与「`doctor` 运行时文案按 AOT 分别输出」补掉（见待办 #23 复评条件 ③④）。
 
 **改名就地搬移（Move）阶段 1 已落地（§128–§136，2026-12-22）**：待办 #42 阶段 1。
 详案 `docs/experiments/29-改名就地搬移详案.md` §8 分 8 步，步 1–7 已完成（步 8 文档待授权）。
@@ -5590,3 +5605,96 @@ r5 那一轮：用户改名 + 断电打断 → journal 里留下一个**未完�
 2. **§5.6 恢复判定表**：「旧新都在」「都不在」两行从「人工」改成与复制行同口径（重扫）——
    否则一次断电会把同步**永久**堵死（随机模型种子 5 撞出）。
 3. **§5.4 第 2 步**：源端复核从「完整摘要」降级为「元数据」—— 见 §136.1/§136.2。
+
+---
+
+## 137. AOT vs 普通自包含对照实验 + AOT 持续门禁进 CI（待办 #23，2026-12-23）
+
+### 137.1 背景
+
+`docs/v3-低内存存储与扫描架构.md` §7 写明：**Native AOT 不是默认方案**，只有在「相同功能、相同测试数据下」
+对比普通自包含发布与 Native AOT 的**启动时间 / Working Set / Private Bytes / 包体积 / 兼容性 / 诊断能力**之后，
+才决定是否采用。之前只做了「能不能 publish 出来」（§100 源生成 + §103 `-NativeAot` 开关），
+**没有对照数据**，所以分发形态一直悬着 —— 待办 #23 的两条就是这个。
+
+### 137.2 产出物
+
+| 文件 | 内容 |
+|---|---|
+| `docs/experiments/30-AOT与自包含对照实验.md` | 对照实验报告（12 节，自带全部原始逐次数据） |
+| `.github/workflows/aot-gate.yml` | AOT 持续门禁（独立 workflow，**没动 `ci.yml`**） |
+
+### 137.3 实测数字（同机同日，`src/FileSync.Host`，Release / win-x64）
+
+| 维度 | 普通自包含 | Native AOT | 结论 |
+|---|---:|---:|---|
+| 整包 zip（3 exe + docs + VERSION） | 40,373,897 B（38.51 MB） | 7,119,488 B（6.79 MB） | **AOT 小 5.67×**，省 31.72 MB |
+| `version` 启动中位 | 278.26 ms | 107.75 ms | AOT 快 2.58× |
+| `status` 启动中位 | 672.33 ms | 133.20 ms | AOT 快 5.05× |
+| `version` 峰值 Working Set | 25.36 MB | 10.51 MB | −58.6 % |
+| `status` 峰值 Working Set | 34.66 MB | 13.51 MB | −61.0 % |
+| 峰值 Private Bytes | — | — | −44.7 % ~ −52.3 % |
+| CLI 27 场景退出码 | — | — | **全部一致**（0/2/3/6），报错文本逐字相同 |
+
+**一个反直觉的点（已写进报告 §6.3）**：进程刚启动时两者 Working Set 几乎相同（2.80 vs 2.78 MB），
+但 AOT 的 Private Bytes 反而更高（1.13 vs 0.50 MB）—— 因为 AOT 把原生代码映像**提交成私有内存**，
+而自包含还在共享 mmap 的运行时 dll 里。省内存体现在**峰值**，不是起始。
+
+**`.pdb` 不能进包**：AOT 整包含 pdb 81.13 MB（是产物本身 17.59 MB 的 4.6 倍），自包含只有 0.86 MB。
+所有 zip 数字都已排除 pdb。
+
+### 137.4 结论：**不建议现在把 AOT 设为默认分发**
+
+- 默认分发继续**普通自包含**：覆盖全部用户，诊断能力不受损，没有反射裁剪的长期风险；
+- AOT 定位成**可选轻量通道**（6.79 MB）：不装 .NET 运行时的机器、NAS/工控侧、只要 CLI/后台服务；
+- **用 CI 门禁持续防 AOT 通道腐化**（§137.5）—— 「推迟选型」不等于「AOT 腐烂」；
+- 如果产品形态后来定为「只发 CLI / 后台服务、不发 GUI」，本报告数据支持**反过来把 AOT 设为默认**。
+
+**五条复评条件**（满足几条才改判）：① GUI（Launcher / Ui）在 AOT 下真机验收通过；
+② 真 NAS / SMB 在 AOT 下端到端过一次；③ 全仓反射依赖静态审计并固化成检查项；
+④ `doctor` 的运行时文案按 AOT / 自包含分别输出正确（AOT 下仍报「.NET 11.0.1」，会误导用户，**本轮未修**）；
+⑤ AOT 崩溃 dump 采集可用性验证通过。
+
+### 137.5 AOT 持续门禁（`.github/workflows/aot-gate.yml`）
+
+- 触发：`push` 到 `main` / `feat/**` / `fix/**`，`pull_request` 到 `main`，`workflow_dispatch`
+  （带 `skip_aot` / `skip_selfcontained` 两个 boolean 输入，可手动跳过耗时步骤）；
+- 环境：`windows-latest`，`timeout-minutes: 45`（AOT publish 要跑 ILC，慢）；
+- .NET：`actions/setup-dotnet@v4` + `dotnet-version: 11.0.1xx`（对应 `global.json` 钉的 11.0.101；**不装 8.0.x**）；
+- 步骤：checkout → setup-dotnet → restore → AOT publish（输出到 **runner 临时目录**，不用仓库 `artifacts/`
+  —— 那是 MSBuild 的 `ArtifactsPath`）→ **冒烟** → 可选自包含 publish + 体积比较 → 上传 artifact（`if: always()`，7 天）；
+- **冒烟判定**：退出码非 0 → `exit 1`；输出为空 → `exit 1`；`status --json` 的 `outcome` 不是 `ok` → `exit 1`。
+  跑 `--help`、`version --json`、`doctor --json`、`task list --json`、`task add`（真建任务）、`status --task-id … --json`；
+- **体积门禁**：AOT zip ≥ 自包含 zip → `exit 1`（防 AOT 通道悄悄退化）；
+- **本机等价验证**：把 YAML 里的冒烟与体积比较脚本原样抽出，在 Windows PowerShell 5.1 下对着本机 AOT 产物跑通
+  （冒烟 6 条全 exit 0，`outcome` = `ok`；体积脚本复算出 `aot_zip_bytes=3887431` / `selfcontained_zip_bytes=39505646`，
+  与报告 §4.2 完全一致）。YAML 用 `yaml` 解析器校验过语法。
+
+### 137.6 如实记「未做」的 11 项（报告 §11）
+
+真 NAS/SMB、GUI（Launcher/Ui）启动与内存、后台 daemon 长跑、**AOT 崩溃 dump**、增量升级/回滚、
+**全仓反射依赖静态审计**、Authenticode 签名、第三方依赖的 AOT 运行时行为、多机/多版本重复（n=10~20）、
+「冷启动」彻底性（无 `SeDebugPrivilege`，用「占满 4 GB 再释放」近似，冷热差 < 3 %）、24 h 常驻内存曲线。
+
+### 137.7 坑
+
+1. **AOT 编译通过 ≠ 反射路径可用**。这是 AOT 最大的长期风险：将来任何新增的 `Type.GetType` / `Assembly.Load` /
+   反射式 DI 解析都会**在运行时才炸**，自包含没有这个失败模式。CI 门禁只能守住「已覆盖的路径」，守不住「未来新增的反射」。
+2. **CLI 输出重定向到文件是 GBK（代码页 936）不是 UTF-8**，对比两种产物输出时别把它误判成编码差异。
+3. **`doctor` 在 AOT 下仍报「运行时: .NET 11.0.1」**（§103 坑 6 延续），本轮未修。
+
+### 137.8 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**（99 s）
+- `dotnet test FileSync.sln`（并行）：**1876 项 = 1843 通过 / 32 跳过 / 1 失败**
+  —— 红的那个是 `IpcSessionHostTests.GetTaskStatus往返_返回单条任务`，**已知偶发 flake**（§123.3），
+  单跑通过（3.7 s）
+- `dotnet test FileSync.sln -- xUnit.ParallelizeTestCollections=false`（**串行全量**）：
+  **1876 项 = 1844 通过 / 32 跳过 / 0 失败**（380 s）
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+
+### 137.9 临时目录
+
+本轮自建的 `work-aot-cmp/` 与 `work-aot-exp/`（共约 940 MB：AOT/自包含发布目录、探针、逐次测量数据、两个 zip）
+**已在报告落库后删除**。仓库根其余 `work-*`（`work-flk` / `work-pe` / `work-t3` / `work-verify` /
+`work-verify-move` / `work-wake-minimax`）**不是本轮建的，没动**。
