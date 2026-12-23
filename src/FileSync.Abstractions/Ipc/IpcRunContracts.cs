@@ -230,6 +230,46 @@ public sealed record RunProgress
 
     /// <summary>跳过项数。</summary>
     public int SkippedCount { get; init; }
+
+    /// <summary>只读诊断报告（运行因权限不足失败时才有值；见 <see cref="ReadOnlyAccessReport"/>）。</summary>
+    public IReadOnlyList<ReadOnlyAccessReport>? ReadOnlyAccess { get; init; }
+}
+
+/// <summary>
+/// 只读诊断：某个同步根下「能够访问（列得出 / 读得到）但没有写入权限」的文件清单。
+///
+/// 运行因权限不足失败时由 Host 填写，UI 在失败提示之外明确告诉用户是哪些文件只读 ——
+/// 而不是一句笼统的「目录不可写或权限不足」。
+/// </summary>
+public sealed record ReadOnlyAccessReport
+{
+    /// <summary>同步根所在侧（<c>"a"</c> / <c>"b"</c>）。</summary>
+    public required string Side { get; init; }
+
+    /// <summary>该侧同步根路径。</summary>
+    public required string Root { get; init; }
+
+    /// <summary>同步根能否枚举（可访问）。</summary>
+    public bool RootReadable { get; init; }
+
+    /// <summary>同步根能否创建文件（可写）。</summary>
+    public bool RootWritable { get; init; }
+
+    /// <summary>可访问但不可写的文件（最多 <c>ReadOnlyEndpointInspector.MaxListedFiles</c> 项）。</summary>
+    public IReadOnlyList<ReadOnlyFileEntry> Files { get; init; } = [];
+
+    /// <summary>是否因数量上限被截断（只列出了前若干项）。</summary>
+    public bool Truncated { get; init; }
+}
+
+/// <summary>一个「能访问但没有写入权限」的文件。</summary>
+public sealed record ReadOnlyFileEntry
+{
+    /// <summary>相对同步根的路径（<c>/</c> 分隔）。</summary>
+    public required string Path { get; init; }
+
+    /// <summary>判定为不可写的原因（可读的中文描述）。</summary>
+    public required string Reason { get; init; }
 }
 
 /// <summary>请求启动一次只读预览。</summary>

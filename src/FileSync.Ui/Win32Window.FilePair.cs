@@ -124,6 +124,7 @@ internal sealed partial class Win32Window
         _fileProgressText = "正在分析差异…";
         _filePageLoading = false;
         _drawerOpen = false;
+        _readOnlyNotice.Close();
 
         // 抽屉的配置每次打开任务都重新向 Host 读（不以任务列表里的旧值为准）。
         _drawerLoadVersion++;
@@ -239,13 +240,13 @@ internal sealed partial class Win32Window
                 {
                     if (snapshot.Phase == IpcRunPhase.Failed || snapshot.Error is not null)
                     {
-                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, snapshot.Error ?? "预览失败。"));
+                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, snapshot.Error ?? "预览失败。", snapshot));
                         return;
                     }
 
                     if (snapshot.Phase == IpcRunPhase.Cancelled)
                     {
-                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, "预览已取消。"));
+                        PostToUi(hwnd, () => ApplyFilePreviewFailure(version, "预览已取消。", snapshot));
                         return;
                     }
 
@@ -298,12 +299,14 @@ internal sealed partial class Win32Window
         InvalidateRect(_windowHandle, IntPtr.Zero, false);
     }
 
-    private void ApplyFilePreviewFailure(int version, string error)
+    private void ApplyFilePreviewFailure(int version, string error, RunProgress? snapshot = null)
     {
         if (version != _filePairVersion || _screen != UiScreen.FilePair)
         {
             return;
         }
+
+        ShowReadOnlyNoticeIfAny(snapshot);
 
         _filePreviewFailed = true;
         _filePreviewError = error;

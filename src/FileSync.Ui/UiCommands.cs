@@ -669,13 +669,39 @@ public static class UiOverlays
     /// <summary>帮助层的「关闭」按钮（右下角）。</summary>
     /// <param name="area">浮层矩形。</param>
     /// <param name="dpi">窗口 DPI。</param>
-    public static UiRect HelpCloseButton(UiRect area, int dpi)
+    public static UiRect HelpCloseButton(UiRect area, int dpi) => BottomRightButton(area, dpi, "关闭");
+
+    /// <summary>只读提示浮层的最大宽（DPI 96）。</summary>
+    public const int ReadOnlyMaxWidthPx = 760;
+
+    /// <summary>只读提示浮层的最大高（DPI 96）。</summary>
+    public const int ReadOnlyMaxHeightPx = 480;
+
+    /// <summary>只读提示浮层矩形（居中偏上，与帮助层同一套位置规则）。</summary>
+    /// <param name="clientWidth">客户区宽。</param>
+    /// <param name="clientHeight">客户区高。</param>
+    public static UiRect ReadOnlyArea(int clientWidth, int clientHeight)
+    {
+        var width = Math.Max(1, Math.Min(clientWidth - 40, ReadOnlyMaxWidthPx));
+        var height = Math.Max(1, Math.Min(clientHeight - 40, ReadOnlyMaxHeightPx));
+        var left = Math.Max(0, (clientWidth - width) / 2);
+        var top = Math.Max(0, ((clientHeight - height) / 2) - 20);
+
+        return new UiRect(left, top, left + width, top + height);
+    }
+
+    /// <summary>只读提示浮层的「关闭」按钮（右下角）。</summary>
+    /// <param name="area">浮层矩形。</param>
+    /// <param name="dpi">窗口 DPI。</param>
+    public static UiRect ReadOnlyCloseButton(UiRect area, int dpi) => BottomRightButton(area, dpi, "关闭");
+
+    private static UiRect BottomRightButton(UiRect area, int dpi, string label)
     {
         var scale = Math.Max(96, dpi) / 96.0;
         var padX = Math.Max(4, (int)Math.Round(UiCommandBar.ButtonPaddingPx * scale));
         var pad = Math.Max(4, (int)Math.Round(12 * scale));
         var height = Math.Max(12, (int)Math.Round(UiCommandBar.ButtonHeightPx * scale));
-        var width = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits("关闭") * UiCommandBar.UnitWidthPx * scale);
+        var width = (2 * padX) + (int)Math.Round(UiShortcuts.EstimateUnits(label) * UiCommandBar.UnitWidthPx * scale);
 
         var bottom = Math.Max(area.Top + height, area.Bottom - pad);
         var top = Math.Max(area.Top, bottom - height);

@@ -618,8 +618,8 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
-        // 正在输入 / 确认层 / 帮助浮层：不要在这时候换数据（会让人输一半的内容对不上新页）。
-        if (_input.Active || _confirm.Active || _showHelp)
+        // 正在输入 / 确认层 / 帮助浮层 / 只读提示：不要在这时候换数据（会让人输一半的内容对不上新页）。
+        if (_input.Active || _confirm.Active || _showHelp || _readOnlyNotice.Active)
         {
             return;
         }
@@ -806,6 +806,50 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
+        // 只读提示浮层独占键盘（↑↓ / PgUp PgDn 滚动，Enter / Esc 关闭）。
+        if (_readOnlyNotice.Active)
+        {
+            var page = ReadOnlyVisibleRows();
+
+            switch (virtualKey)
+            {
+                case UiKeyMap.VkUp:
+                    _readOnlyNotice.ScrollBy(-1, page);
+                    break;
+
+                case UiKeyMap.VkDown:
+                    _readOnlyNotice.ScrollBy(1, page);
+                    break;
+
+                case UiKeyMap.VkPageUp:
+                    _readOnlyNotice.ScrollBy(-page, page);
+                    break;
+
+                case UiKeyMap.VkPageDown:
+                    _readOnlyNotice.ScrollBy(page, page);
+                    break;
+
+                case UiKeyMap.VkHome:
+                    _readOnlyNotice.ScrollToStart();
+                    break;
+
+                case UiKeyMap.VkEnd:
+                    _readOnlyNotice.ScrollToEnd(page);
+                    break;
+
+                case UiKeyMap.VkEscape:
+                case UiKeyMap.VkReturn:
+                    _readOnlyNotice.Close();
+                    break;
+
+                default:
+                    break;
+            }
+
+            InvalidateRect(hwnd, IntPtr.Zero, false);
+            return;
+        }
+
         if (_showHelp)
         {
             if (virtualKey is UiKeyMap.VkEscape or UiKeyMap.VkF1)
@@ -909,7 +953,7 @@ internal sealed partial class Win32Window : IDisposable
             return;
         }
 
-        if (_input.Active || _confirm.Active || _showHelp)
+        if (_input.Active || _confirm.Active || _showHelp || _readOnlyNotice.Active)
         {
             return;
         }
@@ -1067,6 +1111,18 @@ internal sealed partial class Win32Window : IDisposable
             return true;
         }
 
+        if (_readOnlyNotice.Active)
+        {
+            var area = UiOverlays.ReadOnlyArea(_layout.ClientWidth, _layout.ClientHeight);
+
+            if (UiOverlays.ReadOnlyCloseButton(area, _dpi).Contains(x, y))
+            {
+                _readOnlyNotice.Close();
+            }
+
+            return true;
+        }
+
         if (_showHelp)
         {
             var area = UiOverlays.HelpArea(_layout.ClientWidth, _layout.ClientHeight);
@@ -1084,8 +1140,17 @@ internal sealed partial class Win32Window : IDisposable
 
     private void OnMouseWheel(IntPtr hwnd, IntPtr wParam)
     {
+        // 只读提示浮层开着：滚轮滚动浮层内容（其它模态层直接吞掉滚轮）。
+        if (_readOnlyNotice.Active && !_input.Active && !_confirm.Active && !_showHelp && !_newTask.Active)
+        {
+            var noticeDelta = (short)(((long)wParam >> 16) & 0xFFFF);
+            _readOnlyNotice.ScrollBy(noticeDelta > 0 ? -1 : 1, ReadOnlyVisibleRows());
+            InvalidateRect(hwnd, IntPtr.Zero, false);
+            return;
+        }
+
         // 浮层开着时（模态）滚轮不该改背后的选中项 / 滚动位置。
-        if (_input.Active || _confirm.Active || _showHelp || _newTask.Active)
+        if (_input.Active || _confirm.Active || _showHelp || _newTask.Active || _readOnlyNotice.Active)
         {
             return;
         }
@@ -1188,6 +1253,13 @@ internal sealed partial class Win32Window : IDisposable
             var (ok, cancel) = UiOverlays.InputButtons(area, _dpi);
 
             return ok.Contains(x, y) || cancel.Contains(x, y);
+        }
+
+        if (_readOnlyNotice.Active)
+        {
+            var area = UiOverlays.ReadOnlyArea(_layout.ClientWidth, _layout.ClientHeight);
+
+            return UiOverlays.ReadOnlyCloseButton(area, _dpi).Contains(x, y);
         }
 
         if (_showHelp)
@@ -2427,6 +2499,11 @@ internal sealed partial class Win32Window : IDisposable
             if (_newTask.Active)
             {
                 DrawNewTaskOverlay(dc);
+            }
+
+            if (_readOnlyNotice.Active)
+            {
+                DrawReadOnlyNoticeOverlay(dc);
             }
         }
         finally

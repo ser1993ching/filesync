@@ -102,7 +102,7 @@ public static class EndpointFactory
                 EndpointErrorKind.EndpointUnavailable,
                 EndpointDiagnostics.Describe(root, ex),
                 RelativePath.Root,
-                innerException: null,
+                innerException: ex,
                 side: side);
         }
     }

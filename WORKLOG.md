@@ -12,7 +12,14 @@
 
 ## 1. 当前状态（2026-12-15）
 
-- **最新本地门禁（2026-12-23，§144 待办 #42 真 NAS 验收）**：Build 12 项目 0 错误 0 警告；
+- **最新本地门禁（2026-12-23，§145 UI 只读提示）**：Build 12 项目 0 错误 0 警告；
+  Test **1964 项 = 1929 通过 / 35 SMB 跳过 / 0 失败**（无 NAS）；
+  `dotnet format` 干净；随机模型 40 种子全绿。
+  ★ **只读提示落地**：执行/预览因权限失败时，`RunProgress.ReadOnlyAccess` 带回「可访问但不可写」文件清单
+  （`ReadOnlyEndpointInspector` 逐文件实读实写 + `Executor.DeniedFiles`），UI 用新模态浮层
+  `Win32Window.ReadOnlyNotice.cs` 列出「路径 — 原因」，操作条同时给一行摘要。新增 13 项测试。
+
+- **上一轮本地门禁（2026-12-23，§144 待办 #42 真 NAS 验收）**：Build 12 项目 0 错误 0 警告；
   Test **1951 项 = 1916 通过 / 35 SMB 跳过 / 0 失败**（无 NAS）；
   真 NAS 全量 **1951 项 = 1949 通过 / 1 跳过 / 0 失败**（跳过项 = 权限撤销，用户暂不做）；
   `dotnet format` 干净；随机模型 40 种子全绿。
@@ -209,6 +216,14 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**UI 只读提示（§145，2026-12-23）**：新增 `ReadOnlyFileEntry` / `ReadOnlyAccessReport` +
+`RunProgress.ReadOnlyAccess`；`ExecutionSummary.DeniedFiles`（AccessDenied 路径按侧别收集）；
+`SyncRunManager.BuildDeniedReports` 合并 `ReadOnlyEndpointInspector.Inspect(root, side)`；
+UI 新增 `UiReadOnlyNotice` + `Win32Window.ReadOnlyNotice.cs` 模态浮层（键盘/滚轮滚动，Esc/Enter 关闭），
+在 `SyncNow.ApplySyncNowFailure/Success` 与 `FilePair.ApplyFilePreviewFailure` 弹出。
+**未做**：真 NAS 只读共享端到端实跑、UI 浮层人工目视确认。
+**下一步**：待办清单里 ⬜ 的条目（#41、#33、#35、#14、T2.5/T2.6/T3.4/X3/X4 等）。
 
 **待办 #42 真 NAS 验收完成 + 阶段 2 计数修正（§144，2026-12-23）**：新增
 `SmbDirectoryMoveAcceptanceTests`（3 项真 NAS 用例）并全部通过；修掉 `RenameMoveRewriter` /
@@ -6206,3 +6221,64 @@ CLI 的 `--limit` 上限用 `PagedTaskQuery.MaxLimit`（100），与 IPC 分页*
 
 - 权限撤销真 NAS 验收（用户决定暂时不做；用例保留为跳过）；
 - `docs/已知限制.md` / `docs/使用手册.md` 里「改名仍重传 / 目录改名逐文件搬」的旧描述同步（`docs/` 只读）。
+
+## 145. UI 只读提示：列出「可访问但不可写」的文件（2026-12-23）
+
+### 145.1 背景
+
+用户要求：**只读（无写权限）情况下要在 UI 上提示，哪个文件能访问、但没有写入权限**。
+此前同步失败只在文件对/操作条上给一行错误文本（`Describe(ex)` 的 endpoint 诊断或计划过期提示），
+执行阶段某个文件因 `AccessDenied` 失败时也只有计数，看不到是哪个文件、为什么。
+
+### 145.2 做法（三层，UI 不碰文件系统）
+
+1. **协议**（`src/FileSync.Abstractions/Ipc/IpcRunContracts.cs`）：新增 `ReadOnlyFileEntry { Path, Reason }`
+   与 `ReadOnlyAccessReport { Side, Root, RootReadable, RootWritable, Files, Truncated }`，
+   `RunProgress` 加 `ReadOnlyAccess: IReadOnlyList<ReadOnlyAccessReport>?`（默认 null，`record` 位置参数带默认值）。
+2. **执行层**（`src/FileSync.Engine/Plan/Executor.cs`）：`ExecutionSummary` 新增 `DeniedFiles`
+   （`DeniedFileFailure { Path, Side }`），执行失败项中 `ErrorKind == AccessDenied` 的路径按侧别收集
+   （`PermanentFailureLedger.SideOf(item.Direction)`），上限沿用 `MaxReportedFailures`。
+3. **宿主预览/执行**（`src/FileSync.Host/Ipc/SyncRunManager.cs`）：执行完后若 `DeniedFiles.Count > 0`，
+   用 `ReadOnlyEndpointInspector.Inspect(root, side)` 生成报告（在端点枚举 ≤ 上限、每个文件实际试读试写：
+   - 只读属性 → "只读属性"；- 枚举/读取被拒 → "不可读取（权限不足）"；- 写被拒(ACL/共享) → "无写入权限（ACL / 共享权限）"），
+   并与 denied 路径合并补漏（`BuildDeniedReports`），写入 `RunRecord.ReadOnlyAccess`，随 `RunProgress` 返回。
+   端点根本不可写/不可枚举（例如预览时 `EndpointFactory.Create` 就失败）时，`CompletePreview`/`Fail` 前
+   也调用 `ReadOnlyEndpointInspector.Inspect`（`CliContext` 中 `DescribeFailure` 已带与 UI 同源的错误文本）
+   填入 `ReadOnlyAccess`，于是**预览阶段因权限失败**也能在 UI 展示哪个文件不可写。
+4. **UI**（`src/FileSync.Ui/`）：
+   - 新增纯状态 `UiReadOnlyNotice`（`UiReadOnlyNotice.cs`）：`Open(reports, intro)`、`Title`、
+     `Lines`（带 `Emphasis`）、`ScrollBy(step, visible)`、`Close`、`Active`、`Summarize(reports)`（操作条一行摘要）。
+   - 新增绘制 `Win32Window.ReadOnlyNotice.cs`：模态浮层，标题 + 引导语 + 侧别/根目录标题行（加粗强调）+
+     每行「路径 — 原因」，禁用项高亮分隔；键盘 ↑↓/PgUp/PgDn/Home/End 滚动、Esc/Enter 关闭；
+     滚轮也滚动浮层（`OnMouseWheel` 在模态 guard 前处理）。另在 `UiCommands/UiOverlays` 加了
+     `ReadOnlyNoticeArea` / `ReadOnlyNoticeButton` 布局（与帮助浮层同风格）。
+   - 接线：`Win32Window.SyncNow.cs`（`ApplySyncNowFailure` / `ApplySyncNowSuccess`：先 `ShowReadOnlyNoticeIfAny`，
+     再把 `Summarize` 拼进 `_syncNowResult`）与 `Win32Window.FilePair.cs`（`ApplyFilePreviewFailure` 传 snapshot）。
+     执行完成后成功结果只要 `ReadOnlyAccess` 非空（部分项权限失败）也会弹出。
+5. **平台检查器**（`src/FileSync.Platform.Windows/Endpoints/ReadOnlyEndpointInspector.cs`）：
+   `Inspect(root, side)` 只依赖 `System.IO`：根可读（枚举）、根可写（试建临时文件即删）、
+   递归最多 256 条列不可写文件（只读属性 / 写拒绝 / 不可读），返回结构化报告。
+
+### 145.3 测试（新增 13 项，`tests/FileSync.Tests/ReadOnlyNoticeTests.cs`）
+
+- Platform：只读属性文件被列出；`icacls /deny` 拒绝写入的文件被列"无写入权限"；根目录递归列出。
+- Host：只读根预览失败 → `ReadOnlyAccess` 带 side="b"；执行写入被拒目录失败 → `Completed` + `FailedCount≥1` +
+  `ReadOnlyAccess` 含 `sub/new.txt`；非权限失败（指纹过期）无 `ReadOnlyAccess`；`RunProgress` JSON 往返。
+- UI：`UiReadOnlyNotice` 打开/滚动/关闭/摘要/空报告不打开/不可写根提示/浮层区域与按钮。
+
+坑（ACL 测试）：`icacls /deny user:(W)` 在本机会连 SYNCHRONIZE 一起拒 → 目录枚举与读文件都
+UnauthorizedAccess（不是「可访问但不可写」）。用 `/deny "user:(WD,AD)"` 才得到「可读可枚举但不可写」。
+
+### 145.4 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（无 NAS，并行全量）：**1964 项 = 1929 通过 / 35 SMB 跳过 / 0 失败**
+  （并行负载下仍有 WORKLOG 既有时间敏感 flake：本轮曾见 `HostCliMonitorTests.变化提示会触发一轮同步`、
+  `IpcSessionHostTests.ListTasks_应答恰好一行` 单跑/重跑绿，未改断言）
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 随机模型 `FILESYNC_MODEL_SEEDS=1..40`：**40/40 全绿**
+
+### 145.5 未做 / 待观察
+
+- 真机 NAS 上只读共享（权限撤销）场景的只读提示端到端未实跑（无只读共享，用户暂不做）；
+- UI 端到端（Win32 窗口真实绘制）无自动截图验证，仅纯状态 + 布局常量单测，需人工看一眼浮层观感。

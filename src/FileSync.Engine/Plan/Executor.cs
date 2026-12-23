@@ -124,6 +124,12 @@ public sealed record ExecutionSummary
     /// <summary>失败路径（有界）。</summary>
     public required IReadOnlyList<string> FailedPaths { get; init; }
 
+    /// <summary>
+    /// 权限不足（<see cref="EndpointErrorKind.AccessDenied"/>）类失败：相对路径 + 目标侧（有界）。
+    /// Host 用它向 UI 明示「哪些文件可访问但没有写入权限」。
+    /// </summary>
+    public IReadOnlyList<DeniedFileFailure> DeniedFiles { get; init; } = [];
+
     /// <summary>基线是否已推进。</summary>
     public required bool BaseAdvanced { get; init; }
 
@@ -144,6 +150,16 @@ public sealed record ExecutionSummary
     /// 过几天回头查「那批文件到底是谁删的」时，这里往往是唯一线索。
     /// </summary>
     public bool DeleteFuseConfirmed { get; init; }
+}
+
+/// <summary>一条权限不足类执行失败：相对路径 + 被写入的那一侧（<c>"a"</c> / <c>"b"</c>）。</summary>
+public sealed record DeniedFileFailure
+{
+    /// <summary>相对同步根的路径。</summary>
+    public required string Path { get; init; }
+
+    /// <summary>被写入的那一侧（<c>"a"</c> / <c>"b"</c>）。</summary>
+    public required string Side { get; init; }
 }
 
 /// <summary>写入 journal 的操作载荷。</summary>
@@ -255,6 +271,7 @@ public sealed class Executor
         ArgumentNullException.ThrowIfNull(journal);
 
         var failures = new List<string>();
+        var deniedFiles = new List<DeniedFileFailure>();
         var total = 0;
         var succeeded = 0;
         var failed = 0;
@@ -404,6 +421,16 @@ public sealed class Executor
                     {
                         failures.Add(item.RelativePath.Value);
                     }
+
+                    if (result.ErrorKind == EndpointErrorKind.AccessDenied
+                        && deniedFiles.Count < MaxReportedFailures)
+                    {
+                        deniedFiles.Add(new DeniedFileFailure
+                        {
+                            Path = item.RelativePath.Value,
+                            Side = PermanentFailureLedger.SideOf(item.Direction),
+                        });
+                    }
                 }
             }
         }
@@ -438,6 +465,7 @@ public sealed class Executor
                 FailedCount = failed,
                 SkippedCount = skipped,
                 FailedPaths = failures,
+                DeniedFiles = deniedFiles,
                 BaseAdvanced = baseAdvanced,
                 RequiresConfirmation = false,
                 RefusalReason = null,

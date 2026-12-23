@@ -3,9 +3,11 @@ using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Ipc;
 using FileSync.Abstractions.Paths;
 using FileSync.Engine.Model;
+using FileSync.Engine.Plan;
 using FileSync.Engine.Reconcile;
 using FileSync.Engine.Sync;
 using FileSync.Host.Commands;
+using FileSync.Platform.Windows.Endpoints;
 
 namespace FileSync.Host.Ipc;
 
@@ -358,11 +360,12 @@ public sealed class SyncRunManager : IDisposable
     /// <summary>预览运行：只读一轮，产出指纹 + 差异索引 + 统计。</summary>
     private async Task RunPreviewAsync(RunRecord run, CancellationToken ct)
     {
+        TaskDefinition? definition = null;
         try
         {
             run.SetPhase(IpcRunPhase.Starting);
 
-            var definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
+            definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
             var stateRoot = Path.Combine(_dataRoot, "tasks", run.TaskId);
             var task = TaskLoader.BuildOrThrow(definition, stateRoot);
 
@@ -401,7 +404,7 @@ public sealed class SyncRunManager : IDisposable
         }
         catch (Exception ex)
         {
-            run.Fail(Describe(ex));
+            run.Fail(Describe(ex), DiagnoseReadOnly(ex, definition));
         }
     }
 
@@ -413,6 +416,7 @@ public sealed class SyncRunManager : IDisposable
     /// </summary>
     private async Task RunExecuteAsync(RunRecord run, string expectedFingerprint, CancellationToken ct)
     {
+        TaskDefinition? definition = null;
         try
         {
             run.SetPhase(IpcRunPhase.Starting);
@@ -427,7 +431,7 @@ public sealed class SyncRunManager : IDisposable
             // 执行期间预览即使拿到旧值，也让后续指纹校验抦住 —— 已有机制。
             using var serial = await _gate.AcquireAsync(run.TaskId, ct).ConfigureAwait(false);
 
-            var definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
+            definition = TaskLoader.LoadOrThrow(_store, run.TaskId);
             var stateRoot = Path.Combine(_dataRoot, "tasks", run.TaskId);
             var task = TaskLoader.BuildOrThrow(definition, stateRoot);
 
@@ -455,7 +459,7 @@ public sealed class SyncRunManager : IDisposable
                 .RunAsync(task, workspace.Journal, workspace.BaseStore, ct)
                 .ConfigureAwait(false);
 
-            run.CompleteExecution(result);
+            run.CompleteExecution(result, definition);
         }
         catch (PreviewExpiredException ex)
         {
@@ -467,7 +471,7 @@ public sealed class SyncRunManager : IDisposable
         }
         catch (Exception ex)
         {
-            run.Fail(Describe(ex));
+            run.Fail(Describe(ex), DiagnoseReadOnly(ex, definition));
         }
     }
 
@@ -637,6 +641,156 @@ public sealed class SyncRunManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// 执行阶段出现权限不足的单项失败时，按侧生成只读诊断报告：
+    /// 先扫一遍同步根（能访问但写不了的文件 + 根状态），再把失败项里没扫到的路径补上。
+    /// </summary>
+    private static IReadOnlyList<ReadOnlyAccessReport>? BuildDeniedReports(
+        TaskDefinition definition,
+        IReadOnlyList<DeniedFileFailure> deniedFiles)
+    {
+        var reports = new List<ReadOnlyAccessReport>();
+        foreach (var side in new[] { "a", "b" })
+        {
+            var denied = deniedFiles.Where(f => f.Side == side).ToList();
+            if (denied.Count == 0)
+            {
+                continue;
+            }
+
+            var root = side == "a" ? definition.RootA : definition.RootB;
+            ReadOnlyAccessReport report;
+            try
+            {
+                report = ReadOnlyEndpointInspector.Inspect(root, side);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
+            {
+                report = new ReadOnlyAccessReport
+                {
+                    Side = side,
+                    Root = root,
+                    RootReadable = true,
+                    RootWritable = true,
+                };
+            }
+
+            var files = report.Files.ToList();
+            var truncated = report.Truncated;
+            foreach (var failure in denied)
+            {
+                if (files.Any(existing => string.Equals(existing.Path, failure.Path, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (files.Count >= ReadOnlyEndpointInspector.MaxListedFiles)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                files.Add(new ReadOnlyFileEntry
+                {
+                    Path = failure.Path,
+                    Reason = "无写入权限（ACL / 共享权限 / 只读属性）",
+                });
+            }
+
+            reports.Add(report with { Files = files, Truncated = truncated });
+        }
+
+        return reports.Count == 0 ? null : reports;
+    }
+
+    /// <summary>
+    /// 运行因权限不足失败时，扫描涉及到的同步根，找出「能访问但写不了」的文件。
+    /// 非权限类失败返回 null；诊断自身失败一律吞掉（绝不能掩盖原始失败）。
+    /// </summary>
+    private static IReadOnlyList<ReadOnlyAccessReport>? DiagnoseReadOnly(Exception failure, TaskDefinition? definition)
+    {
+        if (definition is null)
+        {
+            return null;
+        }
+
+        var exceptions = Flatten(failure);
+        if (!exceptions.Any(IsPermissionError))
+        {
+            return null;
+        }
+
+        var sides = new List<string>(2);
+        var endpoint = exceptions.OfType<EndpointException>().FirstOrDefault();
+        if (endpoint?.Side is "a" or "b")
+        {
+            sides.Add(endpoint.Side);
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(definition.RootA))
+            {
+                sides.Add("a");
+            }
+
+            if (!string.IsNullOrWhiteSpace(definition.RootB))
+            {
+                sides.Add("b");
+            }
+        }
+
+        var reports = new List<ReadOnlyAccessReport>(sides.Count);
+        foreach (var side in sides)
+        {
+            var root = side == "a" ? definition.RootA : definition.RootB;
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            try
+            {
+                reports.Add(ReadOnlyEndpointInspector.Inspect(root, side));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
+            {
+                // 诊断失败不掩盖原始失败：没报告就当没诊断出来。
+            }
+        }
+
+        return reports.Count == 0 ? null : reports;
+    }
+
+    private static List<Exception> Flatten(Exception failure)
+    {
+        var all = new List<Exception>();
+        var pending = new Queue<Exception>();
+        pending.Enqueue(failure);
+        while (pending.Count > 0)
+        {
+            var current = pending.Dequeue();
+            all.Add(current);
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    pending.Enqueue(inner);
+                }
+            }
+            else if (current.InnerException is { } next)
+            {
+                pending.Enqueue(next);
+            }
+        }
+
+        return all;
+    }
+
+    /// <summary>是不是「权限不足」类失败（只认 AccessDenied 或 Win32 5；不含 1326 错密码）。</summary>
+    private static bool IsPermissionError(Exception exception) =>
+        (exception is EndpointException endpoint && endpoint.Kind == EndpointErrorKind.AccessDenied)
+        || (exception is not AggregateException && WindowsErrorClassifier.TryGetWin32Error(exception) == 5);
+
     /// <summary>把异常翻译成一句人话（用户看到的就是它）。</summary>
     private static string Describe(Exception ex) => ex switch
     {
@@ -745,6 +899,9 @@ public sealed class SyncRunManager : IDisposable
 
         public int SkippedCount { get; private set; }
 
+        /// <summary>只读诊断报告（权限不足失败时有值）。</summary>
+        public IReadOnlyList<ReadOnlyAccessReport>? ReadOnlyAccess { get; private set; }
+
         /// <summary>启动后台任务。</summary>
         public void Start(Func<CancellationToken, Task> body)
         {
@@ -806,7 +963,7 @@ public sealed class SyncRunManager : IDisposable
         }
 
         /// <summary>执行完成。</summary>
-        public void CompleteExecution(SyncRunResult result)
+        public void CompleteExecution(SyncRunResult result, TaskDefinition? definition = null)
         {
             lock (_sync)
             {
@@ -816,6 +973,12 @@ public sealed class SyncRunManager : IDisposable
                 SkippedCount = result.Execution?.SkippedCount ?? 0;
                 Completed = result.Execution?.TotalCount ?? result.Plan.ItemCount;
                 Total = result.Plan.ItemCount;
+
+                if (definition is not null
+                    && result.Execution is { DeniedFiles.Count: > 0 } execution)
+                {
+                    ReadOnlyAccess = BuildDeniedReports(definition, execution.DeniedFiles);
+                }
                 Phase = IpcRunPhase.Completed;
                 Finished = true;
                 FinishedAtUtc = DateTimeOffset.UtcNow;
@@ -823,11 +986,12 @@ public sealed class SyncRunManager : IDisposable
         }
 
         /// <summary>失败。</summary>
-        public void Fail(string error)
+        public void Fail(string error, IReadOnlyList<ReadOnlyAccessReport>? readOnlyAccess = null)
         {
             lock (_sync)
             {
                 Error = error;
+                ReadOnlyAccess = readOnlyAccess;
                 Phase = IpcRunPhase.Failed;
                 Finished = true;
                 FinishedAtUtc = DateTimeOffset.UtcNow;
@@ -855,6 +1019,7 @@ public sealed class SyncRunManager : IDisposable
                     SucceededCount = SucceededCount,
                     FailedCount = FailedCount,
                     SkippedCount = SkippedCount,
+                    ReadOnlyAccess = ReadOnlyAccess,
                 };
             }
         }

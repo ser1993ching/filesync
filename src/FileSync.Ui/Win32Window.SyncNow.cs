@@ -69,6 +69,7 @@ internal sealed partial class Win32Window
         }
 
         CancelSyncNowWork();
+        _readOnlyNotice.Close();
 
         var version = ++_syncNowVersion;
         var cts = new CancellationTokenSource();
@@ -138,13 +139,13 @@ internal sealed partial class Win32Window
                 {
                     if (progress.Phase == IpcRunPhase.Failed || progress.Error is not null)
                     {
-                        PostToUi(hwnd, () => ApplySyncNowFailure(version, progress.Error ?? "预览失败。"));
+                        PostToUi(hwnd, () => ApplySyncNowFailure(version, progress.Error ?? "预览失败。", progress));
                         return;
                     }
 
                     if (progress.Phase == IpcRunPhase.Cancelled)
                     {
-                        PostToUi(hwnd, () => ApplySyncNowFailure(version, "预览已取消。"));
+                        PostToUi(hwnd, () => ApplySyncNowFailure(version, "预览已取消。", progress));
                         return;
                     }
 
@@ -290,6 +291,15 @@ internal sealed partial class Win32Window
             ? $"「{taskName}」同步完成：成功 {succeeded} 项、跳过 {skipped} 项。"
             : $"「{taskName}」同步完成：成功 {succeeded} 项、**失败 {failed} 项**、跳过 {skipped} 项。";
 
+        // 部分项因权限不足失败（可读不可写）时，同样弹只读提示。
+        ShowReadOnlyNoticeIfAny(progress);
+
+        var readOnlySummary = UiReadOnlyNotice.Summarize(progress.ReadOnlyAccess);
+        if (readOnlySummary is not null)
+        {
+            _syncNowResult = $"{_syncNowResult} {readOnlySummary}";
+        }
+
         FinishSyncNow();
     }
 
@@ -303,9 +313,17 @@ internal sealed partial class Win32Window
         _syncNowProgress = null;
         _syncNowTaskId = null;
 
+        ShowReadOnlyNoticeIfAny(progress);
+
         _syncNowResult = progress is { SucceededCount: > 0 }
             ? $"{error}（本轮已执行成功 {progress.SucceededCount} 项，失败 {progress.FailedCount} 项）"
             : error;
+
+        var readOnlySummary = UiReadOnlyNotice.Summarize(progress?.ReadOnlyAccess);
+        if (readOnlySummary is not null)
+        {
+            _syncNowResult = $"{_syncNowResult} {readOnlySummary}";
+        }
 
         FinishSyncNow();
     }
