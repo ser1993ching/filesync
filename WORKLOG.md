@@ -189,6 +189,14 @@
 
 ## 2. 断点（2026-12-16）
 
+**审计报告保留阈值已可配（§139，2026-12-23）**：待办 #24 第 ④ 条收口。
+`AuditReportRetentionPolicy`（Abstractions，可落盘，默认 30 份 / 90 天）+ `RetentionOptions.FromPolicy`（唯一换算点）+
+`TaskDefinition.AuditReportRetention` → `SyncTask.AuditReportRetention` → `SyncCommand` 的清理；
+CLI `--audit-retention-max-reports` / `--audit-retention-max-age-days`、UI 两个字段、`status` 新增 `auditReportRetention` 段。
+安全纪律没放宽（只删自己产出的命名、先落 journal 再删）；新增测试 25 项。
+**下一步**：待办 #24 的 ①–③（删除熔断 CLI 放行、台账 CLI 清账、回收区恢复指定文件 CLI，代码里**确实还没有**）
+→ 待办 #42 阶段 2（目录级 Move）。
+
 **任务状态目录三阀已可配（§138，2026-12-23）**：待办 #32 收口。
 `StateDirectoryPolicy`（Abstractions，可落盘）+ `StatePruneOptions.FromPolicy`（唯一映射点）+
 `SyncTask.StateDirectory` → `TaskWorkspace` → 引擎；
@@ -5816,3 +5824,77 @@ src/FileSync.Engine/Sync/TaskWorkspace.cs
 - `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
 - 新增测试 `tests/FileSync.Tests/StateDirectoryPolicyTests.cs`（**19 项**）：默认值 / CLI 三项 / 只给一项补齐 /
   非法值退出码 2 / 落盘 / 配置校验 / 引擎接线 / status JSON 与文本 / UI 四条。
+
+## 139. 审计报告保留阈值改成可配（待办 #24 ④，2026-12-23）
+
+### 139.1 背景
+
+审计报告（`<任务数据目录>/reports/audit-<yyyyMMddHHmmss>Z[-N].md`）的保留阈值
+（**30 份 / 90 天**，两个阈值「或」关系）此前写死在 `AuditReportWriter.RetentionOptions` 的默认值里：
+用户改不了、CLI 与 UI 没有入口、`status` 也看不见「现在有几份 / 上限是几份」。
+一份被清理策略盯着的目录，用户既不知道自己阈值是几，也没法在磁盘吃紧时先放宽一点。
+
+待办 #24 共四条 CLI 缺口（删除熔断放行、永久失败台账清账、回收区恢复指定文件、审计报告保留阈值可配），
+本章落的是**第 ④ 条**；①–③ 随后在 §140–§142 落地，§143 做整条收口。
+
+### 139.2 做法（与 §138 的 #32 同一套套路）
+
+1. **配置与运行时分层**：
+   - `FileSync.Abstractions/State/AuditReportRetentionPolicy.cs`（新）：可落盘的用户配置
+     （`MaxReports` / `MaxAgeDays`，默认值取两个常量）；
+   - `AuditReportWriter.RetentionOptions.FromPolicy(policy, nowUtc?)`：**唯一换算点**。
+     清理器吃的是 `RetentionOptions`，CLI / UI 写的是 policy，两边只能有一个映射；
+   - `AuditReportWriter.DefaultMaxReports/DefaultMaxAgeDays` 改成**转发**到 policy 的常量，
+     两个默认值只有一个权威来源（测试 `清理器与配置类型共用同一套默认值_不出现两套口径` 守着）。
+2. **落盘链路**：`TaskDefinition.AuditReportRetention`（可空 = 未配置）
+   → `tasks.json` → `TaskConfig`（IPC 契约加字段）→ `SyncTask.AuditReportRetention`（非空 = 生效值）。
+3. **三个入口**：
+   - **CLI**：`--audit-retention-max-reports` / `--audit-retention-max-age-days`（非法值退出码 2）；
+   - **UI**：配置页新增「审计报告保留份数 / 天数」两个文本字段，**放字段列表最末尾**；
+   - **status**：新增 `auditReportRetention` 段
+     （`configured` / `reportCount` / `maxReports` / `maxAgeDays`），文本多一行「现在几份 / 上限几份几天」。
+4. **sync 真的按策略清**：`SyncCommand.PurgeAuditReportsAsync` 从
+   `new RetentionOptions()` 改成 `RetentionOptions.FromPolicy(definition.AuditReportRetention)`；
+   清理结果 JSON 多两个字段（`maxReports` / `maxAgeDays`），文本行把生效阈值写进去
+   ——「已按保留策略（12 份 / 45 天）清理 3 份」比「已按保留策略清理 3 份」有用得多。
+
+### 139.3 安全纪律：**一点没放宽**
+
+- 只删**自己产出的**命名（`^audit-\d{14}Z(-\d{1,4})?\.md$`）—— 阈值再小也不会碰用户手工放进来的文件；
+  测试 `阈值再小也绝不删名字对不上的文件` 守着这条；
+- **先落 journal 审计记录再删**（`AuditReportPurged`），记录写不出去就不删；
+- 配置只决定「删多少」，不决定「删什么」。
+
+### 139.4 坑
+
+1. **`0` 在这里是「全删」，不是「不限」**。回收区字节上限的 `0` 是「不限」，
+   审计报告份数 `0` 却是「一份都不留」、天数 `0` 是「刚写的也算过期」——
+   所以 CLI / UI / 配置校验**一律要求 ≥ 1**，不接受 0（不是笔误随手放行）。
+2. **age 阀优先于 count 阀**：`SelectExpired` 先按年龄挑，余下的才按份数挑。
+   写测试时把 `MaxAgeDays` 设成 1 天会让三份报告全部按 `age` 进候选，测不到 `count` 那条分支
+   —— 第一版测试就是这么红的（`Expected: 2, Actual: 3`），改成 `MaxAgeDays = 10000` 才单测到份数阀。
+3. **`status` 只数对得上名字的报告**。用户手工放进 `reports/` 的说明文件既不是证据也不该占「30 份」名额，
+   数进来会让上限看起来悄悄失效。
+4. **`reportCount` 的 `null` ≠ `0`**：目录读不到是 `null`，目录不存在/空是 `0`（同 §138 的坑 3）。
+5. UI 字段总数断言（`UiConfigViewTests`）又一次跟着改（`27 + 2` → `29 + 2`）——
+   这是**新增字段**的正常更新，不是放宽断言。
+
+### 139.5 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（并行全量，连跑 3 轮）：**1920 项 = 1888 通过 / 32 跳过 / 0 失败**
+  （前几轮各红 1–3 个既有偶发：`IpcSessionHostTests.ListTasks_Limit超上限`、
+  `HostCliMonitorTests.变化提示会触发一轮同步`、`AtomicFileReplaceTests.目标一直被占用`、
+  `MemoryAcceptanceToolTests.采样器_单点样本`、`AutoSyncIpcTests` —— 全是时间敏感用例，
+  单跑全绿、重跑全量即绿，属 §123.3 / 待办 #33 已登记的既有 flake，与本次改动无关。）
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 新增测试 `tests/FileSync.Tests/AuditReportRetentionPolicyTests.cs`（**25 项**）：
+  默认值与「只有一套口径」/ 映射 / CLI 两阈值 + 只给一项补齐 + 5 种非法值 / 落盘往返 /
+  配置校验（0 与负）/ status JSON 与文本 + 只数自己的报告 / 安全纪律 / UI 四条。
+- `UiConfigViewTests.打开已有配置_显示全部字段与排除规则` 字段数断言同步为 `29 + 2`。
+
+### 139.6 待办 #24 收口状态
+
+本章只落第 ④ 条（审计报告保留阈值可配）；①–③ 见 §140–§142，整条收口状态见 §143。
+`docs/已知限制.md` §1.2–1.4 与 §4.1 里的「没有 CLI 入口 / 阈值不可配置」在四条都落地后过时了
+—— 但 `docs/` 是只读的，留待文档同步那一刀统一改。

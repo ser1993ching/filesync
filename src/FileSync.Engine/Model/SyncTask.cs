@@ -51,6 +51,15 @@ public sealed record SyncTask
     public StateDirectoryPolicy StateDirectory { get; init; } = new();
 
     /// <summary>
+    /// 审计报告保留策略（份数上限 / 保留天数）；默认 30 份 / 90 天。
+    ///
+    /// 任务级一份：报告落在 <c>&lt;任务数据目录&gt;/reports/</c>。
+    /// 不可空的原因：这里已经是「生效值」，引擎与 Host 读同一个数，
+    /// 「未配置」这件事在 <c>TaskDefinition</c> 层就已经解析完了。
+    /// </summary>
+    public AuditReportRetentionPolicy AuditReportRetention { get; init; } = new();
+
+    /// <summary>
     /// 排除规则（T4.5）：这些相对路径**在判定表里不存在**。
     ///
     /// ★ 语义边界（写在这里是为了让每个读到这个字段的人都先看到）：

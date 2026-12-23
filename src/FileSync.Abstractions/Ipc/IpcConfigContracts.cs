@@ -66,6 +66,13 @@ public sealed record TaskConfig
     /// </summary>
     public StateDirectoryPolicy? StateDirectory { get; init; }
 
+    /// <summary>
+    /// 审计报告保留策略（份数上限 / 保留天数）。
+    ///
+    /// 空 = 用默认值（30 份 / 90 天）。任务级一份（报告落在任务数据目录的 <c>reports/</c>，不逐侧）。
+    /// </summary>
+    public AuditReportRetentionPolicy? AuditReportRetention { get; init; }
+
     /// <summary>传输并发上限。</summary>
     public int MaxTransferConcurrency { get; init; } = 1;
 

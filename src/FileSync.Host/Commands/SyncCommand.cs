@@ -227,6 +227,10 @@ public static class SyncCommand
                         ["deleteFailed"] = purge.DeleteFailed,
                         ["skippedWithoutAudit"] = purge.SkippedWithoutAudit,
                         ["unrecognized"] = purge.Unrecognized,
+                        ["maxReports"] = FileSync.Abstractions.State.AuditReportRetentionPolicy
+                            .Effective(definition.AuditReportRetention).MaxReports,
+                        ["maxAgeDays"] = FileSync.Abstractions.State.AuditReportRetentionPolicy
+                            .Effective(definition.AuditReportRetention).MaxAgeDays,
                         ["warning"] = purge.Failure,
                     },
                 ["plan"] = new JsonObject
@@ -277,7 +281,7 @@ public static class SyncCommand
                 "sync",
                 payload,
                 diagnostics,
-                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath, purge));
+                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath, purge, definition.AuditReportRetention));
         }
     }
 
@@ -383,7 +387,7 @@ public static class SyncCommand
                     Path.GetDirectoryName(auditReportPath)!,
                     workspace.Journal,
                     definition.TaskId,
-                    new AuditReportWriter.RetentionOptions(),
+                    AuditReportWriter.RetentionOptions.FromPolicy(definition.AuditReportRetention),
                     ct)
                 .ConfigureAwait(false);
 
@@ -433,7 +437,8 @@ public static class SyncCommand
         string auditSource,
         bool auditOverridden,
         string? auditReportPath,
-        AuditReportWriter.PurgeResult? purge)
+        AuditReportWriter.PurgeResult? purge,
+        FileSync.Abstractions.State.AuditReportRetentionPolicy? retentionPolicy)
     {
         var lines = new List<string>
         {
@@ -487,8 +492,10 @@ public static class SyncCommand
             {
                 var byCount = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonCount);
                 var byAge = purge.Candidates.Count(item => item.Reason == AuditReportWriter.ReasonAge);
+                var retention = FileSync.Abstractions.State.AuditReportRetentionPolicy.Effective(retentionPolicy);
                 lines.Add(
-                    $"已按保留策略清理 {purge.Deleted} 份旧审计报告（超出份数上限 {byCount} 份 / 超出保留天数 {byAge} 份）；"
+                    $"已按保留策略（{retention.MaxReports} 份 / {retention.MaxAgeDays} 天）清理 {purge.Deleted} 份旧审计报告"
+                    + $"（超出份数上限 {byCount} 份 / 超出保留天数 {byAge} 份）；"
                     + "删除前已写入 journal（AuditReportPurged）。");
             }
 

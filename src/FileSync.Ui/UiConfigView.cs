@@ -78,6 +78,11 @@ public sealed class UiConfigView
     private string _stateDirMinAge = string.Empty;
     private string _stateDirMaxFiles = string.Empty;
 
+    // 审计报告保留策略（待办 #24 ④）：份数上限 / 保留天数。
+    // 两项都留空 = 未配置（用默认值）；改任何一项 = 整份策略显式化。
+    private string _auditRetentionMaxReports = string.Empty;
+    private string _auditRetentionMaxAgeDays = string.Empty;
+
     private string? _editKey;
     private bool _addingRule;
 
@@ -421,6 +426,14 @@ public sealed class UiConfigView
                 _editKey = field.Key;
                 return _stateDirMaxFiles;
 
+            case "auditRetentionMaxReports":
+                _editKey = field.Key;
+                return _auditRetentionMaxReports;
+
+            case "auditRetentionMaxAgeDays":
+                _editKey = field.Key;
+                return _auditRetentionMaxAgeDays;
+
             case "auditInterval":
                 _editKey = field.Key;
                 return _draft.AuditIntervalText ?? string.Empty;
@@ -546,6 +559,14 @@ public sealed class UiConfigView
 
             case "stateDirMaxFiles":
                 _stateDirMaxFiles = text;
+                break;
+
+            case "auditRetentionMaxReports":
+                _auditRetentionMaxReports = text;
+                break;
+
+            case "auditRetentionMaxAgeDays":
+                _auditRetentionMaxAgeDays = text;
                 break;
 
             case "auditInterval":
@@ -730,6 +751,17 @@ public sealed class UiConfigView
             return false;
         }
 
+        // 审计报告保留策略（待办 #24 ④）：两项都空 = 未配置（用默认）；改一项 = 整份显式化。
+        if (!TryBuildAuditReportRetention(
+                _auditRetentionMaxReports,
+                _auditRetentionMaxAgeDays,
+                out var auditRetention,
+                out var auditRetentionError))
+        {
+            error = auditRetentionError;
+            return false;
+        }
+
         config = _draft with
         {
             TaskId = (_draft.TaskId ?? string.Empty).Trim(),
@@ -746,7 +778,67 @@ public sealed class UiConfigView
             RecycleCleanupA = recycleA,
             RecycleCleanupB = recycleB,
             StateDirectory = stateDirectory,
+            AuditReportRetention = auditRetention,
             Exclude = [.. _excludes],
+        };
+
+        return true;
+    }
+
+    /// <summary>
+    /// 把两个输入框拼成审计报告保留策略（待办 #24 ④）。
+    ///
+    /// 两项都空 → 输出 null（未配置，Host 侧用默认 30 份 / 90 天）；
+    /// 只填一项 → 另一项用默认值补齐。两项都必须 ≥ 1：
+    /// 0 份 = 一份不留、0 天 = 刚写的也算过期，等于把「保留」变成「全删」。
+    /// </summary>
+    private static bool TryBuildAuditReportRetention(
+        string maxReportsText,
+        string maxAgeDaysText,
+        out AuditReportRetentionPolicy? policy,
+        out string? error)
+    {
+        policy = null;
+        error = null;
+
+        var defaults = new AuditReportRetentionPolicy();
+
+        if (string.IsNullOrWhiteSpace(maxReportsText) && string.IsNullOrWhiteSpace(maxAgeDaysText))
+        {
+            return true;
+        }
+
+        var maxReports = defaults.MaxReports;
+        var maxAgeDays = defaults.MaxAgeDays;
+
+        if (!string.IsNullOrWhiteSpace(maxReportsText))
+        {
+            if (!int.TryParse(maxReportsText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedReports)
+                || parsedReports < 1)
+            {
+                error = $"审计报告保留份数必须是 ≥ 1 的整数（0 会把刚写的报告也删掉）。当前输入「{maxReportsText.Trim()}」。";
+                return false;
+            }
+
+            maxReports = parsedReports;
+        }
+
+        if (!string.IsNullOrWhiteSpace(maxAgeDaysText))
+        {
+            if (!int.TryParse(maxAgeDaysText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedDays)
+                || parsedDays < 1)
+            {
+                error = $"审计报告保留天数必须是 ≥ 1 的整数（0 会把刚写的报告也当成过期）。当前输入「{maxAgeDaysText.Trim()}」。";
+                return false;
+            }
+
+            maxAgeDays = parsedDays;
+        }
+
+        policy = new AuditReportRetentionPolicy
+        {
+            MaxReports = maxReports,
+            MaxAgeDays = maxAgeDays,
         };
 
         return true;
@@ -977,6 +1069,8 @@ public sealed class UiConfigView
             "stateDirMaxMb" => "任务状态目录总量上限（MB）；0 = 不限。留空 = 默认 4096 MB（4 GB）。",
             "stateDirMinAge" => "状态目录里「不在用中」的年龄门槛（分钟）；不足这个时长的文件本轮跳过。留空 = 默认 10 分钟。",
             "stateDirMaxFiles" => "状态目录单轮最多清理几个文件（≥ 1）。留空 = 默认 200。",
+            "auditRetentionMaxReports" => "审计报告最多保留几份（≥ 1，含刚写的那份）。留空 = 默认 30 份。",
+            "auditRetentionMaxAgeDays" => "审计报告最多保留几天（≥ 1）。留空 = 默认 90 天。",
             "auditInterval" => "周期对账间隔（如 24h / 90m / 7d）；留空 = 不启用。",
             "auditMaxRuns" => "距上次审计最多允许跑多少轮；留空 = 默认 24。",
             "credentialA" => "A 侧凭据目标名（仅远端共享可设；只存目标名，不存密钥）。",
@@ -1017,6 +1111,23 @@ public sealed class UiConfigView
         LoadRecycleTexts(ref _recycleMaxMbB, ref _recycleDaysB, ref _recycleEntriesB, config.RecycleCleanupB);
 
         LoadStateDirectoryTexts(config.StateDirectory);
+        LoadAuditReportRetentionTexts(config.AuditReportRetention);
+    }
+
+    /// <summary>
+    /// 把审计报告保留策略灌进两个输入框（null = 未配置 → 两个框都空）。
+    /// </summary>
+    private void LoadAuditReportRetentionTexts(AuditReportRetentionPolicy? policy)
+    {
+        if (policy is null)
+        {
+            _auditRetentionMaxReports = string.Empty;
+            _auditRetentionMaxAgeDays = string.Empty;
+            return;
+        }
+
+        _auditRetentionMaxReports = policy.MaxReports.ToString(CultureInfo.InvariantCulture);
+        _auditRetentionMaxAgeDays = policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -1068,7 +1179,7 @@ public sealed class UiConfigView
     }
 
     /// <summary>主字段数（不含排除规则）。</summary>
-    private const int MainFieldCountValue = 27;
+    private const int MainFieldCountValue = 29;
 
     private int MainFieldCount => MainFieldCountValue;
 
@@ -1105,6 +1216,17 @@ public sealed class UiConfigView
             new("stateDirMaxMb", "状态目录上限（MB）", DisplayStateDirMb(_stateDirMaxMb), UiConfigFieldKind.Text),
             new("stateDirMinAge", "状态目录年龄门槛（分钟）", DisplayStateDirAge(_stateDirMinAge), UiConfigFieldKind.Text),
             new("stateDirMaxFiles", "状态目录单轮文件数", DisplayStateDirFiles(_stateDirMaxFiles), UiConfigFieldKind.Text),
+            // 审计报告保留（待办 #24 ④）同样放最后：既有字段下标一个不动。
+            new(
+                "auditRetentionMaxReports",
+                "审计报告保留份数",
+                string.IsNullOrEmpty(_auditRetentionMaxReports) ? "（默认 30）" : _auditRetentionMaxReports,
+                UiConfigFieldKind.Text),
+            new(
+                "auditRetentionMaxAgeDays",
+                "审计报告保留天数",
+                string.IsNullOrEmpty(_auditRetentionMaxAgeDays) ? "（默认 90）" : _auditRetentionMaxAgeDays,
+                UiConfigFieldKind.Text),
         };
 
         for (var i = 0; i < _excludes.Count; i++)

@@ -154,6 +154,7 @@ public sealed class TaskConfigService
             RecycleCleanupA = config.RecycleCleanupA,
             RecycleCleanupB = config.RecycleCleanupB,
             StateDirectory = config.StateDirectory,
+            AuditReportRetention = config.AuditReportRetention,
             MaxTransferConcurrency = config.MaxTransferConcurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
             AuditIntervalText = auditInterval is { } parsedInterval
@@ -304,6 +305,18 @@ public sealed class TaskConfigService
             && left.MaxFilesPerPass == right.MaxFilesPerPass;
     }
 
+    /// <summary>审计报告保留策略比较：两个都空 = 相同；一空一不空 = 不同（null = 用默认值）。</summary>
+    private static bool SameAuditReportRetention(AuditReportRetentionPolicy? left, AuditReportRetentionPolicy? right)
+    {
+        if (left is null || right is null)
+        {
+            return left is null && right is null;
+        }
+
+        return left.MaxReports == right.MaxReports
+            && left.MaxAgeDays == right.MaxAgeDays;
+    }
+
     private static bool SameConfig(TaskConfig left, TaskConfig right) =>
         string.Equals(left.TaskId, right.TaskId, StringComparison.Ordinal)
         && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
@@ -319,6 +332,7 @@ public sealed class TaskConfigService
         && SameRecyclePolicy(left.RecycleCleanupA, right.RecycleCleanupA)
         && SameRecyclePolicy(left.RecycleCleanupB, right.RecycleCleanupB)
         && SameStateDirectoryPolicy(left.StateDirectory, right.StateDirectory)
+        && SameAuditReportRetention(left.AuditReportRetention, right.AuditReportRetention)
         && left.MaxTransferConcurrency == right.MaxTransferConcurrency
         && string.Equals(left.AuditIntervalText, right.AuditIntervalText, StringComparison.Ordinal)
         && left.AuditMaxRuns == right.AuditMaxRuns

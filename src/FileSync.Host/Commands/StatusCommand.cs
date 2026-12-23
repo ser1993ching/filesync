@@ -76,6 +76,12 @@ public static class StatusCommand
         // 生效策略：未配置 = 默认值（4 GB / 10 分钟 / 200 个文件）。
         var stateDirectoryPolicy = definition.StateDirectory ?? new StateDirectoryPolicy();
 
+        // 审计报告目录与保留策略（待办 #24 ④）：份数 + 生效阈值。
+        // 统计不出来时为 null（目录读不到），不是 0。
+        var reportsPath = Path.Combine(stateRoot, AuditReportWriter.ReportsDirectoryName);
+        var auditReportCount = CountAuditReports(reportsPath);
+        var auditReportRetention = AuditReportRetentionPolicy.Effective(definition.AuditReportRetention);
+
         // 生效落点（待办 #29 第 3 条）：stateRoots 显示的是**配置值**（null = 用默认落点），
         // effectiveStateRoots 显示**实际生效**的路径（默认 = <root>\.filesync-trash）。
         //
@@ -150,6 +156,15 @@ public static class StatusCommand
                 ["minimumAgeMinutes"] = stateDirectoryPolicy.MinimumAgeMinutes,
                 ["maxFilesPerPass"] = stateDirectoryPolicy.MaxFilesPerPass,
             },
+
+            // 审计报告保留策略（待办 #24 ④）：reportCount 为 null = 统计不出来，不是 0。
+            ["auditReportRetention"] = new JsonObject
+            {
+                ["configured"] = definition.AuditReportRetention is not null,
+                ["reportCount"] = auditReportCount,
+                ["maxReports"] = auditReportRetention.MaxReports,
+                ["maxAgeDays"] = auditReportRetention.MaxAgeDays,
+            },
             // journalBytes 是既有稳定字段（默认那份），**保留不改**：破坏既有 --json 字段等于破坏契约。
             // journals 是 Card J 新增的三份字节，default 与 journalBytes 恒相等。
             ["journalBytes"] = journalBytes,
@@ -217,6 +232,7 @@ public static class StatusCommand
                 $"  journal：{journalBytes / 1024d:0.0} KB（只增不减；可用 journal --compact 压缩）",
                 .. DescribeJournalLines(definition, journalBytesA, journalBytesB),
                 .. DescribeStateDirectoryLines(stateDirectoryUsage, stateDirectoryPolicy),
+                .. DescribeAuditReportRetentionLines(auditReportCount, auditReportRetention),
                 .. DescribeAuditLines(definition, audit, auditDecision, auditSource),
                 .. DescribeAutoSyncLines(definition),
             ]);
@@ -286,6 +302,60 @@ public static class StatusCommand
         [
             $"  状态目录：{usageText}（上限 {limitText}；"
                 + $"年龄门槛 {policy.MinimumAgeMinutes} 分钟，单轮最多删 {policy.MaxFilesPerPass} 个文件）",
+        ];
+    }
+
+    /// <summary>
+    /// 报告目录里「本策略认得的」报告份数（待办 #24 ④）。
+    ///
+    /// ★ 只数**对得上名字**的（<c>audit-&lt;UTC&gt;.md</c>）：用户手工放进来的说明文件不是报告，
+    /// 数进来会让「30 份上限」看起来悄悄失效。
+    /// **null = 统计不出来**（目录读不到），不是 0：两者处置完全不同。
+    /// 目录不存在算 0（还没产生报告）。
+    /// </summary>
+    private static int? CountAuditReports(string directory)
+    {
+        try
+        {
+            if (!Directory.Exists(directory))
+            {
+                return 0;
+            }
+
+            var count = 0;
+            foreach (var path in Directory.EnumerateFiles(directory))
+            {
+                if (AuditReportWriter.TryParseReportName(Path.GetFileName(path), out _))
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 审计报告保留的文本展示（待办 #24 ④）。
+    ///
+    /// 说清两件事：**现在有几份**、**阈值是几份 / 几天**。
+    /// </summary>
+    private static List<string> DescribeAuditReportRetentionLines(
+        int? reportCount,
+        AuditReportRetentionPolicy policy)
+    {
+        var countText = reportCount is { } counted
+            ? $"{counted} 份"
+            : "统计不出来（目录读不到）";
+
+        return
+        [
+            $"  审计报告：{countText}（上限 {policy.MaxReports} 份 / {policy.MaxAgeDays} 天；"
+                + "超出即按最旧清理，删前写 journal）",
         ];
     }
 

@@ -93,6 +93,7 @@ public static class TaskValidation
         ValidateRecyclePolicy(definition.RecycleCleanupA, "A");
         ValidateRecyclePolicy(definition.RecycleCleanupB, "B");
         ValidateStateDirectoryPolicy(definition.StateDirectory);
+        ValidateAuditReportRetention(definition.AuditReportRetention);
 
         var rootA = NormalizeRoot(definition.RootA, "A", resolver);
         var rootB = NormalizeRoot(definition.RootB, "B", resolver);
@@ -116,6 +117,32 @@ public static class TaskValidation
                 throw new TaskConfigurationException(
                     $"任务数据目录「{Path.GetFullPath(stateRoot)}」与同步 root「{root}」重叠，拒绝运行（F15）。");
             }
+        }
+    }
+
+    /// <summary>
+    /// 校验审计报告保留策略（待办 #24 ④）。
+    ///
+    /// 两个阈值都是「≥ 1」：0 意味着「一份都不留」，那等于把功能关掉，不是一种保留策略
+    /// （与回收区字节上限不同的地方：回收区 0 是「不限」，这里 0 是「全删」，所以一律拒绝）。
+    /// </summary>
+    private static void ValidateAuditReportRetention(AuditReportRetentionPolicy? policy)
+    {
+        if (policy is null)
+        {
+            return;
+        }
+
+        if (policy.MaxReports < 1)
+        {
+            throw new TaskConfigurationException(
+                $"审计报告保留份数必须 ≥ 1（当前 {policy.MaxReports}）；至少要留本轮刚写的那份。");
+        }
+
+        if (policy.MaxAgeDays < 1)
+        {
+            throw new TaskConfigurationException(
+                $"审计报告保留天数必须 ≥ 1（当前 {policy.MaxAgeDays}）；0 会把刚写的报告也当成过期。");
         }
     }
 

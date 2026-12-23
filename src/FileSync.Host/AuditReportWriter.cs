@@ -51,10 +51,15 @@ public static partial class AuditReportWriter
     public const string ReportsDirectoryName = "reports";
 
     /// <summary>默认保留份数（含本轮刚写的那份）。超出即按「最旧优先」清理。</summary>
-    public const int DefaultMaxReports = 30;
+    /// <remarks>
+    /// 真实的默认值住在 <see cref="FileSync.Abstractions.State.AuditReportRetentionPolicy"/>（待办 #24 ④）：
+    /// 它同时是用户配置与运行时策略，两个阈值只能有**一个**权威默认值。
+    /// 这里保留同名字段只为不破坏既有调用方（测试直接构造 <see cref="RetentionOptions"/>）。
+    /// </remarks>
+    public const int DefaultMaxReports = AuditReportRetentionPolicy.DefaultMaxReports;
 
     /// <summary>默认保留天数。**还没到期**的报告才留；到期即清。两层阈值任一满足就清。</summary>
-    public const int DefaultMaxAgeDays = 90;
+    public const int DefaultMaxAgeDays = AuditReportRetentionPolicy.DefaultMaxAgeDays;
 
     /// <summary>清理理由：超出份数上限。</summary>
     public const string ReasonCount = "count";
@@ -83,6 +88,24 @@ public static partial class AuditReportWriter
 
         /// <summary>判断「多久以前」的当前时刻（可注入，便于用例不靠等 90 天）。</summary>
         public DateTimeOffset NowUtc { get; init; } = DateTimeOffset.UtcNow;
+
+        /// <summary>
+        /// 从任务配置（<see cref="AuditReportRetentionPolicy"/>）构造运行时选项。
+        ///
+        /// 唯一的换算点：CLI / UI 写的是 policy，清理器吃的是 options，
+        /// 两边不许各写一遍映射（那样 UI 显示 30 份、清理器按别的数删，谁也发现不了）。
+        /// </summary>
+        public static RetentionOptions FromPolicy(AuditReportRetentionPolicy? configured, DateTimeOffset? nowUtc = null)
+        {
+            var policy = AuditReportRetentionPolicy.Effective(configured);
+
+            return new RetentionOptions
+            {
+                MaxReports = policy.MaxReports,
+                MaxAgeDays = policy.MaxAgeDays,
+                NowUtc = nowUtc ?? DateTimeOffset.UtcNow,
+            };
+        }
     }
 
     /// <summary>一份被清理的报告（= 审计记录里的载荷）。</summary>

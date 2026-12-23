@@ -85,6 +85,18 @@ public sealed record TaskDefinition
     public StateDirectoryPolicy? StateDirectory { get; init; }
 
     /// <summary>
+    /// 审计报告保留策略（份数上限 / 保留天数）。
+    ///
+    /// 为空时用默认值（30 份 / 90 天）。**任务级一份**：审计报告落在
+    /// <c>&lt;任务数据目录&gt;/reports/</c>，每个任务一个目录。
+    ///
+    /// ★ 这两个阈值只决定「删多少」，不决定「删什么」：
+    /// 只删本工具自己产出的 <c>audit-*.md</c>、删前先落 journal 审计记录
+    /// （<c>AuditReportPurged</c>）—— 两条纪律不随配置放宽。
+    /// </summary>
+    public AuditReportRetentionPolicy? AuditReportRetention { get; init; }
+
+    /// <summary>
     /// 旧版字段（保留只为识别与拒绝）。
     ///
     /// 历史上 <c>--no-recycle</c> 会写 <c>false</c>，但引擎从未读过它 ——

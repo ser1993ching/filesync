@@ -44,8 +44,8 @@ public sealed class UiConfigViewTests
         Assert.Equal("t1", view.TaskId);
         Assert.False(view.IsNew);
         Assert.False(view.Dirty);
-        // 27 个主字段（待办 #32 新增了 3 个状态目录瘦身字段）+ 2 条排除规则。
-        Assert.Equal(27 + 2, view.Fields.Count);
+        // 29 个主字段（待办 #32 新增 3 个状态目录瘦身字段、#24 ④ 新增 2 个审计报告保留字段）+ 2 条排除规则。
+        Assert.Equal(29 + 2, view.Fields.Count);
         Assert.Equal("任务一", view.SelectedField!.Value);
         Assert.Contains("*.tmp", view.Fields.Select(f => f.Value));
         Assert.Contains("build/", view.Fields.Select(f => f.Value));

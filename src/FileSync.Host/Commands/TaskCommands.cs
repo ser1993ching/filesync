@@ -26,6 +26,7 @@ public static class TaskCommands
             "recycle-days-a", "recycle-days-b",
             "recycle-max-entries-a", "recycle-max-entries-b",
             "state-dir-max-mb", "state-dir-min-age-minutes", "state-dir-max-files",
+            "audit-retention-max-reports", "audit-retention-max-age-days",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
             "auto-sync-interval",
         ],
@@ -317,6 +318,12 @@ public static class TaskCommands
             return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, stateDirectoryError!);
         }
 
+        // 审计报告保留策略（待办 #24 ④）：两个阈值都可以不给，给一项则另一项用默认值。
+        if (!TryParseAuditReportRetention(parsed, out var auditRetention, out var auditRetentionError))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, auditRetentionError!);
+        }
+
         var definition = new TaskDefinition
         {
             TaskId = taskId,
@@ -332,6 +339,7 @@ public static class TaskCommands
             RecycleCleanupA = recycleA,
             RecycleCleanupB = recycleB,
             StateDirectory = stateDirectory,
+            AuditReportRetention = auditRetention,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
             AuditIntervalTicks = auditInterval?.Ticks,
@@ -392,6 +400,7 @@ public static class TaskCommands
             },
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
             ["stateDirectory"] = StateDirectoryPolicyJson(definition.StateDirectory),
+            ["auditReportRetention"] = AuditReportRetentionJson(definition.AuditReportRetention),
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
             ["credentialA"] = definition.CredentialTargetA,
@@ -435,6 +444,16 @@ public static class TaskCommands
                 + " 分钟 / 单轮 "
                 + stateDirectoryEffective.MaxFilesPerPass.ToString(CultureInfo.InvariantCulture)
                 + " 个文件");
+
+        // 审计报告保留策略（待办 #24 ④）：同上 —— 配了就回显，没配就说默认值。
+        var auditRetentionEffective = AuditReportRetentionPolicy.Effective(definition.AuditReportRetention);
+        lines.Add(definition.AuditReportRetention is null
+            ? "  审计报告保留：默认（30 份 / 90 天；超出即按最旧清理，删前写 journal）"
+            : "  审计报告保留："
+                + auditRetentionEffective.MaxReports.ToString(CultureInfo.InvariantCulture)
+                + " 份 / "
+                + auditRetentionEffective.MaxAgeDays.ToString(CultureInfo.InvariantCulture)
+                + " 天（超出即按最旧清理，删前写 journal）");
 
         // 自动同步：**把默认开这件事说出来**。
         // 用户没给任何开关时它也是开的 —— 不说一声的话，
@@ -548,6 +567,8 @@ public static class TaskCommands
 
                 // 状态目录瘦身策略（待办 #32）：null = 未配置（用默认 4 GB / 10 分钟 / 200 个文件）。
                 ["stateDirectory"] = StateDirectoryPolicyJson(task.StateDirectory),
+                // 审计报告保留策略（待办 #24 ④）：null = 未配置（用默认 30 份 / 90 天）。
+                ["auditReportRetention"] = AuditReportRetentionJson(task.AuditReportRetention),
                 ["auditInterval"] = task.AuditIntervalText,
                 ["auditMaxRuns"] = EffectiveAuditMaxRuns(task),
                 ["credentialA"] = task.CredentialTargetA,
@@ -841,6 +862,84 @@ public static class TaskCommands
             MaxTotalBytes = maxBytes,
             MinimumAgeMinutes = age,
             MaxFilesPerPass = files,
+        };
+
+        return true;
+    }
+
+    /// <summary>
+    /// 审计报告保留策略 → JSON（待办 #24 ④）。
+    ///
+    /// 与 <see cref="StateDirectoryPolicyJson"/> 同一套契约：null（未配置）时回填**生效值**，
+    /// 用 <c>configured: false</c> 标出「这是默认值，不是我配的」。
+    /// </summary>
+    private static JsonObject AuditReportRetentionJson(AuditReportRetentionPolicy? policy)
+    {
+        var effective = AuditReportRetentionPolicy.Effective(policy);
+
+        return new JsonObject
+        {
+            ["configured"] = policy is not null,
+            ["maxReports"] = effective.MaxReports,
+            ["maxAgeDays"] = effective.MaxAgeDays,
+        };
+    }
+
+    /// <summary>
+    /// 解析审计报告保留策略（<c>--audit-retention-max-reports</c> / <c>--audit-retention-max-age-days</c>）。
+    ///
+    /// 两项都没给 → 输出 null（表示「未配置」，用默认值 30 份 / 90 天）；
+    /// 给了任意一项 → 另一项用默认值补齐。两项都必须 ≥ 1：
+    /// 0 份 = 一份都不留、0 天 = 刚写的也算过期，那等于把「保留」变成「全删」，不接受。
+    /// </summary>
+    private static bool TryParseAuditReportRetention(
+        CliParseResult parsed,
+        out AuditReportRetentionPolicy? policy,
+        out string? error)
+    {
+        var defaults = new AuditReportRetentionPolicy();
+        policy = null;
+        error = null;
+
+        var maxReportsText = parsed.Value("audit-retention-max-reports");
+        var maxAgeDaysText = parsed.Value("audit-retention-max-age-days");
+
+        if (maxReportsText is null && maxAgeDaysText is null)
+        {
+            return true;
+        }
+
+        var maxReports = defaults.MaxReports;
+        var maxAgeDays = defaults.MaxAgeDays;
+
+        if (maxReportsText is not null)
+        {
+            if (!int.TryParse(maxReportsText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedReports)
+                || parsedReports < 1)
+            {
+                error = $"--audit-retention-max-reports 必须是 ≥ 1 的整数（0 会把刚写的报告也删掉）。当前值：「{maxReportsText}」。";
+                return false;
+            }
+
+            maxReports = parsedReports;
+        }
+
+        if (maxAgeDaysText is not null)
+        {
+            if (!int.TryParse(maxAgeDaysText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDays)
+                || parsedDays < 1)
+            {
+                error = $"--audit-retention-max-age-days 必须是 ≥ 1 的整数（0 会把刚写的报告也当成过期）。当前值：「{maxAgeDaysText}」。";
+                return false;
+            }
+
+            maxAgeDays = parsedDays;
+        }
+
+        policy = new AuditReportRetentionPolicy
+        {
+            MaxReports = maxReports,
+            MaxAgeDays = maxAgeDays,
         };
 
         return true;
