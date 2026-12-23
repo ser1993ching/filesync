@@ -678,6 +678,8 @@ public sealed class SyncEngineEndToEndTests : IDisposable
 
         public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
             inner.MoveAsync(source, target, replaceExisting, ct);
+        public ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct) =>
+                inner.MoveDirectoryAsync(source, target, ct);
 
         public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct) =>
             inner.MoveToRecycleAsync(source, recyclePath, ct);

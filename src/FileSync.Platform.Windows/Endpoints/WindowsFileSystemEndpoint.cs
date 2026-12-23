@@ -664,6 +664,54 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     // ---------------------------------------------------------------- 移动
 
     /// <summary>
+    /// 把源目录整棵搬到目标位置（同卷改名，**只支持目录**）。
+    ///
+    /// 语义与 <see cref="MoveAsync"/> 有意不同：
+    /// <list type="bullet">
+    /// <item><b>没有 replaceExisting</b>：目标已存在就失败。目录「替换」只能靠删，不提供；</item>
+    /// <item><b>源必须是目录</b>：源是文件或不存在 → 失败（分不清就无法让上层退回复制路径）；</item>
+    /// <item><b>不跨卷</b>：跨卷会退化成递归复制 + 删，慢且中途失败留半掩，直接失败让上层退回复制路径。</item>
+    /// </list>
+    /// </summary>
+    public async ValueTask<MoveResult> MoveDirectoryAsync(
+        RelativePath source,
+        RelativePath target,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var sourceAbsolute = Resolve(source);
+        var targetAbsolute = Resolve(target);
+
+        try
+        {
+            if (!Directory.Exists(sourceAbsolute))
+            {
+                return FailedMove(
+                    File.Exists(sourceAbsolute) ? EndpointErrorKind.PermanentIo : EndpointErrorKind.NotFound,
+                    File.Exists(sourceAbsolute)
+                        ? $"源路径是文件不是目录，拒绝目录搬移：{source}"
+                        : $"源目录不存在：{source}");
+            }
+
+            // 目标已存在一律拒绝（目录没有原子替换语义，见接口注释）。
+            if (Directory.Exists(targetAbsolute) || File.Exists(targetAbsolute))
+            {
+                return FailedMove(EndpointErrorKind.PermanentIo, $"目标路径已存在，拒绝目录搬移（不得覆盖）：{target}");
+            }
+
+            Directory.Move(sourceAbsolute, targetAbsolute);
+            await Task.CompletedTask;
+            return new MoveResult { Succeeded = true, UsedAtomicReplace = false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var translated = Translate(ex, target);
+            return FailedMove(translated.Kind, translated.Message);
+        }
+    }
+
+    /// <summary>
     /// 端点内的移动（改名）。是否允许覆盖取决于端点能力：
     /// 有原子替换能力时按 Windows 语义覆盖；没有时目标已存在就失败，绝不静默覆盖他人文件。
     /// </summary>

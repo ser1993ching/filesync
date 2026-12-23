@@ -149,6 +149,23 @@ public interface IFileSystemEndpoint
     /// </summary>
     ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct);
 
+    /// <summary>
+    /// 把源**目录**整棵移动到目标位置（同一端点内，一次改名，不逐个搬子项）。
+    ///
+    /// ### 与 <see cref="MoveAsync"/> 的分工
+    ///
+    /// <see cref="MoveAsync"/> 只管文件（目标端实现走 <c>File.Move</c>，给目录会报错）。
+    /// 目录必须走这一条：把目录当文件搬会得到一个「空目录」或直接失败，
+    /// 而逐个子项搬是 N 次系统调用 —— 那正是本特性要消灭的成本。
+    ///
+    /// ### 目标已存在一律失败，**没有** replaceExisting
+    ///
+    /// 文件移动的 <c>replaceExisting</c> 存在的意义是「临时文件原子替换正式文件」。
+    /// 目录替换没有任何正当用途（覆盖一棵目录 = 删掉用户的东西），
+    /// 所以这里**不提供**这个开关：目标已存在就是失败，绝不覆盖。
+    /// </summary>
+    ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct);
+
     /// <summary>移动到受控回收区，而不是直接删除。</summary>
     ValueTask DeleteAsync(RelativePath path, CancellationToken ct);
 }

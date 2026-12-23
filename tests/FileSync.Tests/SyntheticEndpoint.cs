@@ -113,6 +113,9 @@ public sealed class SyntheticEndpoint : IFileSystemEndpoint
     public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
         throw new NotSupportedException();
 
+    public ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct) =>
+        throw new NotSupportedException();
+
     public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct) =>
         throw new NotSupportedException();
 

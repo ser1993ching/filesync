@@ -167,6 +167,10 @@ internal sealed class RenameDetector
     /// <summary>B 侧的反向索引：终点路径 → 起点路径（理由同 <see cref="_renamedFromOnA"/>）。</summary>
     private readonly Dictionary<string, RelativePath> _renamedFromOnB = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly HashSet<string> _renamedDirectoriesOnA = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly HashSet<string> _renamedDirectoriesOnB = new(StringComparer.OrdinalIgnoreCase);
+
     private int _renamedCount;
 
     /// <summary>被识别出来的重命名 / 移动条数。</summary>
@@ -295,7 +299,15 @@ internal sealed class RenameDetector
         // 把该目录下所有条目的「相对于该目录的路径 + 是否为目录」排序后拼成一个串。
         // 不含长度与时间 —— 目录里的文件很可能同时被同步过（时间戳会被对端改），
         // 但**结构**（叫什么名、在哪一层）在用户挪动目录时是稳定的。
-        TryPairDirectories(candidates, vanishedDirectories, previousPath, currentPath, names, comparison, ct);
+        TryPairDirectories(
+            candidates,
+            vanishedDirectories,
+            previousPath,
+            currentPath,
+            names,
+            side == "a" ? _renamedDirectoriesOnA : _renamedDirectoriesOnB,
+            comparison,
+            ct);
 
         // 4) 文件配对：先按身份（最可靠），剩下的再按指纹。
         //    身份配对要求旧索引里存了身份 —— 那是调用方开启了取身份才会有；
@@ -418,6 +430,7 @@ internal sealed class RenameDetector
         string previousPath,
         string currentPath,
         Dictionary<string, (RelativePath From, RelativePath To)> names,
+        HashSet<string> matchedDirectories,
         StringComparison comparison,
         CancellationToken ct)
     {
@@ -485,6 +498,10 @@ internal sealed class RenameDetector
             {
                 continue;
             }
+
+            // 记成「目录级配对」：阶段 2 目录改名要靠它（子项是 ExpandChildren 补的，
+            // 但只有这个集合里的路径才算「整棵子树被改走了」）。
+            matchedDirectories.Add(from);
 
             ExpandChildren(names, from, to, vanishedSignatures[from].Children);
         }
@@ -608,17 +625,35 @@ internal sealed class RenameDetector
     /// <param name="side">侧别（<c>"a"</c> / <c>"b"</c>）。</param>
     /// <param name="path">路径。</param>
     /// <param name="to">改名后的路径（不是改名起点时为 default）。</param>
-    public bool TryGetRenamedTo(string side, RelativePath path, out RelativePath to)
+    public bool TryGetRenamedTo(string side, RelativePath path, out RelativePath to) =>
+        TryGetRenamedTo(side, path, out to, out _);
+
+    /// <summary>
+    /// 某一侧某条路径是不是「某次改名的起点」，以及那个名字是**文件还是目录**。
+    ///
+    /// 判定层用 <paramref name="isDirectory"/> 给新路径打上 <c>RenamedFromKind</c>：
+    /// 阶段 2 只允许**整棵子树**一起搬的目录改名合成一次 <c>Directory.Move</c>，
+    /// 而「起点在上一轮是目录」不足以证明这件事 —— 必须是被 <c>TryPairDirectories</c>
+    /// 按目录结构签名**配走**的那一条。
+    /// </summary>
+    /// <param name="side">侧别（<c>"a"</c> / <c>"b"</c>）。</param>
+    /// <param name="path">路径。</param>
+    /// <param name="to">改名后的路径（不是改名起点时为 default）。</param>
+    /// <param name="isDirectory">这条起点是不是被当成**目录**配走的。</param>
+    public bool TryGetRenamedTo(string side, RelativePath path, out RelativePath to, out bool isDirectory)
     {
         var names = side == "a" ? _renamedOnA : _renamedOnB;
+        var directories = side == "a" ? _renamedDirectoriesOnA : _renamedDirectoriesOnB;
 
         if (names.TryGetValue(path.Value, out var pair))
         {
             to = pair.To;
+            isDirectory = IsInDirectoryPairing(directories, path.Value);
             return true;
         }
 
         to = default;
+        isDirectory = false;
         return false;
     }
 
@@ -626,17 +661,66 @@ internal sealed class RenameDetector
     /// <param name="side">侧别（<c>"a"</c> / <c>"b"</c>）。</param>
     /// <param name="path">路径。</param>
     /// <param name="from">改名前的路径（不是改名终点时为 default）。</param>
-    public bool TryGetRenamedFrom(string side, RelativePath path, out RelativePath from)
+    public bool TryGetRenamedFrom(string side, RelativePath path, out RelativePath from) =>
+        TryGetRenamedFrom(side, path, out from, out _);
+
+    /// <summary>
+    /// 某一侧某条路径是不是「某次改名的终点」，以及那个起点是**文件还是目录**。
+    ///
+    /// 计划层需要粒度才能决定「这一对能不能合成一次目录改名」：
+    /// 目录起点下的每条子项都是同一棵树的成员，只有全部成员都对得上才允许整棵搬
+    /// （见 <c>RenameMoveRewriter</c> 的目录门）。
+    /// </summary>
+    /// <param name="side">侧别（<c>"a"</c> / <c>"b"</c>）。</param>
+    /// <param name="path">路径。</param>
+    /// <param name="from">改名前的路径（不是改名终点时为 default）。</param>
+    /// <param name="kind">起点的条目类型（<see cref="EntryKind.File"/> / <see cref="EntryKind.Directory"/>）。</param>
+    public bool TryGetRenamedFrom(string side, RelativePath path, out RelativePath from, out EntryKind kind)
     {
         var reverse = side == "a" ? _renamedFromOnA : _renamedFromOnB;
+        var directories = side == "a" ? _renamedDirectoriesOnA : _renamedDirectoriesOnB;
 
         if (reverse.TryGetValue(path.Value, out var value))
         {
             from = value;
+            kind = IsInDirectoryPairing(directories, value.Value) ? EntryKind.Directory : EntryKind.File;
             return true;
         }
 
         from = default;
+        kind = EntryKind.Unknown;
+        return false;
+    }
+
+    /// <summary>
+    /// 一条路径是不是「被目录结构签名配走的那棵树里的条目」：它自己或它的某个祖先
+    /// 在目录配对集合里（<see cref="TryPairDirectories"/> 记的是根，子项由 ExpandChildren 补）。
+    /// </summary>
+    private static bool IsInDirectoryPairing(HashSet<string> directories, string path)
+    {
+        if (directories.Contains(path))
+        {
+            return true;
+        }
+
+        var index = path.Length;
+
+        while (index > 0)
+        {
+            var separator = path.LastIndexOf(RelativePath.Separator, index - 1);
+            if (separator <= 0)
+            {
+                return false;
+            }
+
+            index = separator;
+
+            if (directories.Contains(path[..separator]))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 

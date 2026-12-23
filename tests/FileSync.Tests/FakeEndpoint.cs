@@ -592,6 +592,82 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
     }
 
+    public ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        MoveDirectoryCallCount++;
+
+        if (MoveFailure is not null && MoveFailure(source, target))
+        {
+            return ValueTask.FromResult(new MoveResult
+            {
+                Succeeded = false,
+                UsedAtomicReplace = false,
+                ErrorKind = MoveFailureKind,
+                ErrorMessage = "移动失败（注入）。",
+            });
+        }
+
+        var sourceKey = Key(source);
+        if (!_directories.Contains(sourceKey))
+        {
+            return ValueTask.FromResult(new MoveResult
+            {
+                Succeeded = false,
+                UsedAtomicReplace = false,
+                ErrorKind = _files.ContainsKey(sourceKey) ? EndpointErrorKind.PermanentIo : EndpointErrorKind.NotFound,
+                ErrorMessage = $"源目录不存在: {source}",
+            });
+        }
+
+        var targetKey = Key(target);
+        if (_directories.Contains(targetKey) || _files.ContainsKey(targetKey))
+        {
+            return ValueTask.FromResult(new MoveResult
+            {
+                Succeeded = false,
+                UsedAtomicReplace = false,
+                ErrorKind = EndpointErrorKind.PermanentIo,
+                ErrorMessage = $"目标路径已存在，拒绝目录搬移（不得覆盖）：{target}",
+            });
+        }
+
+        // 整棵搬：目录本身与它底下每条文件、子目录一起改名（真实端点是同卷一次改名）。
+        var movedFiles = _files
+            .Where(pair => pair.Key.StartsWith(sourceKey + "/", StringComparison.Ordinal))
+            .ToList();
+
+        var movedDirectories = _directories
+            .Where(d => d.StartsWith(sourceKey + "/", StringComparison.Ordinal))
+            .ToList();
+
+        foreach (var file in movedFiles)
+        {
+            _files.Remove(file.Key);
+        }
+
+        foreach (var directory in movedDirectories)
+        {
+            _directories.Remove(directory);
+        }
+
+        _directories.Remove(sourceKey);
+        EnsureDirectory(targetKey);
+
+        foreach (var file in movedFiles)
+        {
+            _files[targetKey + file.Key[sourceKey.Length..]] = file.Value;
+        }
+
+        foreach (var directory in movedDirectories)
+        {
+            _directories.Add(targetKey + directory[sourceKey.Length..]);
+        }
+
+        return ValueTask.FromResult(new MoveResult { Succeeded = true, UsedAtomicReplace = false });
+    }
+
     public ValueTask<MoveResult> MoveToRecycleAsync(RelativePath source, RecyclePath recyclePath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -831,6 +907,12 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
         _files.TryGetValue(Normalize(relativePath), out var file) ? file.Content : null;
 
     public bool FileExists(string relativePath) => _files.ContainsKey(Normalize(relativePath));
+
+    /// <summary>目录是否存在（<c>MoveDirectoryAsync</c> 的整棵搬要能验证到它）。</summary>
+    public bool DirectoryExists(string relativePath) => _directories.Contains(Normalize(relativePath));
+
+    /// <summary><c>MoveDirectoryAsync</c> 被真实调用过的次数（跑过多少次「一次搬一棵树」）。</summary>
+    public int MoveDirectoryCallCount { get; private set; }
 
     /// <summary>回收区里是否存在条目。</summary>
     public bool RecycleExists(RecyclePath path) => _recycle.ContainsKey(path.Value);

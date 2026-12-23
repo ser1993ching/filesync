@@ -1057,22 +1057,30 @@ public sealed class SyncEngine
             return plan with
             {
                 MoveCount = 0,
+                DirectoryMoveCount = 0,
                 MoveRewriteDiagnostic = $"改名就地搬移的计划改写失败，本轮退回「复制 + 永久删」：{ex.Message}",
             };
         }
 
         if (!rewrite.Changed)
         {
-            return plan with { MoveCount = 0 };
+            return plan with { MoveCount = 0, DirectoryMoveCount = 0 };
         }
 
         return plan with
         {
-            ItemCount = plan.ItemCount - rewrite.RemovedDeleteCount,
+            ItemCount = plan.ItemCount
+                - rewrite.RemovedDeleteCount
+                - rewrite.RemovedDirectoryDeleteCount
+                - rewrite.RemovedCreateDirectoryCount,
             CopyCount = plan.CopyCount - rewrite.ConvertedCopyCount,
             DeleteCount = plan.DeleteCount - rewrite.RemovedDeleteCount,
-            PermanentDeleteCount = plan.PermanentDeleteCount - rewrite.RemovedPermanentDeleteCount,
+            PermanentDeleteCount = plan.PermanentDeleteCount
+                - rewrite.RemovedPermanentDeleteCount
+                - rewrite.RemovedPermanentDirectoryDeleteCount,
             MoveCount = rewrite.MoveCount,
+            DirectoryMoveCount = rewrite.DirectoryMoveCount,
+            DirectoryDeleteCount = plan.DirectoryDeleteCount - rewrite.RemovedDirectoryDeleteCount,
         };
     }
 
@@ -1263,13 +1271,16 @@ public sealed class SyncEngine
                 {
                     var renameSide = decision.Result.Decision == SyncDecision.CreateOnB ? SideA : SideB;
 
-                    if (detector.TryGetRenamedFrom(renameSide, decision.Path, out var renamedFrom))
+                    if (detector.TryGetRenamedFrom(renameSide, decision.Path, out var renamedFrom, out var renamedFromKind))
                     {
                         yield return decision with
                         {
                             Result = decision.Result with
                             {
                                 RenamedFrom = renamedFrom,
+                                // 粒度线索（阶段 2 目录级搬移）：这一对是「文件改了个名字」
+                                // 还是「整棵目录改了个名字」。计划层据此决定能不能合成一次目录改名。
+                                RenamedFromKind = renamedFromKind,
                                 Reason = $"本路径是「{renamedFrom.Value}」改名后的新位置（同一份文件换了名字）。",
                             },
                         };

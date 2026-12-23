@@ -30,8 +30,11 @@ public static class PlanFormat
     /// 两者都直接决定「能不能把「复制 + 删旧」改成「原地搬名」」，
     /// 旧格式读不出来就没法区分「用户主动删的」与「改名留下的旧副本」——
     /// 宁可拒绝旧计划（触发重扫），也不能猜。
+    ///
+    /// v4：新增 <see cref="SyncPlanItem.MoveSourceIsDirectory"/>（这次搬移是不是整棵目录搬）。
+    /// 读不出来就分不清「搬一个文件」与「搬一棵树」，执行层会拿错口径。
     /// </summary>
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
 
     public static ReadOnlySpan<byte> FileMagic => "FSPLN\0\0\0"u8;
 
@@ -74,6 +77,7 @@ public static class PlanFormat
             + sizeof(int) + alternatePath
             + sizeof(byte)
             + sizeof(int) + moveSourcePath
+            + sizeof(byte)
             + sizeof(byte);
 
         if (buffer.Length < payloadLength + sizeof(int))
@@ -110,6 +114,7 @@ public static class PlanFormat
         buffer[position++] = (byte)item.RetryClass;
         position = WriteString(buffer, position, PathText(item.MoveSourcePath));
         buffer[position++] = item.RenameCleanup ? (byte)1 : (byte)0;
+        buffer[position++] = item.MoveSourceIsDirectory ? (byte)1 : (byte)0;
 
         return position;
     }
@@ -186,6 +191,13 @@ public static class PlanFormat
             throw new InvalidDataException($"计划项改名清理标记无效：{renameCleanupByte}。");
         }
 
+        EnsureAvailable(position, end, sizeof(byte));
+        var moveSourceIsDirectoryByte = buffer[position++];
+        if (moveSourceIsDirectoryByte is not (0 or 1))
+        {
+            throw new InvalidDataException($"计划项目录搬移标记无效：{moveSourceIsDirectoryByte}。");
+        }
+
         if (position != end)
         {
             throw new InvalidDataException($"计划项包含未识别的尾随数据：{end - position} 字节。");
@@ -259,6 +271,7 @@ public static class PlanFormat
             RetryClass = retryClass,
             RenameCleanup = renameCleanupByte == 1,
             MoveSourcePath = moveSourcePath,
+            MoveSourceIsDirectory = moveSourceIsDirectoryByte == 1,
         };
 
         return position;

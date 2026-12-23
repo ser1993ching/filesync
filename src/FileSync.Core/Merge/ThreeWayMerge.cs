@@ -1,3 +1,4 @@
+using FileSync.Abstractions.Endpoints;
 using FileSync.Abstractions.Paths;
 using FileSync.Abstractions.Tasks;
 using FileSync.Core.Model;
@@ -59,6 +60,22 @@ public sealed record MergeResult
     /// 判定层自己不知道「谁改名了」——它只做三方比对。
     /// </summary>
     public RelativePath? RenamedFrom { get; init; }
+
+    /// <summary>
+    /// <see cref="RenamedFrom"/> 是个文件还是目录（阶段 2 目录级搬移用）。
+    ///
+    /// ### 为什么必须要这个字段
+    ///
+    /// 计划层需要知道「这一对改名能不能合成一次目录改名」，而目录改名有自己的硬门：
+    /// **整棵子树里每一条都得当次改名解释**（详案 §5.1.1）。所以计划改写时要按粒度
+    /// 分组统计 —— 分不清粒度就可能把「目录改名 + 里头改了一个文件」当成整棵搬，
+    /// 那会把用户改过的文件版本换掉。
+    ///
+    /// ### 默认值
+    ///
+    /// <see cref="EntryKind.File"/>：阶段 1 的老行为就是文件级，缺省也不破坏它。
+    /// </summary>
+    public EntryKind RenamedFromKind { get; init; } = EntryKind.File;
 }
 
 /// <summary>

@@ -345,6 +345,9 @@ internal sealed class CrashInjectingEndpoint : IFileSystemEndpoint
         return result;
     }
 
+    public ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct) =>
+        _inner.MoveDirectoryAsync(source, target, ct);
+
     public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
         _inner.MoveAsync(source, target, replaceExisting, ct);
 

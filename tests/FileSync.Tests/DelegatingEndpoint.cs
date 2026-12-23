@@ -44,6 +44,11 @@ internal class DelegatingEndpoint(IFileSystemEndpoint inner) : IFileSystemEndpoi
     public virtual ValueTask<CommitResult> CommitAsync(CommitRequest request, CancellationToken ct) =>
         Inner.CommitAsync(request, ct);
 
+    public virtual ValueTask<MoveResult> MoveDirectoryAsync(
+        RelativePath source,
+        RelativePath target,
+        CancellationToken ct) => Inner.MoveDirectoryAsync(source, target, ct);
+
     public virtual ValueTask<MoveResult> MoveAsync(
         RelativePath source,
         RelativePath target,

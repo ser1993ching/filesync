@@ -58,6 +58,14 @@ public sealed class PendingOperation
     /// </summary>
     public RelativePath? MoveSourcePath { get; set; }
 
+    /// <summary>
+    /// 这次搬移是不是**目录整棵搬**（阶段 2）。
+    ///
+    /// 目录没有内容摘要可对：恢复判定只能看「新根在不在、旧根还在不在」，
+    /// 拿文件的口径（比摘要）去判目录会永远落到「证据不足 → 人工」。
+    /// </summary>
+    public bool MoveSourceIsDirectory { get; set; }
+
     /// <summary>该操作出现过的记录类型。</summary>
     public HashSet<StateRecordType> Records { get; } = [];
 

@@ -189,6 +189,14 @@ public sealed record OperationJournalPayload
     /// </summary>
     public string? MoveSourcePath { get; init; }
 
+    /// <summary>
+    /// 这次搬移是不是**目录整棵搬**（阶段 2；只有 Move 动作才有）。
+    ///
+    /// 目录搬移没有内容指纹可复核，恢复器只能靠「目录还在不在」判断，
+    /// 因此必须让它知道粒度（否则会拿文件的口径去判目录）。
+    /// </summary>
+    public bool MoveSourceIsDirectory { get; init; }
+
     public string Side { get; init; } = "b";
 }
 
@@ -690,7 +698,9 @@ public sealed class Executor
             return item.Action switch
             {
                 SyncAction.Copy => await ExecuteCopyAsync(item, task, journal, ct).ConfigureAwait(false),
-                SyncAction.Move => await ExecuteMoveAsync(item, task, journal, ct).ConfigureAwait(false),
+                SyncAction.Move => item.MoveSourceIsDirectory
+                    ? await ExecuteDirectoryMoveAsync(item, task, journal, ct).ConfigureAwait(false)
+                    : await ExecuteMoveAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.KeepBoth => await ExecuteKeepBothAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.DeleteToRecycle => await ExecuteDeleteAsync(item, task, journal, ct).ConfigureAwait(false),
                 SyncAction.AdoptBase => await ExecuteAdoptBaseAsync(item, task, journal, ct).ConfigureAwait(false),
@@ -1030,6 +1040,163 @@ public sealed class Executor
             ExtraBaseEntries = [oldTombstone],
         };
     }
+
+    /// <summary>
+    /// 目录整棵搬（阶段 2）：一次系统调用把目标端一整棵子树改名。
+    ///
+    /// ### 为什么值得单独一条路径
+    ///
+    /// 文件级搬移（<see cref="ExecuteMoveAsync"/>）每个文件付一次「复核 + 改名 + 复核」。
+    /// 一棵 10 万文件的目录改名，文件级要付 30 万次远端往返（SMB 上就是几十万次网络操作）；
+    /// 目录级只要一次 <see cref="IFileSystemEndpoint.MoveDirectoryAsync"/>。
+    ///
+    /// ### 复核查什么（目录没有内容摘要）
+    ///
+    /// 1. **源端新根**必须存在且是目录。
+    /// 2. **目标端新根**必须不存在（端点不提供目录覆盖语义）。
+    /// 3. **目标端旧根**必须存在且是目录。
+    /// 4. 搬完复核：新根在（是目录）、旧根没了。
+    ///
+    /// ### 为什么不在执行层枚举成员
+    ///
+    /// 「整棵子树的每个成员都对得上」已是**改写层**（<c>RenameMoveRewriter</c> 目录组门）的结论；
+    /// 执行层若再枚举 10 万条成员就是 10 万次远端往返，把阶段 2 的收益吃光，故不复核。
+    /// 残留风险与 §136.4 同口径：扫描→执行窗口内目标端旧根下被改/新增的内容会随整棵搬走，
+    /// 下一轮扫描由三方判定按冲突策略（默认 KeepBoth）处理，不静默覆盖。
+    ///
+    /// ### 失败不降级
+    ///
+    /// 目录级失败（子树对不上、跨卷、权限）**不**退回逐文件搬 ——
+    /// 那会把「一次调用」变成「十万次调用」，代价反而更大。
+    /// 目录组在改写层就已经整组放弃的条件是「成员级判定不成立」，
+    /// 走到执行层说明判定已成立；这里失败说明**环境变了**，交给下一轮重扫。
+    /// </summary>
+    private async Task<ExecutionItemResult> ExecuteDirectoryMoveAsync(
+        SyncPlanItem item,
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var source = item.Direction == PlanDirection.ToB ? task.EndpointA : task.EndpointB;
+        var target = item.Direction == PlanDirection.ToB ? task.EndpointB : task.EndpointA;
+        var side = item.Direction == PlanDirection.ToB ? "b" : "a";
+
+        if (item.MoveSourcePath is not { } oldRoot)
+        {
+            return Skipped(item, "目录搬移项缺少来源路径（旧根）。");
+        }
+
+        var newRoot = item.RelativePath;
+
+        // 1. Prepared：先把意图落 journal（含「这是目录搬」的粒度标记）。
+        await AppendAsync(journal, StateRecordType.OperationPrepared, task.TaskId, item, newRoot, side, null, ct)
+            .ConfigureAwait(false);
+
+        // 2. 复核源端：新根必须是目录（源端整棵子树还在）。
+        var sourceMeta = await source.GetMetadataAsync(newRoot, ct).ConfigureAwait(false);
+        if (sourceMeta is null)
+        {
+            return Failed(item, EndpointErrorKind.NotFound, $"源端目录已不存在：{newRoot}");
+        }
+
+        if (sourceMeta.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"源路径已不是目录，拒绝目录搬移：{newRoot}");
+        }
+
+        // 3. 复核目标端：新根必须不存在（不得覆盖）。
+        var newMeta = await target.GetMetadataAsync(newRoot, ct).ConfigureAwait(false);
+        if (newMeta is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端新目录已存在，拒绝目录搬移（不得覆盖）：{newRoot}");
+        }
+
+        // 4. 复核目标端：旧根必须存在且是目录。
+        var oldMeta = await target.GetMetadataAsync(oldRoot, ct).ConfigureAwait(false);
+        if (oldMeta is null)
+        {
+            return Failed(item, EndpointErrorKind.NotFound, $"目标端旧目录已不存在：{oldRoot}");
+        }
+
+        if (oldMeta.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目标端旧路径已不是目录，拒绝目录搬移：{oldRoot}");
+        }
+
+        // 5. 搬：一次性整棵改名。
+        var move = await target.MoveDirectoryAsync(oldRoot, newRoot, ct).ConfigureAwait(false);
+        if (!move.Succeeded)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目录搬移失败：{move.ErrorMessage ?? "未知原因"}");
+        }
+
+        // 6. 复核：新根在、旧根没了（目录没有内容摘要可对，只核对新根存在且为目录）。
+        var after = await target.GetMetadataAsync(newRoot, ct).ConfigureAwait(false);
+        if (after is null || after.Kind != EntryKind.Directory)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目录搬移后新根复核失败：{newRoot}");
+        }
+
+        var stillThere = await target.GetMetadataAsync(oldRoot, ct).ConfigureAwait(false);
+        if (stillThere is not null)
+        {
+            return Failed(item, EndpointErrorKind.PermanentIo, $"目录搬移后旧根仍然存在，搬移未确认：{oldRoot}");
+        }
+
+        // 7. 完成 → 旧根墓碑。
+        await AppendAsync(journal, StateRecordType.OperationCompleted, task.TaskId, item, newRoot, side, null, ct)
+            .ConfigureAwait(false);
+
+        await AppendAsync(
+            journal,
+            StateRecordType.TombstoneRecorded,
+            task.TaskId,
+            item,
+            oldRoot,
+            side,
+            null,
+            null,
+            ct,
+            pathOverride: oldRoot.Value).ConfigureAwait(false);
+
+        // 8. 基线：新根写目录条目，旧根写墓碑。
+        var baseEntry = new ScanEntry
+        {
+            Path = newRoot,
+            Kind = EntryKind.Directory,
+            Length = 0,
+            LastWriteTimeUtc = sourceMeta.LastWriteTimeUtc,
+            Attributes = after.Attributes,
+            FileId = after.FileId ?? sourceMeta.FileId,
+            LastOperationId = item.OperationId,
+        };
+
+        var oldTombstone = new ScanEntry
+        {
+            Path = oldRoot,
+            Kind = EntryKind.Directory,
+            Length = 0,
+            LastWriteTimeUtc = DateTimeOffset.UtcNow,
+            Attributes = FileAttributes.Directory,
+            IsTombstone = true,
+            LastOperationId = item.OperationId,
+        };
+
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, task.TaskId, item, newRoot, side, null, ct)
+            .ConfigureAwait(false);
+
+        return new ExecutionItemResult
+        {
+            Item = item,
+            Succeeded = true,
+            ErrorKind = null,
+            ErrorMessage = null,
+            RetryClass = RetryClass.None,
+            BaseEntry = baseEntry,
+            ExtraBaseEntries = [oldTombstone],
+        };
+    }
+
 
     /// <summary>
     /// 搬移失败后的**回退**：退回今天的「复制 + 永久删旧路径」。
@@ -2224,6 +2391,7 @@ public sealed class Executor
             RecyclePath = recyclePath ?? item.RecyclePath?.Value,
             AlternateTargetPath = item.AlternateTargetPath?.Value,
             MoveSourcePath = item.MoveSourcePath?.Value,
+            MoveSourceIsDirectory = item.MoveSourceIsDirectory,
             Side = side,
         };
 

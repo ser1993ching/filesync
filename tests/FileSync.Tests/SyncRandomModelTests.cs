@@ -946,6 +946,8 @@ public sealed class SyncRandomModelTests : IDisposable
 
         public ValueTask<MoveResult> MoveAsync(RelativePath source, RelativePath target, bool replaceExisting, CancellationToken ct) =>
             Mutate(() => _inner.MoveAsync(source, target, replaceExisting, ct));
+        public ValueTask<MoveResult> MoveDirectoryAsync(RelativePath source, RelativePath target, CancellationToken ct) =>
+                Mutate(() => _inner.MoveDirectoryAsync(source, target, ct));
 
         public ValueTask DeleteAsync(RelativePath path, CancellationToken ct) =>
             Mutate(() => _inner.DeleteAsync(path, ct));

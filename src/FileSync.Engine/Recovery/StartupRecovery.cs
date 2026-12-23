@@ -227,7 +227,9 @@ public sealed class StartupRecovery
         operation.ActionKind switch
         {
             SyncAction.Copy or SyncAction.KeepBoth => RecoveryDecider.Decide(evidence),
-            SyncAction.Move => DecideMove(evidence),
+            SyncAction.Move => operation.MoveSourceIsDirectory
+                ? DecideDirectoryMove(operation, evidence)
+                : DecideMove(evidence),
             SyncAction.CreateDirectory => DecideDirectoryCreate(evidence),
             SyncAction.DeleteDirectory => DecideDirectoryRecycle(evidence),
             SyncAction.DeleteToRecycle => DecideFileDelete(evidence),
@@ -274,6 +276,43 @@ public sealed class StartupRecovery
         }
 
         // 新路径不在 → 没搬成（或者已被后续操作取代）→ 重扫重来。
+        return RecoveryDecision.NothingToDo;
+    }
+
+    /// <summary>
+    /// 目录整棵搬的恢复判定（阶段 2）。
+    ///
+    /// 目录没有内容摘要，所以只能用「在不在」判：
+    ///
+    /// | 证据 | 结论 |
+    /// |---|---|
+    /// | 新根在（是目录）、旧根不在 | 搬成了 → 补记提交 + 写 Base（新根目录 + 旧根墓碑） |
+    /// | 新根在、旧根**也**在 | 极端异常（端点做了复制式改名）→ 人工，不得自动补记 |
+    /// | 新根不在 | 没搬成 → 重扫重来（与文件级同一口径） |
+    ///
+    /// 第二行是**目录特有的**：文件级不可能出现「新旧都在」（改名的原子性保证），
+    /// 但目录级的实现细节（SMB 上的目录改名会先建后删）确实有中间态窗口。
+    /// 那时如果补记「已提交」+ 写旧根墓碑，下一轮会判定「旧根没东西了」，
+    /// 而旧根其实还在 —— 墓碑会掩盖一个真实存在的目录。交给人看最稳。
+    /// </summary>
+    private static RecoveryDecision DecideDirectoryMove(PendingOperation operation, RecoveryEvidence evidence)
+    {
+        // 新根在（预期是目录）→ 搬成了。旧根还在时不得当成完成（见上面的说明）。
+        if (evidence.TargetExists && evidence.TargetIsDirectory)
+        {
+            return evidence.MoveSourceExists
+                ? RecoveryDecision.TargetChanged
+                : RecoveryDecision.AlreadyCommitted;
+        }
+
+        // 新根在但不是目录（有人放了个同名文件）→ 目标被改。
+        if (evidence.TargetExists)
+        {
+            return RecoveryDecision.TargetChanged;
+        }
+
+        // 新根不在 → 没搬成（或已被后续操作取代）→ 重扫重来。
+        _ = operation;
         return RecoveryDecision.NothingToDo;
     }
 
@@ -325,17 +364,19 @@ public sealed class StartupRecovery
         await AppendIfMissingAsync(journal, operation, StateRecordType.OperationCompleted, ct).ConfigureAwait(false);
         await AppendIfMissingAsync(journal, operation, StateRecordType.OperationBaselineUpdated, ct).ConfigureAwait(false);
 
-        baseChanges.Add(FileBaseEntry(operation, evidence));
+        baseChanges.Add(operation.MoveSourceIsDirectory
+            ? DirectoryBaseEntry(operation, evidence)
+            : FileBaseEntry(operation, evidence));
 
         if (operation.MoveSourcePath is { } moveSource && !evidence.MoveSourceExists)
         {
             baseChanges.Add(new ScanEntry
             {
                 Path = moveSource,
-                Kind = EntryKind.File,
+                Kind = operation.MoveSourceIsDirectory ? EntryKind.Directory : EntryKind.File,
                 Length = 0,
                 LastWriteTimeUtc = DateTimeOffset.UtcNow,
-                Attributes = FileAttributes.Normal,
+                Attributes = operation.MoveSourceIsDirectory ? FileAttributes.Directory : FileAttributes.Normal,
                 IsTombstone = true,
                 LastOperationId = operation.OperationId,
             });
@@ -347,7 +388,9 @@ public sealed class StartupRecovery
             RecoveryDecision.AlreadyCommitted,
             retryable: false,
             rescan: false,
-            message: "改名就地搬移已完成（新路径已是预期内容、旧路径已消失），补记提交记录并幂等推进 Base。",
+            message: operation.MoveSourceIsDirectory
+                ? "目录整棵搬已完成（新根已在、旧根已消失），补记提交记录并幂等推进 Base。"
+                : "改名就地搬移已完成（新路径已是预期内容、旧路径已消失），补记提交记录并幂等推进 Base。",
             ct).ConfigureAwait(false);
     }
 
@@ -1051,6 +1094,17 @@ public sealed class StartupRecovery
         LastWriteTimeUtc = evidence.TargetLastWriteTimeUtc,
         Attributes = FileAttributes.Normal,
         FullHash = operation.ExpectedHash,
+        LastOperationId = operation.OperationId,
+    };
+
+    /// <summary>目录基线条目（目录没有内容指纹）。</summary>
+    private static ScanEntry DirectoryBaseEntry(PendingOperation operation, RecoveryEvidence evidence) => new()
+    {
+        Path = operation.Path,
+        Kind = EntryKind.Directory,
+        Length = 0,
+        LastWriteTimeUtc = evidence.TargetLastWriteTimeUtc,
+        Attributes = FileAttributes.Directory,
         LastOperationId = operation.OperationId,
     };
 

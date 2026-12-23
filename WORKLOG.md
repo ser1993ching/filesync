@@ -12,7 +12,14 @@
 
 ## 1. 当前状态（2026-12-15）
 
-- **最新本地门禁（2026-12-23，§140–§142 待办 #24 ①②③）**：Build 12 项目 0 错误 0 警告；
+- **最新本地门禁（2026-12-23，§143 改名就地搬移阶段 2）**：Build 12 项目 0 错误 0 警告；
+  Test **1948 项 = 1916 通过 / 32 SMB 跳过 / 0 失败**；`dotnet format` 干净；随机模型 40 种子全绿。
+  ★ **待办 #42 阶段 2（目录级 Move）已落地**：整棵目录改名/挪动对端变成**一次目录改名**
+  （`IFileSystemEndpoint.MoveDirectoryAsync` / `Directory.Move`，一次系统调用），不再逐文件搬；
+  任意成员对不上 → 整组退回文件级（仍是改名不重传）。新增测试 14 项
+  （`DirectoryMoveTests` 12 + `DirectoryMoveEndToEndTests` 2）。
+
+- **上一轮本地门禁（2026-12-23，§140–§142 待办 #24 ①②③）**：Build 12 项目 0 错误 0 警告；
   Test **1934 项 = 1902 通过 / 32 SMB 跳过 / 0 失败**；`dotnet format` 干净。
   ★ **待办 #24 四条全部收口**：CLI 新增 `sync --run --i-confirm-delete-fuse`（§140）、
   `failures list|clear`（§141）、`recycle list|restore`（§142），加上 §139 的审计保留阈值可配。
@@ -194,6 +201,14 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**改名就地搬移阶段 2（目录级 Move）已落地（§143，2026-12-23）**：待办 #42 两阶段完成。
+整棵目录改名/挪动对端 = 一次 `MoveDirectoryAsync`（`Directory.Move` 一次系统调用）；
+目录组门（目录配对成员 + 根以下逐段一致 + 无被拒成员毒化 + 唯一新根）任一不满足整组退回文件级；
+改写层吸收目录脚手架（新根 `CreateDirectory` / 旧根 `DeleteDirectory*`）；执行层失败不降级；
+恢复层按「新在旧不在→补记 / 新旧都在→人工 / 新不在→重扫」判。门禁 1948 项 = 1916 通过 / 32 跳过 / 0 失败。
+**未做**：真 NAS 验收、`docs/` 用户文档旧描述同步（`docs/` 只读）。
+**下一步**：待办 #41（监控无触发源）等待办清单里 ⬜ 的条目；#42 剩余只差真机/文档。
 
 **待办 #24 四条全部收口（§139–§142，2026-12-23）**：CLI 缺口已补齐。
 ① `sync --run --i-confirm-delete-fuse`（预览下拒绝，放行写进文本 + JSON + 审计报告）§140；
@@ -6050,3 +6065,72 @@ CLI 的 `--limit` 上限用 `PagedTaskQuery.MaxLimit`（100），与 IPC 分页*
 
 `docs/已知限制.md` §1.2–1.4 与 §4.1 里「没有 CLI 入口 / 阈值不可配置」的描述已过时；
 `docs/恢复手册.md` §7/§8 的「没有一键还原命令」同样过时。`docs/` 只读，留待文档同步那一刀统一改。
+
+---
+
+## 143. 改名就地搬移（Move）阶段 2：目录整棵搬（待办 #42，2026-12-23）
+
+### 143.1 背景
+
+阶段 1（§128–§136）把「改名 / 挪文件」变成对端一次原地改名，但**目录改名 / 挪目录**仍按文件级处理：
+一棵 10 万文件的目录改名 → 10 万个文件级 Move（每个「复核 + 改名 + 复核」3 次远端往返 ≈ 30 万次）。
+阶段 2 把这些文件级成员再收成一个**目录整棵搬**计划项：一次系统调用 `MoveDirectoryAsync`（`Directory.Move`）。
+
+详案：`docs/experiments/29-改名就地搬移详案.md`（§5.7 阶段 2 原标「本方案不做」，本轮补做）。
+
+### 143.2 做法（按层）
+
+| 层 | 改动 |
+|---|---|
+| 端点接口 | `IFileSystemEndpoint.MoveDirectoryAsync(source, target, ct)`：**没有 replaceExisting**，目标已存在一律失败；源必须是目录；不跨卷（跨卷直接失败，不递归复制） |
+| 平台实现 | `WindowsFileSystemEndpoint.MoveDirectoryAsync`：源/目标预检 + `Directory.Move` + 异常翻译 |
+| 判定层 | `RenameDetector` 记 `_renamedDirectoriesOnA/B`（`TryPairDirectories` 按目录签名配走的根）；`TryGetRenamedFrom` / `TryGetRenamedTo` 新增 `kind` / `isDirectory` 输出（`IsInDirectoryPairing`：自身或任一祖先是目录配对根） |
+| 合并结果 | `MergeResult.RenamedFromKind`（`EntryKind`，默认 `File`）；`SyncEngine` 填充 |
+| 计划模型 | `SyncPlanItem.MoveSourceIsDirectory`（只有 Move 有意义）；`PlanSummary.DirectoryMoveCount`；`PlanFormat` **4 → 5**（多 1 字节标记，非 0/1 拒绝） |
+| 规划层 | `Planner`：`Copy` 项带 `MoveSourceIsDirectory = action == Copy && decision.Result.RenamedFromKind == EntryKind.Directory` |
+| 改写层 | `RenameMoveRewriter` 目录组门（见 143.3）；成员合成 1 条目录 Move（组代表那条复制项当模板）；**吸收目录脚手架**（新根及子目录的 `CreateDirectory`、旧根及子目录的 `DeleteDirectory` / `DeleteDirectoryPermanent`）；目录项**追加在计划末尾**（不破坏路径前序序） |
+| 执行层 | `Executor.ExecuteDirectoryMoveAsync`：落 Prepared（带粒度）→ 源端新根是目录 → 目标端新根不存在 → 目标端旧根是目录 → `MoveDirectoryAsync` → 搬后新根在（目录）旧根不在；**失败不降级逐文件**（交下一轮重扫） |
+| 恢复层 | `OperationJournalPayload` / `RecoveryOperationPayload` / `PendingOperation` 带 `MoveSourceIsDirectory`（只进不退）；`StartupRecovery.DecideDirectoryMove`：新根在（目录）+ 旧根不在 → 补记提交 + 写目录 Baseline + 旧根目录墓碑；新根在但旧根也在 → 人工（`TargetChanged`，SMB 目录改名有先建后删窗口）；新根不在 → 重扫；新根是同名文件 → 人工 |
+| 报告 / CLI | `AuditReportWriter` 增「其中整棵目录搬移」行；`SyncCommand` JSON 增 `directoryMoveCount` + 文本说明；`SyncEngine.RewriteForMovesAsync` 扣 `ItemCount` / `PermanentDeleteCount` / `DirectoryDeleteCount`（新增 3 个 rewrite 计数） |
+
+### 143.3 目录组门（在文件级四道门之上再加，缺一整组放弃退回文件级）
+
+1. 组成员必须来自**目录配对**（`MoveSourceIsDirectory` 为真）；
+2. 成员在新旧路径上「根以下逐段一致」（否则是子项自己挪了位置，不是整棵目录改名）；
+3. 组里**没有一个成员被拒**（指纹对不上 / 方向不同 / 被两条认领）——被拒的复制项按根**毒化**整组；
+   另外：旧根下若有别的不在本组的文件级搬移对，同样整组放弃；
+4. 两个不同旧根推算出同一个新根 → 计划不自洽，两边全部放弃（不是先到先得）。
+
+### 143.4 调试中修掉的 5 个真问题
+
+1. `RenameMoveRewriter.CoalescedMemberCount` 把目录 Move 项也算进「被吃掉成员数」→ 计数错；
+2. 被拒成员没有毒化同根的组 → 可能把「部分成员不可搬」的目录仍收成整棵搬；
+3. `RenameDetector.IsInDirectoryPairing` 只看自身、不看祖先 → `ExpandChildren` 补出来的子项认不出是目录配对；
+4. 目录组改写后，新根下的 `CreateDirectory` 与旧根下的 `DeleteDirectoryPermanent` **没有吸收** →
+   E2E 里目标端新根被先建出来（目录 Move 拒绝覆盖）、旧根删不掉；`SyncEngine` 相应扣
+   `ItemCount` / `PermanentDeleteCount` / `DirectoryDeleteCount`；
+5. `DirectoryMoveEndToEndTests` / `DirectoryMoveTests` 里阶段 1 遗留的冲突断言已对齐阶段 2 语义。
+
+### 143.5 新增测试（+14）
+
+- `tests/FileSync.Tests/DirectoryMoveTests.cs`（12 项）：改写层 5（整棵收成目录 Move / 成员内容不同源整组退回 /
+  子项挪位不收成目录项 / 文件级修改名不带目录标记 / 中性成员顺序）+ 执行层 3（一次系统调用 + 基线 /
+  失败不回退 / 目标新根已存在不搬）+ 恢复层 4（搬成补记 / 新旧都在→人工 / 新根不在→重扫 / 新根是同名文件→人工）。
+- `tests/FileSync.Tests/DirectoryMoveEndToEndTests.cs`（2 项，真 NTFS 两端 + 真实引擎全链路）：
+  ① 整棵目录改名 → 对端一次整棵搬、文件身份不变、回收区为空、下一轮收敛（`MoveCount=1, DirectoryMoveCount=1`）；
+  ② 目录里一个成员「改名 + 改内容」→ `DirectoryMoveCount=0`、退回文件级但结果正确、下一轮收敛。
+- 适配器：`FakeEndpoint` 实现 `MoveDirectoryAsync`（并记调用次数 / 目录存在性），`DelegatingEndpoint` 等测试端点补齐。
+
+### 143.6 偏差 / 未做
+
+- 详案未写的三处本轮补齐：目录脚手架吸收、目录组毒化与祖先判定、计划末尾追加目录项。
+- **未做**：真 NAS 验收（SMB 目录改名中间态只在恢复判据里按「新旧都在→人工」处理，未在真机跑过）；
+  `docs/已知限制.md` / `docs/使用手册.md` 里「目录改名逐文件搬」的旧描述待同步（`docs/` 只读）。
+- 恢复粒度：`StartupRecovery` 目录分支只看「在不在」，不做内容级核对（目录无内容摘要）。
+
+### 143.7 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（并行全量）：**1948 项 = 1916 通过 / 32 SMB 跳过 / 0 失败**
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 随机模型 `FILESYNC_MODEL_SEEDS=1..40`：**40/40 全绿**

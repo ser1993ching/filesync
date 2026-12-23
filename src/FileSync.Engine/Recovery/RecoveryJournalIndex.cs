@@ -42,6 +42,14 @@ public sealed class RecoveryOperationPayload
     /// </summary>
     public string? MoveSourcePath { get; init; }
 
+    /// <summary>
+    /// 这次搬移是不是**目录整棵搬**（阶段 2）。
+    ///
+    /// 目录没有内容摘要可对，恢复判定只能靠「目录还在不在 + 新根在不在」，
+    /// 因此粒度必须随载荷一起落盘。
+    /// </summary>
+    public bool MoveSourceIsDirectory { get; init; }
+
     public string? Side { get; init; }
 }
 
@@ -246,6 +254,12 @@ public sealed class RecoveryJournalIndex
             && RelativePath.TryCreate(payload.MoveSourcePath, out var moveSource))
         {
             operation.MoveSourcePath = moveSource;
+        }
+
+        // 目录搬移是**只进不退**的开关：任一记录说是目录就是目录。
+        if (payload.MoveSourceIsDirectory)
+        {
+            operation.MoveSourceIsDirectory = true;
         }
 
         if (!string.IsNullOrEmpty(payload.Side))

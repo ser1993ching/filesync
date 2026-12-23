@@ -90,6 +90,15 @@ public sealed record PlanSummary
     public required int MoveCount { get; init; }
 
     /// <summary>
+    /// 其中**目录整棵搬**的项数（阶段 2；<see cref="MoveCount"/> 的子集）。
+    ///
+    /// 一个目录项在计划里只算 **1** 项，但它一趟搬走整棵子树 ——
+    /// 所以「项数」会被大大低估。这个数让报告能说清「其中多少个是目录整棵搬」。
+    /// 同样由 <c>RenameMoveRewriter</c> 填，<c>Planner</c> 写 0。
+    /// </summary>
+    public int DirectoryMoveCount { get; init; }
+
+    /// <summary>
     /// 改名就地搬移的计划改写失败时的原因（正常情况为 null）。
     ///
     /// 非 null 时本轮**退回**「复制 + 永久删」（= 今天的行为），并且原因必须能被报出来 ——
@@ -544,6 +553,12 @@ public sealed class Planner
                         // 计划改写阶段（RenameMoveRewriter）——那里要先把计划读两遍，
                         // 才能把这一对（旧路径的删除 + 新路径的复制）合成一个 Move 而不乱序。
                         MoveSourcePath = action == SyncAction.Copy ? decision.Result.RenamedFrom : null,
+
+                        // 粒度线索：来源是目录还是文件（只有 Copy 项可能带来源）。
+                        // 真正生效在计划改写阶段（RenameMoveRewriter）：它要按目录分组
+                        // 统计「每个成员都对得上」才允许合成一次目录改名。
+                        MoveSourceIsDirectory = action == SyncAction.Copy
+                            && decision.Result.RenamedFromKind == EntryKind.Directory,
                     };
                 }
 

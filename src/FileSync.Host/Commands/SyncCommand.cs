@@ -256,6 +256,7 @@ public static class SyncCommand
                     ["permanentDeleteCount"] = result.Plan.PermanentDeleteCount,
                     ["copyCount"] = result.Plan.CopyCount,
                     ["moveCount"] = result.Plan.MoveCount,
+                    ["directoryMoveCount"] = result.Plan.DirectoryMoveCount,
                     ["attentionPaths"] = JsonEnvelope.ToArray(result.Plan.AttentionPaths),
                 },
                 ["execution"] = result.Execution is null
@@ -478,7 +479,9 @@ public static class SyncCommand
         // 改名就地搬移：搬了多少项（这些项**没有**重传内容）。
         if (result.Plan.MoveCount > 0)
         {
-            lines.Add($"其中 {result.Plan.MoveCount} 项为改名就地搬移（对端原地改名，未重传内容）。");
+            lines.Add(result.Plan.DirectoryMoveCount > 0
+                ? $"其中 {result.Plan.MoveCount} 项为改名就地搬移（对端原地改名，未重传内容），{result.Plan.DirectoryMoveCount} 项是整棵目录搬。"
+                : $"其中 {result.Plan.MoveCount} 项为改名就地搬移（对端原地改名，未重传内容）。");
         }
 
         // 改名搬移的计划改写失败：必须说出来（不许静默降级）。
