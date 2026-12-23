@@ -206,32 +206,43 @@ public sealed class NasAcceptanceMatrixTests : IDisposable
     // ---------------------------------------------------------------- ⑤ 权限撤销
 
     /// <summary>
-    /// 「权限撤销」验收：远端目录的写权限被管理员撤销后，同步必须
-    /// **报明确诊断**、**两端文件都保住**，授权后恢复收敛。
+    /// 「权限撤销」验收：远端目录被改成**只读**后，同步必须
+    /// **报明确诊断**（端点不可用退出码 6）、**零删除（两端文件都保住）**，
+    /// 且不得把「写不进去」当成「远端是空的」。
     ///
-    /// 需要 NAS 管理员先在 fnOS 界面上撤销某个自建目录的写权限，
-    /// 再把该目录放进环境变量 <c>FILESYNC_PROBE_SMB_DENIED_ROOT</c>。
+    /// 前置（由操作者先做好）：<c>DENIED_ROOT</c> 指向的目录里先放好基线文件
+    /// <c>keep.txt</c>，然后在 fnOS 上把该目录改成只读（撤销写权限）。
     /// </summary>
     [DeniedRootFact]
     public void 权限被撤销_报明确诊断_两端文件都保住()
     {
         var deniedRoot = DeniedRootFact.Root!;
 
-        var taskId = AddTask("denied", rootB: deniedRoot);
+        // 前置基线：撤权之前远端已有 keep.txt（没准备好就说清楚，别假装通过）。
+        var remoteKeep = Path.Combine(deniedRoot, "keep.txt");
+        Assert.True(
+            File.Exists(remoteKeep),
+            $"前置不满足：{remoteKeep} 不存在（需先以可写权限放好基线文件，再把目录改成只读）。");
 
-        File.WriteAllText(Path.Combine(_localRoot, "keep.txt"), "基线内容");
+        // 本地基线一致 + 一个必须写到远端的新文件（制造写操作，才能撞上权限）。
+        File.WriteAllText(Path.Combine(_localRoot, "keep.txt"), File.ReadAllText(remoteKeep));
+        File.WriteAllText(Path.Combine(_localRoot, "new.txt"), "需要写到远端的新内容");
+
+        var taskId = AddTask("denied", rootB: deniedRoot);
 
         var result = Run("sync", "--task-id", taskId, "--run");
 
-        // 必须失败，且**不能**是「成功」（权限不足绝不能被当成「远端是空的」）。
-        Assert.NotEqual(ExitCodes.Success, result.Code);
+        // 端点不可写 = 端点/环境不可用（6）；绝不能是「成功」（权限不足不能被当成「远端是空的」）。
+        Assert.Equal(ExitCodes.EndpointUnavailable, result.Code);
 
-        // 两端文件都保住。
-        Assert.True(File.Exists(Path.Combine(_localRoot, "keep.txt")), "权限被撤销时本地文件被删了 —— 数据破坏。");
-        Assert.True(File.Exists(Path.Combine(deniedRoot, "keep.txt")), "权限被撤销时远端文件被删了 —— 数据破坏。");
+        // 诊断必须点明权限/不可写，而不是「文件不存在」。
+        Assert.Contains("权限", result.Error, StringComparison.Ordinal);
 
-        // 诊断必须说清是权限问题，而不是「文件不存在」。
-        Assert.Contains("denied", result.Error, StringComparison.OrdinalIgnoreCase);
+        // 零删除：两端文件都保住。
+        Assert.True(File.Exists(Path.Combine(_localRoot, "keep.txt")), "权限被撤销时本地 keep.txt 被删了 —— 数据破坏。");
+        Assert.True(File.Exists(Path.Combine(_localRoot, "new.txt")), "权限被撤销时本地 new.txt 被删了 —— 数据破坏。");
+        Assert.True(File.Exists(remoteKeep), "权限被撤销时远端 keep.txt 被删了 —— 数据破坏。");
+        Assert.False(File.Exists(Path.Combine(deniedRoot, "new.txt")), "只读目录里不应出现新文件。");
     }
 
     [SmbFact]
