@@ -12,6 +12,12 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新本地门禁（2026-12-23，§140–§142 待办 #24 ①②③）**：Build 12 项目 0 错误 0 警告；
+  Test **1934 项 = 1902 通过 / 32 SMB 跳过 / 0 失败**；`dotnet format` 干净。
+  ★ **待办 #24 四条全部收口**：CLI 新增 `sync --run --i-confirm-delete-fuse`（§140）、
+  `failures list|clear`（§141）、`recycle list|restore`（§142），加上 §139 的审计保留阈值可配。
+  新增测试 14 项（`HostCliGapTests`）。
+
 - 阶段 0 **已完成并复核通过**（`docs/experiments/00-phase0-exit-assessment.md`：12 项 11 项本机闭环，可进入阶段 1）。
 - 阶段 1 **已完成，G1 阶段 1 出口门禁通过**：1-1 ~ 1-13 全部 ✅（含 T1.11 故障注入矩阵、T1.12 低内存验收、
   T1.13 Host CLI 完整化），G1 六条全勾（数据安全不变量六条已逐条对到自动化用例，见 §28）。
@@ -189,12 +195,21 @@
 
 ## 2. 断点（2026-12-16）
 
+**待办 #24 四条全部收口（§139–§142，2026-12-23）**：CLI 缺口已补齐。
+① `sync --run --i-confirm-delete-fuse`（预览下拒绝，放行写进文本 + JSON + 审计报告）§140；
+② `failures list|clear --key|--all`（台账坏了会明说，不装作清成功）§141；
+③ `recycle list|restore`（搬移全转 `RecycleCenterService`，绝不覆盖，拒绝→退出码 5）§142；
+④ 审计报告保留阈值 `--audit-retention-max-reports/--audit-retention-max-age-days` §139。
+新增测试 14 项（`HostCliGapTests`）；门禁 1934 项 = 1902 通过 / 32 跳过 / 0 失败。
+**下一步**：待办 #42 阶段 2（目录级 Move，详案 `docs/experiments/29-改名就地搬移详案.md`）。
+**过时描述待同步**：`docs/已知限制.md` §1.2–1.4 / §4.1、`docs/恢复手册.md` §7/§8（`docs/` 只读）。
+
 **审计报告保留阈值已可配（§139，2026-12-23）**：待办 #24 第 ④ 条收口。
 `AuditReportRetentionPolicy`（Abstractions，可落盘，默认 30 份 / 90 天）+ `RetentionOptions.FromPolicy`（唯一换算点）+
 `TaskDefinition.AuditReportRetention` → `SyncTask.AuditReportRetention` → `SyncCommand` 的清理；
 CLI `--audit-retention-max-reports` / `--audit-retention-max-age-days`、UI 两个字段、`status` 新增 `auditReportRetention` 段。
 安全纪律没放宽（只删自己产出的命名、先落 journal 再删）；新增测试 25 项。
-**下一步**：待办 #24 的 ①–③（删除熔断 CLI 放行、台账 CLI 清账、回收区恢复指定文件 CLI，代码里**确实还没有**）
+**下一步**：待办 #24 的 ①–③ 已在 §140–§142 完成（整条收口状态见 §142.6）
 → 待办 #42 阶段 2（目录级 Move）。
 
 **任务状态目录三阀已可配（§138，2026-12-23）**：待办 #32 收口。
@@ -5898,3 +5913,140 @@ src/FileSync.Engine/Sync/TaskWorkspace.cs
 本章只落第 ④ 条（审计报告保留阈值可配）；①–③ 见 §140–§142，整条收口状态见 §143。
 `docs/已知限制.md` §1.2–1.4 与 §4.1 里的「没有 CLI 入口 / 阈值不可配置」在四条都落地后过时了
 —— 但 `docs/` 是只读的，留待文档同步那一刀统一改。
+
+## 140. 删除熔断的 CLI 放行入口（待办 #24 ①）
+
+### 140.1 背景
+
+`ExecutionOptions.DeleteFuseConfirmed`（引擎侧）本来就有，执行器也认它 —— 但**没有任何 CLI 入口能把它置 true**。
+后果：一旦熔断触发（单轮删除数超过「比例阈值 / 绝对数阈值」），用户只能去改配置降低阈值，
+或者手工搬文件，而**正路（「我看过了，放行」）不存在**。`docs/已知限制.md` §1.2 记的就是这条。
+
+熔断本身的判定在 `src/FileSync.Engine/Plan/Executor.cs` 的 `CheckDeleteFuse(PlanScale)`（本章不碰它），
+**本章完全不碰判定逻辑** —— 只补一个「用户显式点头」的通道。
+
+### 140.2 做法（三层）
+
+1. **CLI 开关**：`sync --run --i-confirm-delete-fuse`。名字故意长、故意难打：
+   这是跳过安全闸的开关，不该被顺手敲出来。
+2. **拒绝在预览下使用**：`--preview --i-confirm-delete-fuse` → 退出码 2，文案指路
+   「请先 `sync --preview` 核对删除清单，再 `sync --run --i-confirm-delete-fuse`」。
+   理由：这个开关唯一正当的用法是「看过清单之后点头」；预览本身不删任何东西，带着它没有意义，
+   而**允许**它存在会让「我加了开关为什么还拒绝」变成一种沉默的误导。
+3. **结果必须大声说**：`ExecutionSummary.DeleteFuseConfirmed` 由执行器填入（**读执行结果，不是读命令行**——
+   预览轮没有执行结果，不该报「已放行」）。CLI 文本输出多一行警告，JSON 的 `execution` 段多一个字段，
+   审计报告 `reports/audit-<UTC>.md` 的守卫表多一行「删除熔断已放行 | 是（命令行 --i-confirm-delete-fuse）」。
+
+只跳过熔断 —— 两侧可用性保护、扫描完整性保护、canonical 路径保护**全都不受影响**，警告文案里写明了。
+
+### 140.3 安全纪律
+
+- 放行**不写进任务定义**：它是一次性的命令行动作，不是任务的长期属性。
+  （写进定义就等于「这个任务以后都可以删很多」，那不是用户点一次头的意思。）
+- 放行**一定留痕**：文本输出 + JSON + 审计报告三处都有。过几天回头查「那批文件是谁删的」时，
+  这是唯一线索。
+- 默认值恒为 `false`，缺省路径上没有任何代码把它置 true。
+
+### 140.4 门禁
+
+见 §142.5（三项一起跑）。
+
+---
+
+## 141. 永久失败台账的 CLI 清账（待办 #24 ②）
+
+### 141.1 背景
+
+同一路径连续永久失败 3 次后，引擎把它降级成「需人工处理」并**不再进计划**
+（`PermanentFailureLedger`，WORKLOG §21.3）。降级是保护，但之前用户**没有任何人话途径解掉它**：
+只能手工编辑或删掉 `failures.json`（`docs/恢复手册.md` §7 那句「人工清账 = 删条目/整文件」就是这么写的）。
+手工编辑 JSON 既容易写坏，也**不会进审计**。
+
+### 141.2 做法
+
+新增 `failures list` / `failures clear`（`src/FileSync.Host/Commands/FailureLedgerCommand.cs`）：
+
+- **`list`**：读 `<任务数据目录>/failures.json`（与引擎同一个落点），输出每条的键 / 连续次数 /
+  首末失败时间 / 最近错误种类与消息 / **是否已降级**。JSON 里按 key `Ordinal` 排序 —— 脚本按位置读不抖。
+- **`clear --key <键>` / `clear --all`**：逐条 `PermanentFailureLedger.ClearAndSave`（引擎现成 API，不另写落盘）。
+  必须且只能给一个，否则退出码 2。
+- **清账要说清「清没了什么」**：返回被清掉的键与计数，否则用户分不清「清了 0 条（键对不上）」
+  和「清了 1 条（已恢复）」。`--key` 对不上时额外补一行解释键的形状（`a|CopyToB|foo/bar.txt`）。
+- **绝不顺带同步**：只改台账，不跑 sync、不碰基线、不碰用户文件。输出末尾提醒用户自己
+  `sync --preview` 确认那条路径好了。
+
+### 141.3 坑：台账坏了不能装作没事
+
+`PermanentFailureLedger.Load` 读不出来时**故意**静默降级成空台账（引擎侧正确的取舍：宁可多试几次）。
+但清账场景下这个取舍会害人：「清账成功、清了 0 条」被读成「本来就没有」，实际是文件早就坏了。
+
+修法：引擎侧新增 `PermanentFailureLedger.IsDamaged(string path, out bool exists)`，
+直接按源生成上下文反序列化一次并校验 `Version`，坏了解析/版本不对/无权限 → `true`。
+**格式知识留在引擎侧** —— `EngineIndentedJsonContext` / `PermanentFailureLedgerFile` 都是 internal，
+不该为了一个 CLI 把它们挖给 Host 用。CLI 只是转发一句。
+
+（第一版把这段判断写在 Host 里，试图 `using FileSync.Engine.Json.EngineIndentedJsonContext`，
+编译直接红 —— 这个错误恰好证明了边界是对的。）
+
+### 141.4 门禁
+
+见 §142.5。
+
+---
+
+## 142. 回收区的 CLI 还原（待办 #24 ③）
+
+### 142.1 背景
+
+`RecycleCenterService`（查看 / 定位 / 还原）早就写完了，但**只有 IPC 界面能用**；
+UI 精简（§74）把回收区界面移除之后，命令行用户还原一个文件**没有任何正路** ——
+`docs/恢复手册.md` §8 写着「没有一键还原命令」。手工搬回来最容易犯的错是**覆盖同名文件**。
+
+### 142.2 做法
+
+新增 `recycle list` / `recycle restore`（`src/FileSync.Host/Commands/RecycleCommand.cs`）：
+
+- **搬移逻辑一个字都没重写**：全部转给 `RecycleCenterService.RestoreAsync`（它下面用引擎恢复器同一段
+  端点原语 `RecycleArea.MoveOutAsync`）。于是「绝不覆盖」「拒绝都发生在移动之前」这些纪律自动继承。
+- **`--to` 必须显式给**：回收区布局只存 basename，原相对路径已经丢了（`RecyclePath` 的已知限制）。
+  列表里给出 `suggestedTarget`，但那只是**推定值**，文案里明说「用之前请核对」。
+  默默还原到「root 下同名位置」很可能不是用户想要的地方 —— 放错地方比不还原更糟。
+- **`--side` 必须显式给**：A/B 各有自己的回收区，蒙一个就可能搬到另一侧去。
+- **被拒绝 = 退出码 5（需人工处理）**，不是 4（同步失败）：没有同步发生，只有一次被拒的搬移。
+  用户脚本可以据此区分「操作没成（要改参数）」和「同步跑坏了（要看日志）」。
+- **列表分页参数非法一律 2**：非法值当「没给」会让脚本默默拿到第 1 页然后以为「就这么几条」。
+
+### 142.3 与 `RecycleCenterService` 的重叠口径
+
+`RecycleCenterService` 自己的 `ListAsync` 已有 `MaxScanEntries = 200_000` 的翻页深度上限；
+CLI 的 `--limit` 上限用 `PagedTaskQuery.MaxLimit`（100），与 IPC 分页**同一个常量**，不另定一套。
+
+### 142.4 三个命令共同的骨架
+
+`journals` / `failures` / `recycle` 三个新命令都走同一套：
+`CommandSpec` → `CliOptions.Parse` → `TaskLoader.TryLoad`（任务不存在给退出码 3，不是 2）
+→ 干活 → `CommandOutput.Succeed/Fail`（JSON 走信封 `result` 段，文本走 `lines`）。
+不新增任何「命令自己解析全局选项」的分支。
+
+### 142.5 门禁（§140–§142 一起）
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（并行全量）：**1934 项 = 1902 通过 / 32 SMB 跳过 / 0 失败**
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 新增测试 `tests/FileSync.Tests/HostCliGapTests.cs`（**14 项**）：
+  ① 预览下拒绝放行 + 默认 `deleteFuseConfirmed` 为 false；
+  ② `failures` 无子命令 / 未知子命令 / 任务不存在 / 空台账 / 必须二选一 / 键对不上清 0 条；
+  ③ `recycle` 无子命令 / 缺 side·to·path / 目标已存在绝不覆盖（原文件内容逐字节不变）/ 绝对路径被拒 /
+  分页参数非法 / 空回收区摘要不为空。
+
+### 142.6 待办 #24 收口
+
+| 条 | 内容 | 状态 |
+|---|---|---|
+| ① | 删除熔断放行 CLI（`sync --run --i-confirm-delete-fuse`） | ✅ §140 |
+| ② | 永久失败台账 CLI 清账（`failures list/clear`） | ✅ §141 |
+| ③ | 回收区恢复指定文件 CLI（`recycle list/restore`） | ✅ §142 |
+| ④ | 审计报告保留阈值可配 | ✅ §139 |
+
+`docs/已知限制.md` §1.2–1.4 与 §4.1 里「没有 CLI 入口 / 阈值不可配置」的描述已过时；
+`docs/恢复手册.md` §7/§8 的「没有一键还原命令」同样过时。`docs/` 只读，留待文档同步那一刀统一改。

@@ -595,6 +595,13 @@ public static partial class AuditReportWriter
             builder.AppendLine($"| 基线已推进 | {(result.Execution.BaseAdvanced ? "是" : "否")} |");
             builder.AppendLine($"| 删除熔断拒绝执行 | {(result.Execution.RequiresConfirmation ? "是" : "否")} |");
 
+            // 放行是**单独一行**：拒绝与放行是两件事，混在一列会让报告读者以为是同一件事的两种写法。
+            // 只在真的放行时出现，免得每份报告都多一条「没有删熔断」的噪声。
+            if (result.Execution.DeleteFuseConfirmed)
+            {
+                builder.AppendLine("| 删除熔断已放行 | 是（命令行 --i-confirm-delete-fuse） |");
+            }
+
             if (result.Execution.RefusalReason is { Length: > 0 } reason)
             {
                 builder.AppendLine($"| 拒绝原因 | {reason} |");

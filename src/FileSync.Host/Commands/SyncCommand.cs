@@ -17,7 +17,7 @@ public static class SyncCommand
     private static readonly CommandSpec Spec = new(
         "sync",
         ["task-id", "audit-interval", "audit-max-runs"],
-        ["preview", "run", "confirm-empty-side"]);
+        ["preview", "run", "confirm-empty-side", "i-confirm-delete-fuse"]);
 
     /// <summary>执行 <c>sync</c>。</summary>
     public static async Task<int> RunAsync(CliContext context, string[] tokens, CancellationToken ct)
@@ -41,6 +41,20 @@ public static class SyncCommand
                 "sync",
                 ExitCodes.UsageError,
                 "必须且只能给出 '--preview' 或 '--run' 之一（预览不写任何东西，--run 才执行）。");
+        }
+
+        // 删除熔断放行（待办 #24 ①）：**必须先预览再看清单**，才能放行。
+        // 预览不执行任何写，所以「预览 + 放行」组合没有意义 —— 直接拒，
+        // 宁可让用户多敲一次命令，也不让「我放行了但只是预览」这种模糊语义存在。
+        var fuseConfirmed = parsed.Has("i-confirm-delete-fuse");
+        if (fuseConfirmed && preview)
+        {
+            return CommandOutput.Fail(
+                context,
+                "sync",
+                ExitCodes.UsageError,
+                "'--i-confirm-delete-fuse' 只在 '--run' 下有意义：预览不执行任何删除，没有熔断可放行。"
+                    + "请先 'sync --preview' 核对删除清单，再 'sync --run --i-confirm-delete-fuse'。");
         }
 
         var load = TaskLoader.TryLoad(context, "sync", parsed.Value("task-id"), out var definition);
@@ -103,6 +117,7 @@ public static class SyncCommand
             var options = workspace.BuildEngineOptions(
                 previewOnly: preview,
                 confirmEmptySide: parsed.Has("confirm-empty-side"),
+                executor: new FileSync.Engine.Plan.ExecutionOptions { DeleteFuseConfirmed = fuseConfirmed },
                 audit: audit,
                 lease: lease);
             var engine = new SyncEngine(options);
@@ -253,6 +268,11 @@ public static class SyncCommand
                         ["skippedCount"] = result.Execution.SkippedCount,
                         ["baseAdvanced"] = result.Execution.BaseAdvanced,
                         ["requiresConfirmation"] = result.Execution.RequiresConfirmation,
+
+                        // 熔断放行（待办 #24 ①）：这一轮是否由用户命令行显式放行了删除熔断。
+                        // 放在 execution 里而不是 plan 里：它描述的是「怎么执行的」，不是「计划是什么」。
+                        // 审计报告里也会留一行（见 AuditReportWriter）。
+                        ["deleteFuseConfirmed"] = result.Execution.DeleteFuseConfirmed,
                         ["failedPaths"] = JsonEnvelope.ToArray(result.Execution.FailedPaths),
                     },
             };
@@ -281,7 +301,7 @@ public static class SyncCommand
                 "sync",
                 payload,
                 diagnostics,
-                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath, purge, definition.AuditReportRetention));
+                lines: DescribeLines(result, auditSource, auditOverridden, auditReportPath, purge, definition.AuditReportRetention, fuseConfirmed));
         }
     }
 
@@ -438,12 +458,22 @@ public static class SyncCommand
         bool auditOverridden,
         string? auditReportPath,
         AuditReportWriter.PurgeResult? purge,
-        FileSync.Abstractions.State.AuditReportRetentionPolicy? retentionPolicy)
+        FileSync.Abstractions.State.AuditReportRetentionPolicy? retentionPolicy,
+        bool fuseConfirmed)
     {
         var lines = new List<string>
         {
             $"计划：{result.Plan.ItemCount} 项（复制 {result.Plan.CopyCount}、删除 {result.Plan.DeleteCount}、无需处理或跳过 {result.Plan.SkippedCount}）",
         };
+
+        // 熔断放行（待办 #24 ①）：**必须大声说出来**。用户手动跳过了一道安全闸，
+        // 结果里不能悄无声息 —— 过几天回头查「那批文件到底是谁删的」时，这是唯一线索。
+        // 读的是**执行结果里的实际值**，不是命令行开关：预览轮没有执行结果，不该报放行。
+        if (result.Execution?.DeleteFuseConfirmed == true)
+        {
+            lines.Add("⚠ 本轮带 --i-confirm-delete-fuse 运行：删除熔断（比例/绝对数）已被显式放行。"
+                + "两侧可用性保护、扫描完整性保护、canonical 保护仍然生效。");
+        }
 
         // 改名就地搬移：搬了多少项（这些项**没有**重传内容）。
         if (result.Plan.MoveCount > 0)

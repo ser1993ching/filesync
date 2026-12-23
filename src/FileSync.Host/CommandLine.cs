@@ -128,6 +128,13 @@ public static class CommandLine
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "journal", tokens, ct)
                     .ConfigureAwait(false);
 
+            case "failures":
+                return FailureLedgerCommand.Run(CreateContext(output, error, json, globalOptions.DataRoot!, input), tokens);
+
+            case "recycle":
+                return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "recycle", tokens, ct)
+                    .ConfigureAwait(false);
+
             case "monitor":
                 return await RunWithContextAsync(output, error, json, globalOptions.DataRoot!, "monitor", tokens, ct)
                     .ConfigureAwait(false);
@@ -199,6 +206,7 @@ public static class CommandLine
             "status" => await StatusCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "recover" => await RecoverCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "journal" => await JournalCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
+            "recycle" => await RecycleCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             "monitor" => await MonitorCommand.RunAsync(context, tokens, ct).ConfigureAwait(false),
             _ => CommandOutput.Fail(context, command, ExitCodes.UsageError, $"未知命令 '{command}'。"),
         };
@@ -440,9 +448,11 @@ public static class CommandLine
         writer.WriteLine("  journal     --task-id <id> --compact [--if-larger-than 64MB] [--side a|b]");
         writer.WriteLine("              压缩 journal（丢弃已完成操作的过程记录；--if-larger-than 是使用者的跳过条件，");
         writer.WriteLine("              不是自动阈值：低于它就不压。--side 压该侧端点数据目录下那一份，未配置退 3）");
-        writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side]");
+        writer.WriteLine("  sync        --task-id <id> --preview | --run [--confirm-empty-side] [--i-confirm-delete-fuse]");
         writer.WriteLine("              [--audit-interval 24h] [--audit-max-runs <n>]  周期对账（默认关闭）");
         writer.WriteLine("              优先级：命令行显式给 > 任务定义 > 不启用；到期强制全量那轮写 reports/audit-<UTC>.md");
+        writer.WriteLine("              --i-confirm-delete-fuse：放行删除熔断（比例/绝对数），**必须先 --preview 看过清单**；");
+        writer.WriteLine("                只跳过熔断，两侧可用性/扫描完整性/路径保护仍然生效；放行会写进结果与审计报告");
         writer.WriteLine("  status      --task-id <id>");
         writer.WriteLine("  monitor     --task-id <id> [--interval 15m] [--poll-interval 1s] [--max-rounds <n>]");
         writer.WriteLine("              持续监控：本地卷 FSW 变化提示 → 置脏 → 下一轮强制全量对账；");
@@ -459,6 +469,13 @@ public static class CommandLine
         writer.WriteLine("              开机自启的**注册物**（可选、用户自定义）：打印任务计划 XML / 启动文件夹 / sc 命令行；");
         writer.WriteLine("              本命令**不装任何东西**，接不接、怎么接由用户自己决定");
         writer.WriteLine("  recover     --task-id <id>");
+        writer.WriteLine("  recycle     list --task-id <id> [--side a|b] [--offset <n>] [--limit <n>]");
+        writer.WriteLine("              restore --task-id <id> --side a|b --path <回收区路径> --to <相对同步 root 的路径>");
+        writer.WriteLine("              回收区查看（只读）与单条还原；搬移走引擎同一段端点原语，**目标已存在一律拒绝**，");
+        writer.WriteLine("              源文件仍在回收区原处（退出码 5）；回收区未记原相对路径，--to 必须你自己给");
+        writer.WriteLine("  failures    list --task-id <id> | clear --task-id <id> (--key <键> | --all)");
+        writer.WriteLine("              连续永久失败台账（连续 3 次永久失败 → 降级为需人工处理、不再进计划）；");
+        writer.WriteLine("              clear 只改台账，不跑同步：清完请用 'sync --preview' 确认那条路径真的好了");
         writer.WriteLine("  ipc serve   [--pipe <名>] [--tray]  命名管道 IPC 服务端（UI 专用）：请求/应答各一行 JSON，");
         writer.WriteLine("              支持 ListTasks / GetTaskStatus / Shutdown，单页上限 100 条；Ctrl+C 退出");
         writer.WriteLine("              --tray：额外挂系统托盘图标（右键「打开主窗口 / 退出后台服务」，退出是干净收尾）");

@@ -135,6 +135,15 @@ public sealed record ExecutionSummary
 
     /// <summary>拒绝执行的原因（熔断时非空）。</summary>
     public string? RefusalReason { get; init; }
+
+    /// <summary>
+    /// 本轮是否由用户显式放行了删除熔断（<see cref="ExecutionOptions.DeleteFuseConfirmed"/>）。
+    ///
+    /// 与 <see cref="RequiresConfirmation"/> 是两个方向：后者说「熔断拦下了这一轮」，
+    /// 这个说「用户自己把这道闸抬起来了」。审计报告与 CLI 都要如实写出来 ——
+    /// 过几天回头查「那批文件到底是谁删的」时，这里往往是唯一线索。
+    /// </summary>
+    public bool DeleteFuseConfirmed { get; init; }
 }
 
 /// <summary>写入 journal 的操作载荷。</summary>
@@ -260,6 +269,7 @@ public sealed class Executor
                 BaseAdvanced = false,
                 RequiresConfirmation = true,
                 RefusalReason = refusal,
+                DeleteFuseConfirmed = _options.DeleteFuseConfirmed,
             };
         }
 
@@ -423,6 +433,7 @@ public sealed class Executor
                 BaseAdvanced = baseAdvanced,
                 RequiresConfirmation = false,
                 RefusalReason = null,
+                DeleteFuseConfirmed = _options.DeleteFuseConfirmed,
             };
         }
         finally

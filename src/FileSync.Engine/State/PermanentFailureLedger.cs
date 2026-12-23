@@ -179,6 +179,42 @@ public sealed class PermanentFailureLedger
     }
 
     /// <summary>
+    /// 台账文件是否「存在但读不出来」（损坏 / 版本不符 / 无权限）。
+    ///
+    /// 为什么需要：<see cref="Load"/> 读不出来时故意降级成空台账（引擎侧的取舍：
+    /// 宁可多试几次），但**人**在清账前需要知道这个区别 ——
+    /// 「清了 0 条」到底是因为本来就没有，还是因为文件早坏了？
+    ///
+    /// 格式知识留在引擎这一侧（不把一个 internal 的 source-gen 上下文挖给 Host 用），
+    /// Host 只是问一句「坏了吗」。文件不存在不算损坏（从没失败过）。
+    /// </summary>
+    /// <param name="path">台账文件路径。</param>
+    /// <param name="exists">文件是否存在（不存在时恒返回 false）。</param>
+    public static bool IsDamaged(string path, out bool exists)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+
+        exists = File.Exists(path);
+
+        if (!exists)
+        {
+            return false;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(path);
+            var file = JsonSerializer.Deserialize(json, EngineIndentedJsonContext.Default.PermanentFailureLedgerFile);
+
+            return file is null || file.Version != CurrentVersion;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
     /// 读台账。读不出来（文件损坏 / 无权限）时按**空台账**处理。
     ///
     /// 宁可多试几次：台账坏了就把用户的路径判成"需人工处理"，
