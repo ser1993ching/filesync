@@ -12,6 +12,16 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-23，§146 运行时内存占用实测）**：纯测量，未改产品代码；
+  Build 12 项目 0 错误 0 警告；Test **1964 项 = 1929 通过 / 35 跳过 / 0 失败**（串行全量）；
+  `dotnet format` 干净（并行全量偶发 4 项 `IpcSessionHostTests` 红 = §123.3 既有现象，串行全绿）。
+  ★ **内存画像**（AOT 产物）：空闲常驻 2 进程合计 **WS 65 MB / Private 33 MB**；
+  引擎 1 万文件稳态 WS 74.5 MB / 存活托管堆 1.9 MB；**10 万文件扫描 WS 60.2 MB / 存活堆 0.95 MB（有界）**。
+  ★ **新发现（风险）**：journal 每轮同步 +1.15 MB/万文件，且**没有自动压缩**，
+  常驻自动同步的峰值内存会随运行时长单向爬升（5.4 MB→51 MB，10.2 MB→70–87 MB）。
+  ★ **新发现（缺陷，未修）**：隔离区 sidecar 被清理器当成孤儿临时文件 → `sync --run` / `monitor serve`
+  在启动清理阶段崩溃（§146.3）。
+
 - **最新本地门禁（2026-12-23，§145 UI 只读提示）**：Build 12 项目 0 错误 0 警告；
   Test **1964 项 = 1929 通过 / 35 SMB 跳过 / 0 失败**（无 NAS）；
   `dotnet format` 干净；随机模型 40 种子全绿。
@@ -216,6 +226,16 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**运行时内存占用实测 + 发现隔离区崩溃缺陷（§146，2026-12-23）**：纯测量（未改产品代码），
+报告 `docs/experiments/31-运行时内存占用实测-2026-12-23.md`。空闲常驻（AOT）= 2 进程合计 WS 65 MB；
+引擎 1 万文件稳态 WS 74.5 MB / 存活托管堆 1.9 MB；10 万文件扫描 WS 60.2 MB / 存活堆 0.95 MB（有界）。
+**新发现**：journal 累积让同步峰值随运行时长单向爬升（5.4 MB→51 MB，10.2 MB→70–87 MB；每轮 +1.15 MB/万文件），
+根因是 §41.6 明确「没做」的自动压缩阈值。
+**新缺陷（未修）**：隔离区 sidecar 被清理器当成孤儿临时文件 → `sync --run` / `monitor serve` 启动清理崩溃
+（§146.3，建议修法两条已给出）。
+**下一步**：§146.3 缺陷拍板后修（清理器排除 `.filesync-trash` + operationId 上限对齐）；
+再考虑 journal 自动压缩阈值（需先在大规模数据上标定）。
 
 **UI 只读提示（§145，2026-12-23）**：新增 `ReadOnlyFileEntry` / `ReadOnlyAccessReport` +
 `RunProgress.ReadOnlyAccess`；`ExecutionSummary.DeniedFiles`（AccessDenied 路径按侧别收集）；
@@ -6282,3 +6302,59 @@ UnauthorizedAccess（不是「可访问但不可写」）。用 `/deny "user:(WD
 
 - 真机 NAS 上只读共享（权限撤销）场景的只读提示端到端未实跑（无只读共享，用户暂不做）；
 - UI 端到端（Win32 窗口真实绘制）无自动截图验证，仅纯状态 + 布局常量单测，需人工看一眼浮层观感。
+
+## 146. 运行时内存占用实测（2026-12-23，纯测量 + 发现一个产品缺陷）
+
+> 目的：回答「现在这个程序跑起来占多少内存」。报告见 `docs/experiments/31-运行时内存占用实测-2026-12-23.md`。
+> 口径：WS（工作集）/ Private Bytes / 存活托管堆三个一起给；**产品判据按 WS 峰值**（§24 已签署接受 WS 口径差距）。
+> 被测：`a28971a`，.NET 11 框架依赖 Release + 本轮新发的 AOT 产物；采样为进程外 100–250 ms 轮询。
+
+### 146.1 数字
+
+- **空闲常驻**（双击启动后 = 2 个进程：Ui + 托盘 Host `ipc serve --tray`）：
+  AOT 合计 **WS 65.4 MB / Private 32.8 MB**（Ui 27.0/8.7，Host 38.4/24.1）；
+  框架依赖合计 **WS 126.1 MB / Private 51.3 MB**。差值是 .NET 运行时本身，不是我们的数据结构。
+- **引擎进程内**（1 万文件，框架依赖）：scan WS 61.8 / Private 30.2 / 存活堆 1.21 MB；
+  sync WS 71.8 / Private 35.5 / 1.73 MB；steady WS 74.5 / Private 38.7 / 1.90 MB。
+  对比 §24（2026-12-13）：WS +2~5 MB、Private 持平，**存活托管堆仍是 1.2–1.9 MB**。
+- **规模点**（产品扫描器，100 302 条目 / 946 MB）：WS 峰值 **60.2 MB** / Private 31.5 MB /
+  存活托管堆 **0.95 MB** / 7.8 s —— 文件数 ×10，内存**不增**（10k→100k：WS 61.8→60.2）。
+  **内存与文件数解耦（有界）**，这是最硬的证据。
+- **Host CLI**（AOT）：`version` 9.3 MB、`status` 7.0 MB、`sync --run`（1 万文件稳态）
+  **51.3–86.6 MB**、`sync --run`（20 文件小任务）17.4 MB。
+- `monitor serve` 是**两进程**（父监督 + worker）：AOT 合计 32.6 MB / 框架依赖 88.5 MB。
+
+### 146.2 ★ 新发现：journal 累积让峰值内存随运行时长单向爬升
+
+- 同一 1 万文件任务，`sync --run` 峰值随 **journal 体积** 变：journal 5.43 MB → WS 51.3 MB；
+  10.24 MB → WS 69.7–86.6 MB；小任务（journal 0.1 MB）→ WS 17.4 MB。
+- 每轮稳态同步 journal 涨 **≈1.15 MB / 1 万文件**；自动同步 15 分钟一轮 → **约 +110 MB/天**。
+- `journal --compact` 后（10.24 → 5.43 MB，21 745 → 11 528 条）峰值立刻回落到 51.3 MB —— 变量确认是 journal 体积。
+- 根因是**已知未做项**（§41.2 / §41.6）：全仓 7 处 `ReplayAsync(0)`，一轮同步整本读 3–5 遍；
+  `JournalCompactor` **只**被 CLI `journal --compact` 调用，**没有自动阈值触发**。
+- 结论：不是泄漏，是「历史没自动收敛」。常驻托盘进程做自动同步时峰值内存会越跑越高，直到有人手工压缩。
+
+### 146.3 ★ 顺带发现的产品缺陷（未修，待拍板）
+
+**隔离区 sidecar 被当成孤儿临时文件 → `sync --run` / `monitor serve` 在启动清理阶段崩溃**（退出码 0xE0434352）。
+根因：2026-12-19 把端点级状态搬进同步 root 内的 `.filesync-trash` 后，扫描器排除了该目录
+（`src/FileSync.Engine/Scan/Scanner.cs:1386`），但**清理器没排除**
+（`src/FileSync.Engine/Cleanup/TemporaryFileCleaner.cs:355-368`）；
+sidecar 文件名里的 operationId 68 字符 > `QuarantinePath.TryCreate` 的 64 上限 → `QuarantinePath.Create`
+抛 `ArgumentException` → 清理器没兜底 → 崩。触发条件是「某个端点发生过一次隔离」，此后每次同步都崩。
+建议修法：① 清理器遍历跳过 `.filesync-trash`；② 两处 operationId 长度上限对齐 + 清理器对单条异常降级为跳过并记台账。
+
+### 146.4 门禁
+
+- 本轮**只写文档**（`docs/experiments/31-…md` + 本节），**未改任何产品代码**。
+- `dotnet build FileSync.sln`：**12 项目 0 错误 0 警告**。
+- `dotnet test FileSync.sln`（**串行全量**）：**1964 项 = 1929 通过 / 35 SMB 跳过 / 0 失败**。
+  并行全量跑了两次，分别红 1 项 / 4 项，**全是 `IpcSessionHostTests`**（每次红的用例都不同，
+  `GetTaskStatus往返` / `ListTasks_Limit超上限` / `Shutdown_先回应答再让服务退出`）——
+  即 §123.3 记录的既有并行偶发抖，本轮单跑该类 12/12 全绿、串行全量全绿，**非本轮回归**。
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**。
+
+### 146.5 明确没做
+
+- 未在真 NAS（SMB）上测内存；未做 24 小时常驻爬升曲线（用压缩/不压缩对比等效替代）；
+- 未做 100 万文件规模点（10 万已证明有界）；未修 §146.3 的缺陷（等拍板）。
