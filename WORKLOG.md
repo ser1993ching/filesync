@@ -12,7 +12,15 @@
 
 ## 1. 当前状态（2026-12-15）
 
-- **最新本地门禁（2026-12-23，§143 改名就地搬移阶段 2）**：Build 12 项目 0 错误 0 警告；
+- **最新本地门禁（2026-12-23，§144 待办 #42 真 NAS 验收）**：Build 12 项目 0 错误 0 警告；
+  Test **1951 项 = 1916 通过 / 35 SMB 跳过 / 0 失败**（无 NAS）；
+  真 NAS 全量 **1951 项 = 1949 通过 / 1 跳过 / 0 失败**（跳过项 = 权限撤销，用户暂不做）；
+  `dotnet format` 干净；随机模型 40 种子全绿。
+  ★ **待办 #42 真 NAS 验收完成**：`SmbDirectoryMoveAcceptanceTests`（3 项真 NAS 用例）；
+  顺手修掉阶段 2 目录整棵搬后 `PlanSummary` 的 `copyCount` / `itemCount` 漏扣计数 bug
+  （`RenameMoveRewriter.ConvertedCopyCount` + 新增 `CoalescedCopyCount`、`SyncEngine.ItemCount` 公式）。
+
+- **上一轮本地门禁（2026-12-23，§143 改名就地搬移阶段 2）**：Build 12 项目 0 错误 0 警告；
   Test **1948 项 = 1916 通过 / 32 SMB 跳过 / 0 失败**；`dotnet format` 干净；随机模型 40 种子全绿。
   ★ **待办 #42 阶段 2（目录级 Move）已落地**：整棵目录改名/挪动对端变成**一次目录改名**
   （`IFileSystemEndpoint.MoveDirectoryAsync` / `Directory.Move`，一次系统调用），不再逐文件搬；
@@ -201,6 +209,13 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**待办 #42 真 NAS 验收完成 + 阶段 2 计数修正（§144，2026-12-23）**：新增
+`SmbDirectoryMoveAcceptanceTests`（3 项真 NAS 用例）并全部通过；修掉 `RenameMoveRewriter` /
+`SyncEngine` 的 `CopyCount` / `ItemCount` 计数漏扣（新增 `CoalescedCopyCount`）。
+真 NAS 全量门禁 1951 项 = 1949 通过 / 1 跳过 / 0 失败（跳过 = 权限撤销，用户暂不做）。
+**未做**：权限撤销真 NAS 验收（暂时不做）、`docs/` 用户文档旧描述同步（`docs/` 只读）。
+**下一步**：待办清单里 ⬜ 的条目（#41、#33、#35、#14、T2.5/T2.6/T3.4/X3/X4 等）。
 
 **改名就地搬移阶段 2（目录级 Move）已落地（§143，2026-12-23）**：待办 #42 两阶段完成。
 整棵目录改名/挪动对端 = 一次 `MoveDirectoryAsync`（`Directory.Move` 一次系统调用）；
@@ -6134,3 +6149,60 @@ CLI 的 `--limit` 上限用 `PagedTaskQuery.MaxLimit`（100），与 IPC 分页*
 - `dotnet test FileSync.sln`（并行全量）：**1948 项 = 1916 通过 / 32 SMB 跳过 / 0 失败**
 - `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
 - 随机模型 `FILESYNC_MODEL_SEEDS=1..40`：**40/40 全绿**
+
+---
+
+## 144. 待办 #42 真 NAS 验收 + 阶段 2 计数修正（2026-12-23）
+
+### 144.1 背景
+
+用户提供真 NAS `\192.168.1.101\filesync` 可用，要求做真机试验；**权限撤销暂时不做**。§143 阶段 2
+（目录整棵搬）此前只在本机 NTFS 验证，SMB 上目录改名的先建后删中间态未在真机跑过。
+
+### 144.2 新增真 NAS 验收测试
+
+`tests/FileSync.Tests/SmbDirectoryMoveAcceptanceTests.cs`（3 个 `[SmbFact]`，`Trait Category=IntegrationTests`）：
+
+1. `真NAS_整棵目录改名_对端一次整棵搬_文件ID不变_回收区为空_下一轮收敛`：本地 `photos → pics`，
+   `moveCount=1 / directoryMoveCount=1 / copyCount=0 / itemCount=1`，远端内容一致、旧路径不在、
+   远端文件身份 `GetFileIdentityAsync` 前后相等、回收区 0、第二轮全 0；
+2. `真NAS_目录成员内容不同源_不整棵搬_退回文件级但结果正确`：改名 + 改内容 → `directoryMoveCount=0, moveCount=1`，
+   内容正确、回收区 0、下一轮收敛；
+3. `真NAS_目录搬移目标已存在_拒绝不覆盖_源是文件或不存在_失败`：`WindowsFileSystemEndpoint.MoveDirectoryAsync`
+   三种失败路径。
+
+### 144.3 真 NAS 暴露并修掉的计数 bug
+
+真 NAS 测试 1 首跑 `copyCount=3`（期望 0）、`itemCount=3`（期望 1）：
+- `RenameMoveRewriter`：目录整棵搬吃掉的成员 Copy 项（C 个）没从 `CopyCount` 扣 —— 原
+  `ConvertedCopyCount = ByNewPath.Count - CoalescedMemberCount`；改为
+  `ConvertedCopyCount = ByNewPath.Count`（所有进了搬移对的新路径都从 Copy 里消失），
+  并新增 `CoalescedCopyCount = CoalescedMemberCount` 暴露「被并进目录项的成员数」。
+- `SyncEngine.RewriteForMovesAsync`：`ItemCount` 要再扣 `CoalescedCopyCount`、加上新生成的
+  `DirectoryMoveCount` 个目录项。
+- NTFS 旧 E2E 没断言首轮 `copyCount/itemCount`，因此之前没抓到（计数 bug 两端都存在）。
+
+断言补齐：`DirectoryMoveEndToEndTests` 首测加 `CopyCount=0` + `ItemCount=1`、第二测加 `CopyCount=1`；
+`DirectoryMoveTests` 首测加 `ConvertedCopyCount=2`、`CoalescedCopyCount=2`。
+
+### 144.4 门禁
+
+- `dotnet build FileSync.sln --nologo`：**12 项目 0 错误 0 警告**
+- `dotnet test FileSync.sln`（无 NAS，并行全量）：**1951 项 = 1916 通过 / 35 SMB 跳过 / 0 失败**
+  （并行负载下偶发 1–3 个时间敏感用例红 —— `IpcSessionHostTests.ListTasks_应答恰好一行`、
+  `AutoSyncIpcTests.删除任务后_循环停掉不留孤儿`、`HostCliMonitorTests.变化提示会触发一轮同步` ——
+  均为 WORKLOG 既有 flake，单跑 25/25 全绿，未改断言）
+- `FILESYNC_PROBE_SMB_ROOT=\192.168.1.101\filesync dotnet test FileSync.sln`（真 NAS 全量）：
+  **1951 项 = 1949 通过 / 1 跳过 / 0 失败**；唯一跳过 = `NasAcceptanceMatrixTests.权限被撤销_报明确诊断_两端文件都保住`
+  （用户说权限撤销暂时不做）；32 项 SMB 用例 + 新增 3 项全部真跑通过
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**
+- 随机模型 `FILESYNC_MODEL_SEEDS=1..40`：**40/40 全绿**
+
+> 坑：Git Bash 传 UNC 环境变量时转义层会吃掉一层反斜杠，命令里要写成 4 个反斜杠
+> `'\\192.168.1.101\filesync'` 才能让进程收到 `\192.168.1.101\filesync`（收到单反斜杠会导致
+> 17 个 SMB 用例误红）。
+
+### 144.5 未做
+
+- 权限撤销真 NAS 验收（用户决定暂时不做；用例保留为跳过）；
+- `docs/已知限制.md` / `docs/使用手册.md` 里「改名仍重传 / 目录改名逐文件搬」的旧描述同步（`docs/` 只读）。

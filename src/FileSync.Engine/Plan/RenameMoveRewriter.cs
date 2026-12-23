@@ -23,8 +23,13 @@ public sealed record RenameMoveRewriteResult
     /// <summary>被丢掉的旧路径**永久**删除项数（每对丢一个）。</summary>
     public required int RemovedPermanentDeleteCount { get; init; }
 
-    /// <summary>被改成 Move 的复制项数。</summary>
+    /// <summary>
+    /// 被改成 Move（或并进目录整棵搬）的复制项数 = 原计划里不再以 Copy 存在的项数。
+    /// </summary>
     public required int ConvertedCopyCount { get; init; }
+
+    /// <summary>被目录整棵搬吃掉的成员复制项数（它们不再以 Copy 存在，也不再单写 Move 项）。</summary>
+    public required int CoalescedCopyCount { get; init; }
 
     /// <summary>被目录整棵搬吃掉的目录删除项数（DeleteDirectory / DeleteDirectoryPermanent）。</summary>
     public required int RemovedDirectoryDeleteCount { get; init; }
@@ -44,6 +49,7 @@ public sealed record RenameMoveRewriteResult
         RemovedDeleteCount = 0,
         RemovedPermanentDeleteCount = 0,
         ConvertedCopyCount = 0,
+        CoalescedCopyCount = 0,
         RemovedDirectoryDeleteCount = 0,
         RemovedPermanentDirectoryDeleteCount = 0,
         RemovedCreateDirectoryCount = 0,
@@ -258,8 +264,10 @@ public static class RenameMoveRewriter
                 RemovedDeleteCount = pairs.DroppedDeletes.Count,
                 RemovedPermanentDeleteCount = pairs.DroppedDeletes.Count,
 
-                // 「被改成 Move 的复制项」按计划项口径算：被吃掉的那些已经不存在了。
-                ConvertedCopyCount = pairs.ByNewPath.Count - CoalescedMemberCount(pairs),
+                // 「被改成 Move 的复制项」= 所有进了搬移对的新路径（文件级 Move + 被目录整棵搬吃掉的成员）。
+                // 两条都从 Copy 里消失：文件级变成 Move 项，成员被并进目录项，CopyCount 都要扣。
+                ConvertedCopyCount = pairs.ByNewPath.Count,
+                CoalescedCopyCount = CoalescedMemberCount(pairs),
                 RemovedDirectoryDeleteCount = removedDirectoryDeletes,
                 RemovedPermanentDirectoryDeleteCount = removedPermanentDirectoryDeletes,
                 RemovedCreateDirectoryCount = removedCreateDirectories,

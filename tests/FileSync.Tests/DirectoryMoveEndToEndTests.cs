@@ -116,6 +116,8 @@ public sealed class DirectoryMoveEndToEndTests : IDisposable
 
         Assert.Equal(1, result.Plan.MoveCount);
         Assert.Equal(1, result.Plan.DirectoryMoveCount);
+        Assert.Equal(0, result.Plan.CopyCount);
+        Assert.Equal(1, result.Plan.ItemCount);
 
         Assert.True(Directory.Exists(PathB("pics")));
         Assert.False(Directory.Exists(PathB("photos")));
@@ -160,6 +162,9 @@ public sealed class DirectoryMoveEndToEndTests : IDisposable
 
         Assert.Equal(0, result.Plan.DirectoryMoveCount);
         Assert.Equal(1, result.Plan.MoveCount);
+
+        // 两份复制项变成 1 项文件级 Move + 1 项 Copy。
+        Assert.Equal(1, result.Plan.CopyCount);
 
         Assert.True(Directory.Exists(PathB("pics")));
         Assert.False(Directory.Exists(PathB("photos")));

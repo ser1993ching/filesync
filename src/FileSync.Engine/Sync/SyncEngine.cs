@@ -1072,7 +1072,9 @@ public sealed class SyncEngine
             ItemCount = plan.ItemCount
                 - rewrite.RemovedDeleteCount
                 - rewrite.RemovedDirectoryDeleteCount
-                - rewrite.RemovedCreateDirectoryCount,
+                - rewrite.RemovedCreateDirectoryCount
+                - rewrite.CoalescedCopyCount
+                + rewrite.DirectoryMoveCount,
             CopyCount = plan.CopyCount - rewrite.ConvertedCopyCount,
             DeleteCount = plan.DeleteCount - rewrite.RemovedDeleteCount,
             PermanentDeleteCount = plan.PermanentDeleteCount

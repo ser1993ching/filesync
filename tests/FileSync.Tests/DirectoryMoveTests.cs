@@ -53,6 +53,8 @@ public sealed class DirectoryMoveTests
             Assert.True(result.Changed);
             Assert.Equal(1, result.MoveCount);
             Assert.Equal(1, result.DirectoryMoveCount);
+            Assert.Equal(2, result.ConvertedCopyCount);
+            Assert.Equal(2, result.CoalescedCopyCount);
 
             var items = await ReadAllAsync(path);
             var move = Assert.Single(items);
