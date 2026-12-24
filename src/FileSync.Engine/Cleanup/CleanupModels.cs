@@ -59,6 +59,12 @@ public enum CleanupReason
 
     /// <summary>移入隔离区失败。</summary>
     QuarantineFailed,
+
+    /// <summary>
+    /// 处理单个候选时出意外（非预期异常）：文件保留，记账后继续处理下一个。
+    /// 清理器的失败只影响这一个文件，不得让整轮同步退出。
+    /// </summary>
+    ProcessingFailed,
 }
 
 /// <summary>单个临时文件的处置明细。</summary>

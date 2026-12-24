@@ -494,6 +494,90 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         Assert.Empty(report.UnreadableDirectories);
     }
 
+    // ---------------------------------------------------------------- 保留目录（2026-12-23 实测缺陷）
+
+    [Fact]
+    public async Task 隔离区在同步root内_清理器跳过保留目录_不崩溃()
+    {
+        // 2026-12-23 实测缺陷：端点级状态搬进同步 root 内的 .filesync-trash 后，
+        // 隔离记录 sidecar 就落在保留目录里。扫描器会排除 .filesync-trash，
+        // 清理器以前不排除 → 把 sidecar 当成孤儿临时文件 →
+        // 拿 sidecar 文件名当操作编号去建隔离区路径 → ArgumentException → 整轮同步崩。
+        var syncRoot = Path.Combine(_stateRoot, "sync-reserved");
+        var stateRoot = Path.Combine(syncRoot, ReservedPaths.TrashDirectoryName);
+        Directory.CreateDirectory(syncRoot);
+
+        var endpoint = FileSync.Platform.Windows.Endpoints.WindowsFileSystemEndpoint
+            .CreateProbed(syncRoot, resolveFileIds: false, stateRootPath: stateRoot);
+
+        // 上一次隔离留下的记录文件。
+        var sidecar = Path.Combine(
+            stateRoot,
+            "quarantine",
+            "20261223",
+            "op-abc123",
+            ".leaf.bin.filesync-tmp.op-abc123.quarantine-meta.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(sidecar)!);
+        await File.WriteAllTextAsync(sidecar, "{}");
+
+        // 以前这个调用直接抛 ArgumentException（进程退出码 0xE0434352）。
+        var report = await new StartupSequence().RunAsync(
+            CreateTask(NewEndpoint(), endpoint), new InMemoryStateStore(), null, CancellationToken.None);
+
+        Assert.True(report.CleanupExecuted);
+        Assert.Equal(0, report.Cleanup.DeletedCount);
+        Assert.Equal(0, report.Cleanup.QuarantinedCount);
+        Assert.Equal(0, report.Cleanup.KeptCount);
+
+        // 保留目录里的东西一个都不许动。
+        Assert.True(File.Exists(sidecar));
+    }
+
+    [Fact]
+    public async Task 保留目录里的文件_根本不进扫描范围()
+    {
+        var endpoint = NewEndpoint();
+        var path = $"{ReservedPaths.TrashDirectoryName}/quarantine/20261223/op-abc123"
+            + "/.leaf.bin.filesync-tmp.op-abc123.quarantine-meta.json";
+        endpoint.AddFile(path, Encoding("{}"));
+
+        var report = await new TemporaryFileCleaner().CleanupAsync(
+            CreateTask(NewEndpoint(), endpoint), new InMemoryStateStore(), CancellationToken.None);
+
+        // 保留目录被跳过（与扫描器同口径）：文件既没被扫描，也没被当成临时文件。
+        Assert.Equal(0, report.ScannedCount);
+        Assert.Equal(0, report.TemporaryFileCount);
+        Assert.True(endpoint.FileExists(path));
+    }
+
+    [Fact]
+    public async Task 单个候选处理出错_不带崩整轮_保留文件并记账()
+    {
+        var endpoint = NewEndpoint();
+        var broken = AddTemporaryFile(endpoint, "dir", "op-broken-0001");
+        var normal = AddTemporaryFile(endpoint, "dir", "op-normal-0001");
+
+        // 隔离区写入时抛出非预期异常（模拟底层 IO 层的怪问题）。
+        endpoint.QuarantineFailure = new InvalidOperationException("隔离区炸了");
+
+        var journal = new InMemoryStateStore();
+        await AppendAsync(journal, StateRecordType.OperationPrepared, "op-normal-0001");
+        await AppendAsync(journal, StateRecordType.OperationCompleted, "op-normal-0001");
+
+        var report = await new TemporaryFileCleaner().CleanupAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, CancellationToken.None);
+
+        // 坏的那个：保留 + 记账，不删。
+        Assert.True(endpoint.FileExists(broken));
+        Assert.Equal(1, report.KeptCount);
+        Assert.Equal(1, report.ReasonCounts[CleanupReason.QuarantineFailed]);
+        Assert.Contains(report.Diagnostics, d => d.Contains("隔离区炸了", StringComparison.Ordinal));
+
+        // 好的那个：照常处理（证明一个坏文件没有让整轮停下来）。
+        Assert.False(endpoint.FileExists(normal));
+        Assert.Equal(1, report.DeletedCount);
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     private static byte[] Encoding(string text) => System.Text.Encoding.UTF8.GetBytes(text);

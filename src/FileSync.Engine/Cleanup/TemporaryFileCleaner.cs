@@ -156,8 +156,21 @@ public sealed class TemporaryFileCleaner
         {
             ct.ThrowIfCancellationRequested();
 
-            var outcome = await ProcessAsync(side, endpoint, candidate, ownerships, journal, diagnostics, ct)
-                .ConfigureAwait(false);
+            TemporaryFileCleanupAction outcome;
+            try
+            {
+                outcome = await ProcessAsync(side, endpoint, candidate, ownerships, journal, diagnostics, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 最后一个兜底：**单个**候选出意外也不能带走整轮同步。
+                // 清理器是「启动前的 housekeeping」，它的失败只该影响这一个文件，
+                // 不该让同步进程直接退出（2026-12-23 实测缺陷的教训）。
+                // 处置：文件保留（绝不删）+ 记账（诊断里写明原因）。
+                diagnostics.Add($"处理临时文件时出错（{ex.GetType().Name}: {ex.Message}），文件保留：{candidate.Path}");
+                outcome = Keep(side, candidate, CleanupReason.ProcessingFailed, "处理时出错，保留待人工判断。");
+            }
 
             switch (outcome.Disposition)
             {
@@ -338,6 +351,17 @@ public sealed class TemporaryFileCleaner
 
                 if (entry.Kind == EntryKind.Directory)
                 {
+                    // 保留目录（.filesync-trash）不是用户数据：它就落在同步 root 里，
+                    // 里面装的是回收区旧版本与隔离记录。
+                    // 扫描器会排除它（Scanner.cs），清理器必须**同口径** ——
+                    // 否则隔离记录 sidecar（文件名 = 临时文件名 + .quarantine-meta.json）
+                    // 会被当成孤儿临时文件，拿它的文件名当操作编号去建隔离区路径 →
+                    // ArgumentException → 整轮同步崩（2026-12-23 实测缺陷）。
+                    if (string.Equals(entry.Path.Name, ReservedPaths.TrashDirectoryName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
                     if (depth < _options.MaxDepth)
                     {
                         await foreach (var nested in WalkAsync(side, endpoint, entry.Path, depth + 1, walk, ct).ConfigureAwait(false))
@@ -663,7 +687,19 @@ public sealed class TemporaryFileCleaner
         }
 
         var area = new QuarantineArea(endpoint, QuarantineLayout.ForStateRoot(stateRoot));
-        var quarantinePath = area.CreatePath(candidate.OperationId, candidate.Path.Name, _clock());
+
+        QuarantinePath quarantinePath;
+        try
+        {
+            quarantinePath = area.CreatePath(candidate.OperationId, candidate.Path.Name, _clock());
+        }
+        catch (ArgumentException ex)
+        {
+            // 隔离区路径建不出来（操作编号非法等）：降级为「保留 + 记账」。
+            // 绝不因为一个坏文件把整轮同步带崩（2026-12-23 实测缺陷）。
+            diagnostics.Add($"隔离区路径非法（{ex.Message}），文件保留待人工处理：{candidate.Path}");
+            return Keep(side, candidate, CleanupReason.QuarantineFailed, message + "（隔离区路径非法，保留）");
+        }
 
         try
         {
@@ -676,6 +712,12 @@ public sealed class TemporaryFileCleaner
         catch (EndpointException ex)
         {
             return Keep(side, candidate, CleanupReason.QuarantineFailed, message + $"（移入失败：{ex.Message}）");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 底层抛出非预期异常：同样降级为保留 + 记账，不让整轮同步崩。
+            diagnostics.Add($"移入隔离区时出错（{ex.GetType().Name}: {ex.Message}），文件保留：{candidate.Path}");
+            return Keep(side, candidate, CleanupReason.QuarantineFailed, message + "（移入出错，保留）");
         }
 
         // 原路径与原因记录：sidecar（人工可读）+ journal（审计）。

@@ -259,6 +259,9 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     /// <summary>写入回收区时抛出的异常（模拟回收区满、权限拒绝等）。</summary>
     public Exception? RecycleFailure { get; set; }
 
+    /// <summary>移入隔离区时抛出的异常（模拟隔离区故障；非预期异常也用它）。</summary>
+    public Exception? QuarantineFailure { get; set; }
+
     /// <summary>非递归删除空目录时抛出的异常（模拟端点不支持、权限拒绝等）。</summary>
     public Exception? DeleteEmptyDirectoryFailure { get; set; }
 
@@ -826,6 +829,11 @@ public sealed class FakeEndpoint : IFileSystemEndpoint
     public ValueTask<MoveResult> MoveToQuarantineAsync(RelativePath source, QuarantinePath quarantinePath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (QuarantineFailure is not null)
+        {
+            throw QuarantineFailure;
+        }
 
         if (!TryGet(source, out var file))
         {

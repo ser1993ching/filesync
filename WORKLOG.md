@@ -12,7 +12,17 @@
 
 ## 1. 当前状态（2026-12-15）
 
-- **最新一轮本地门禁（2026-12-23，§146 运行时内存占用实测）**：纯测量，未改产品代码；
+- **最新一轮本地门禁（2026-12-24，§147 隔离区 sidecar 崩溃修复）**：改了产品代码。
+  Build 12 项目 0 错误 0 警告；Test **1971 项 = 1936 通过 / 35 跳过 / 0 失败**；
+  `dotnet format` 干净。
+  ★ **修掉了 §146.3 的缺陷**：端点只要发生过一次隔离，`sync --run` / `monitor serve` 就会在启动清理阶段崩
+  （隔离记录 sidecar 被清理器当成孤儿临时文件 → 拿它的文件名当操作编号建隔离区路径 → `ArgumentException`）。
+  修法四层：① 清理器跳过 `.filesync-trash`（与扫描器同口径）；② 操作编号合法性**只定义一处**
+  （`TemporaryFileNaming.IsValidOperationId`，长度上限 64，两边对齐）；③ 临时文件名后缀不是合法操作编号
+  → 判为「不是临时文件」；④ 单个候选出错降级为「保留 + 记账」，不再带走整轮同步。
+  ★ **老用户的存量 sidecar 不用手动清**：保留目录被跳过后原样保留（它是审计记录）。
+
+- **上一轮本地门禁（2026-12-23，§146 运行时内存占用实测）**：纯测量，未改产品代码；
   Build 12 项目 0 错误 0 警告；Test **1964 项 = 1929 通过 / 35 跳过 / 0 失败**（串行全量）；
   `dotnet format` 干净（并行全量偶发 4 项 `IpcSessionHostTests` 红 = §123.3 既有现象，串行全绿）。
   ★ **内存画像**（AOT 产物）：空闲常驻 2 进程合计 **WS 65 MB / Private 33 MB**；
@@ -227,15 +237,21 @@
 
 ## 2. 断点（2026-12-16）
 
+**隔离区 sidecar 崩溃缺陷已修（§147，2026-12-24）**：§146.3 的缺陷按建议修法落地，另加两层兜底。
+清理器跳过 `.filesync-trash`；操作编号合法性收口到 `TemporaryFileNaming.IsValidOperationId`（64 上限，两边对齐）；
+临时文件名后缀非法 → 不再当临时文件；单个候选出错 → 保留 + 记账，不带走整轮同步。
+门禁 1971 项 = 1936 通过 / 35 跳过 / 0 失败；真实 CLI `sync --run` 端到端退出码 0（老 sidecar 不用手清）。
+**未做**：真 NAS 上复跑该缺陷、隔离区人工处理界面、§146.2 的 journal 自动压缩阈值。
+**下一步**：journal 自动压缩阈值（需先在大规模数据上标定）；待办清单里 ⬜ 的条目。
+
 **运行时内存占用实测 + 发现隔离区崩溃缺陷（§146，2026-12-23）**：纯测量（未改产品代码），
 报告 `docs/experiments/31-运行时内存占用实测-2026-12-23.md`。空闲常驻（AOT）= 2 进程合计 WS 65 MB；
 引擎 1 万文件稳态 WS 74.5 MB / 存活托管堆 1.9 MB；10 万文件扫描 WS 60.2 MB / 存活堆 0.95 MB（有界）。
 **新发现**：journal 累积让同步峰值随运行时长单向爬升（5.4 MB→51 MB，10.2 MB→70–87 MB；每轮 +1.15 MB/万文件），
 根因是 §41.6 明确「没做」的自动压缩阈值。
-**新缺陷（未修）**：隔离区 sidecar 被清理器当成孤儿临时文件 → `sync --run` / `monitor serve` 启动清理崩溃
-（§146.3，建议修法两条已给出）。
-**下一步**：§146.3 缺陷拍板后修（清理器排除 `.filesync-trash` + operationId 上限对齐）；
-再考虑 journal 自动压缩阈值（需先在大规模数据上标定）。
+**新缺陷（已在 §147 修掉）**：隔离区 sidecar 被清理器当成孤儿临时文件 → `sync --run` / `monitor serve` 启动清理崩溃
+（§146.3；修法见 §147）。
+**下一步**：journal 自动压缩阈值（需先在大规模数据上标定）；待办清单里 ⬜ 的条目。
 
 **UI 只读提示（§145，2026-12-23）**：新增 `ReadOnlyFileEntry` / `ReadOnlyAccessReport` +
 `RunProgress.ReadOnlyAccess`；`ExecutionSummary.DeniedFiles`（AccessDenied 路径按侧别收集）；
@@ -6358,3 +6374,79 @@ sidecar 文件名里的 operationId 68 字符 > `QuarantinePath.TryCreate` 的 6
 
 - 未在真 NAS（SMB）上测内存；未做 24 小时常驻爬升曲线（用压缩/不压缩对比等效替代）；
 - 未做 100 万文件规模点（10 万已证明有界）；未修 §146.3 的缺陷（等拍板）。
+
+## 147. 隔离区 sidecar 崩溃缺陷修复（2026-12-24）
+
+> 拍板依据：§146.3 发现的缺陷（用户 2026-12-24 指示修复）。修法按 §146.3 建议的两条 + 一条兜底。
+> 影响面：`sync --run` / `monitor serve` / 自动同步（启动清理阶段）。修复后**端点只要发生过一次隔离就不再崩**。
+
+### 147.1 缺陷复现（先证明再修）
+
+在 `85e3095`（修复前）上跑一条最小复现（真实文件系统端点，stateRoot = `<root>/.filesync-trash`，
+里面放一份隔离记录 sidecar），崩溃栈与现场一致：
+
+```
+System.ArgumentException : 非法隔离区路径：操作编号含非法字符：op-abc123.quarantine-meta.json (Parameter 'dateBucket')
+   at FileSync.Abstractions.Endpoints.QuarantinePath.Create(...) QuarantinePath.cs:line 50
+   at FileSync.Abstractions.Endpoints.QuarantinePath.ForOperation(...) QuarantinePath.cs:line 42
+   at FileSync.Storage.Quarantine.QuarantineLayout.CreateEntry(...) QuarantineLayout.cs:line 47
+   at FileSync.Storage.Quarantine.QuarantineArea.CreatePath(...) QuarantineArea.cs:line 79
+   at FileSync.Engine.Cleanup.TemporaryFileCleaner.QuarantineAsync(...) TemporaryFileCleaner.cs:line 666
+   at FileSync.Engine.Cleanup.TemporaryFileCleaner.ProcessAsync(...) TemporaryFileCleaner.cs:line 549
+   at FileSync.Engine.Cleanup.TemporaryFileCleaner.CleanupAsync(...) TemporaryFileCleaner.cs:line 159
+   at FileSync.Engine.Cleanup.StartupSequence.RunAsync(...) StartupSequence.cs:line 85
+```
+
+触发条件：**某个端点发生过一次隔离** → 隔离记录 sidecar 落在保留目录里 → 此后每次同步都在启动清理阶段崩。
+
+### 147.2 修法（四层，从根因到兜底）
+
+1. **根因 — 清理器跳过保留目录**：`TemporaryFileCleaner.WalkAsync` 遇到名为
+   `.filesync-trash` 的目录直接跳过（任意层级），与扫描器 `Scanner.cs` 同口径。
+   保留目录里装的是回收区旧版本与隔离记录，不是用户数据，本来就不该进清理范围。
+2. **纵深 — 操作编号合法性只有一处定义**：`TemporaryFileNaming` 新增
+   `MaxOperationIdLength = 64` + `IsValidOperationId()`（非空、长度 ≤ 64、只含字母/数字/`-`/`_`）；
+   `QuarantinePath.TryCreate` 与 `RecyclePath.TryCreate` 都改为调用它
+   （原先三处各写一套、且临时文件侧上限 ≈240、隔离区/回收区侧 64 → 不一致）；
+   `TemporaryFileNaming.Create` 也按同一口径校验（建不出「临时文件能建、隔离区路径建不出」的操作编号）。
+3. **识别 — 临时文件名里的后缀必须是合法操作编号**：`TemporaryFileNaming.TryParse` 解析出后缀后
+   要过 `IsValidOperationId`；非法 → 判为「不是临时文件」（完全不动）。
+   这条直接堵住 sidecar：`…filesync-tmp.op-xxx.quarantine-meta.json` 的后缀带 `.` → 不是合法操作编号 → 不再进候选。
+   既有契约本来就是「解析不出来 → 不是本工具的临时文件，完全不动」。
+4. **兜底 — 单个候选出错不带崩整轮**：`QuarantineAsync` 建隔离区路径失败（`ArgumentException`）
+   与移入时抛非预期异常，都降级为「保留文件 + 记诊断」（`CleanupReason.QuarantineFailed`）；
+   `CleanupAsync` 的候选循环再加一层 catch-all（`CleanupReason.ProcessingFailed`，
+   新增枚举值），保证**清理器是 housekeeping，它的失败只影响一个文件，不该让同步进程退出**。
+
+顺带确认：产品生成的操作编号是 `op-{scanEpochId:N}-{index:D8}`（44 字符，字母/数字/`-`），
+从里程碑 1-4 起格式未变 → 收紧校验不会误伤历史临时文件。
+
+### 147.3 改动清单
+
+- `src/FileSync.Abstractions/Paths/TemporaryFileNaming.cs`：`MaxOperationIdLength`、`IsValidOperationId()`、
+  `Create` 增校验、`TryParse` 增校验。
+- `src/FileSync.Abstractions/Endpoints/QuarantinePath.cs`：`TryCreate` 改用 `IsValidOperationId`（删掉重复规则）。
+- `src/FileSync.Abstractions/Endpoints/RecyclePath.cs`：同口径收口（回收区目录名也用操作编号，原来也是第三份重复规则）。
+- `src/FileSync.Engine/Cleanup/TemporaryFileCleaner.cs`：跳过 `.filesync-trash`；
+  隔离区路径非法 / 移入抛异常 → 保留 + 诊断；候选循环 catch-all。
+- `src/FileSync.Engine/Cleanup/CleanupModels.cs`：新增 `CleanupReason.ProcessingFailed`。
+- `tests/FileSync.Tests/FakeEndpoint.cs`：新增故障注入钩子 `QuarantineFailure`（测试侧注入，不污染生产代码）。
+- 测试新增 7 项：`TemporaryFileNamingTests` 4 项（过长/非法字符的操作编号、sidecar 不是临时文件、非法后缀不认）
+  + `TemporaryFileCleanupTests` 3 项（真实文件系统复现崩溃 → 不崩；保留目录不进扫描范围；单个候选出错不带走整轮）。
+
+### 147.4 门禁
+
+- `dotnet build FileSync.sln`：**12 项目 0 错误 0 警告**。
+- `dotnet test FileSync.sln`：**1971 项 = 1936 通过 / 35 跳过 / 0 失败**（基线 1964 + 新增 7）。
+- `dotnet format FileSync.sln --verify-no-changes --no-restore`：**干净**。
+- **真实 CLI 端到端**（临时目录，stateRoot 默认落在 `<root>/.filesync-trash`）：
+  先放一份隔离记录 sidecar，再 `task add` + `sync --run` → **退出码 0，计划 1 项，执行成功 1 / 失败 0**，
+  sidecar 原样保留没被动过（与现场「端点发生过隔离后每次同步都崩」形成对照）。
+- 回归确认：修复前的 `85e3095` 用同一条复现路径**确实抛 ArgumentException**（见 §147.1）。
+
+### 147.5 明确没做
+
+- 没动 §146.2 的 journal 累积问题（峰值内存随运行时长爬升）—— 那是另一件事，需先标定自动压缩阈值。
+- 没给隔离区做「人工处理界面」（任务计划里本来就是阶段 4 的活）。
+- 没改 `docs/` 下的规范文档（只读）；本节 + 代码即记录。
+- 没在真 NAS（SMB）上复跑该缺陷（SMB 端点同样走这条清理路径，风险点相同但未实测）。

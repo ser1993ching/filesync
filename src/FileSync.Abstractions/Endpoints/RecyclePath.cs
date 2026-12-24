@@ -103,19 +103,18 @@ public readonly struct RecyclePath : IEquatable<RecyclePath>
             return false;
         }
 
-        if (string.IsNullOrEmpty(operationId) || operationId.Length > 64)
+        if (string.IsNullOrEmpty(operationId))
         {
-            error = $"操作编号为空或过长：{operationId}";
+            error = $"操作编号为空：{operationId}";
             return false;
         }
 
-        foreach (var c in operationId)
+        // 操作编号的合法性由 TemporaryFileNaming 统一定义（与临时文件命名、隔离区同一处口径）：
+        // 操作编号会落进临时文件名、隔离区目录名与回收区目录名，三处规则必须一致。
+        if (!TemporaryFileNaming.IsValidOperationId(operationId))
         {
-            if (!char.IsLetterOrDigit(c) && c is not '-' and not '_')
-            {
-                error = $"操作编号含非法字符：{operationId}";
-                return false;
-            }
+            error = $"操作编号非法（长度不超过 {TemporaryFileNaming.MaxOperationIdLength}，且只能包含字母、数字、'-'、'_'）：{operationId}";
+            return false;
         }
 
         if (string.IsNullOrEmpty(originalName))

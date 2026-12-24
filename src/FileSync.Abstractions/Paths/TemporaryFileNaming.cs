@@ -23,6 +23,41 @@ public static class TemporaryFileNaming
     /// <summary>单级名称长度上限。</summary>
     public const int MaxNameLength = PathValidator.MaxSegmentLength;
 
+    /// <summary>
+    /// 操作标识长度上限。
+    ///
+    /// 为什么是 64：操作标识不只落在临时文件名里，它还会作为**目录名**
+    /// 落进隔离区（<c>&lt;日期桶&gt;/&lt;操作标识&gt;/&lt;原名&gt;</c>）。
+    /// 两处上限必须一致，否则会出现「临时文件能建出来、隔离区路径建不出来」的不一致
+    /// —— 2026-12-23 实测缺陷就是这么来的（清理器拿非法操作编号建隔离区路径 → 整轮同步崩）。
+    /// </summary>
+    public const int MaxOperationIdLength = 64;
+
+    /// <summary>
+    /// 操作标识是否合法：非空、长度不超 <see cref="MaxOperationIdLength"/>、
+    /// 只含字母 / 数字 / <c>-</c> / <c>_</c>。
+    ///
+    /// 判定口径与隔离区路径（<c>QuarantinePath</c>）**完全一致** ——
+    /// 一处定义、两处使用，避免两边上限漂移。
+    /// </summary>
+    public static bool IsValidOperationId(string? operationId)
+    {
+        if (string.IsNullOrEmpty(operationId) || operationId.Length > MaxOperationIdLength)
+        {
+            return false;
+        }
+
+        foreach (var c in operationId)
+        {
+            if (!char.IsLetterOrDigit(c) && c is not '-' and not '_')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>构造临时文件名。</summary>
     public static string Create(string targetName, string operationId)
     {
@@ -41,6 +76,14 @@ public static class TemporaryFileNaming
             || operationId.Contains(Marker, StringComparison.Ordinal))
         {
             throw new ArgumentException($"非法操作标识 '{operationId}'。", nameof(operationId));
+        }
+
+        // 操作标识还得满足「隔离区目录名」的规则（同一处定义，见 IsValidOperationId）。
+        if (!IsValidOperationId(operationId))
+        {
+            throw new ArgumentException(
+                $"非法操作标识 '{operationId}'：长度不能超过 {MaxOperationIdLength}，且只能包含字母、数字、'-'、'_'。",
+                nameof(operationId));
         }
 
         // 临时文件名与目标名共享单级名称上限，超长时截断目标名部分。
@@ -91,6 +134,18 @@ public static class TemporaryFileNaming
         targetName = prefix[Prefix.Length..];
         operationId = fileName[(markerIndex + Marker.Length)..];
 
-        return operationId.Length > 0;
+        // 「文件名里带标记片段」不等于「它是本工具建的临时文件」：
+        // 标记后面必须是**合法操作标识**。否则（例如隔离记录 sidecar
+        // 「.xxx.filesync-tmp.op-xxx.quarantine-meta.json」）会解析出一个非法操作编号，
+        // 拿它去建隔离区路径会抛异常，把整轮同步带崩（2026-12-23 实测缺陷）。
+        // 判不出来 → 不是临时文件 → 完全不动（与本方法既有契约一致）。
+        if (!IsValidOperationId(operationId))
+        {
+            targetName = string.Empty;
+            operationId = string.Empty;
+            return false;
+        }
+
+        return true;
     }
 }
