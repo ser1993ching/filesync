@@ -20,7 +20,34 @@ public readonly struct RelativePath : IEquatable<RelativePath>, IComparable<Rela
     /// <summary>规范化后的相对路径，根目录为 ""。</summary>
     public string Value => _value ?? string.Empty;
 
-    public int SegmentCount => IsRoot ? 0 : Value.Split(Separator).Length;
+    /// <summary>
+    /// 路径段数。
+    ///
+    /// 直接数分隔符，不做 <c>Split</c> —— 旧实现每次调用都要分配一个数组加每段一个字符串，
+    /// 而它在按路径逐条判定时被反复调用（见 <c>ExcludeRuleSet.Matches</c>）。
+    /// </summary>
+    public int SegmentCount
+    {
+        get
+        {
+            var value = _value;
+            if (string.IsNullOrEmpty(value))
+            {
+                return 0;
+            }
+
+            var count = 1;
+            for (var i = 0; i < value.Length; i++)
+            {
+                if (value[i] == Separator)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+    }
 
     public static bool TryCreate(string raw, out RelativePath path)
     {
