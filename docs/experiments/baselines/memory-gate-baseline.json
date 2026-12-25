@@ -1,0 +1,8 @@
+{
+  "Schema": 1,
+  "CapturedAtUtc": "2026-12-25T15:02:55.145966+00:00",
+  "Commit": "4db731b",
+  "G1SlopeAllocMbPer1kEntries": 9.543258666992188,
+  "G2AllocBytesPerEntry": 11536.952,
+  "G4JournalGrowthFraction": 0.020954537025120516
+}

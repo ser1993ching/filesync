@@ -1,0 +1,42 @@
+# 内存门禁（L7，WORKLOG §151.7 / §157）。
+#
+# 关键约束：CI 跑在 windows-latest 共享 runner 上，绝对 WorkingSet/Private **不可比**
+# → 门禁只用「机内自洽的相对量」：
+#   G1 斜率（WS/千条目，跨规模相减消掉固定开销）、G2 每条目累计分配（GC 口径，与机器无关）、
+#   G4 journal 稳态增长（绝对判据 ≤ 10%）；G3（Ui 关窗后进程数）由 ui-close-gate.ps1 在本机跑，
+#   CI 不跑（共享 runner 的交互桌面不可靠，误报比漏报更糟）。
+#
+# 基线 JSON 在 docs/experiments/baselines/memory-gate-baseline.json；
+# 改基线必须在提交说明里显式写明原因（不许悄悄改口径）。
+
+name: memory-gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  memory-gate:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Build (Release)
+        run: dotnet build FileSync.sln -c Release --nologo
+
+      - name: Memory gate (G1 / G2 / G4)
+        shell: pwsh
+        run: >
+          dotnet run --project tools/FileSync.Experiments -c Release --no-build --
+          memory-gate
+          --root work-memory-gate
+          --baseline docs/experiments/baselines/memory-gate-baseline.json
+          --commit ${{ github.sha }}

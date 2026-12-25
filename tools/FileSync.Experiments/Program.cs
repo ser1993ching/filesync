@@ -31,6 +31,8 @@ public static class Program
             "journal-cost" => await JournalCostCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "cli-profile" => await CliProfileCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "plan-alloc" => await PlanAllocCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-gate" => await Memory.MemoryGateCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-gate-worker" => await Memory.MemoryGateCommand.RunWorkerAsync(rest).ConfigureAwait(false),
             "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
             "lease-file" => await LeaseFileCommand.Run(rest, Console.Out).ConfigureAwait(false),
