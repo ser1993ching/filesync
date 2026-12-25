@@ -1469,20 +1469,13 @@ public sealed class Scanner
             ScanEntry entry,
             CancellationToken ct)
         {
-            FileMetadata? before;
-            try
-            {
-                before = await endpoint.GetMetadataAsync(entry.Path, ct).ConfigureAwait(false);
-            }
-            catch (EndpointException)
-            {
-                return entry;
-            }
-
-            if (before is null)
-            {
-                return entry;
-            }
+            // 「哈希前」的长度与修改时间直接用枚举时拿到的值：
+            // 枚举与元数据查询走的是同一套系统调用（File.GetLastWriteTimeUtc / FileInfo.Length），
+            // 数值口径一致。差别只在时点：枚举更早，因此这里的比较比原来更保守 ——
+            // 枚举之后、哈希之前被改过的文件同样会被判定为「不稳定」并丢弃摘要。
+            // 保守方向是安全的：摘要作废只会让这一轮多同步一次，不会拿不稳定的摘要参与内容等价判断。
+            var beforeLength = entry.Length;
+            var beforeWriteTimeUtc = entry.LastWriteTimeUtc;
 
             string digest;
             try
@@ -1498,7 +1491,7 @@ public sealed class Scanner
             FileMetadata? after;
             try
             {
-                after = await endpoint.GetMetadataAsync(entry.Path, ct).ConfigureAwait(false);
+                after = await endpoint.GetMetadataWithoutIdentityAsync(entry.Path, ct).ConfigureAwait(false);
             }
             catch (EndpointException)
             {
@@ -1506,8 +1499,8 @@ public sealed class Scanner
             }
 
             if (after is null
-                || after.Length != before.Length
-                || after.LastWriteTimeUtc != before.LastWriteTimeUtc)
+                || after.Length != beforeLength
+                || after.LastWriteTimeUtc != beforeWriteTimeUtc)
             {
                 // 文件在哈希过程中变化：本次摘要不可信，留空。
                 return entry;

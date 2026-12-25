@@ -307,7 +307,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
                 ct.ThrowIfCancellationRequested();
 
-                var entry = await DescribeAsync(fileEnumerator.Current, ct).ConfigureAwait(false);
+                var entry = await DescribeAsync(fileEnumerator.Current, directory, ct).ConfigureAwait(false);
                 if (entry is not null)
                 {
                     yield return entry;
@@ -336,7 +336,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
                 ct.ThrowIfCancellationRequested();
 
-                var entry = await DescribeAsync(directoryEnumerator.Current, ct).ConfigureAwait(false);
+                var entry = await DescribeAsync(directoryEnumerator.Current, directory, ct).ConfigureAwait(false);
                 if (entry is not null)
                 {
                     yield return entry;
@@ -363,8 +363,10 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
 
     /// <summary>
     /// 取一个条目的元数据。文件在枚举后消失属于正常竞态，返回 null 而不是报错。
+    ///
+    /// <paramref name="parent"/>：正在枚举的目录，用它拼条目的相对路径。
     /// </summary>
-    private async Task<DirectoryEntry?> DescribeAsync(string absolute, CancellationToken ct)
+    private async Task<DirectoryEntry?> DescribeAsync(string absolute, RelativePath parent, CancellationToken ct)
     {
         FileAttributes attributes;
         long length = 0;
@@ -389,7 +391,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
 
         var isDirectory = (attributes & FileAttributes.Directory) != 0;
-        var relative = ToRelative(absolute);
+        var relative = CombineRelative(parent, absolute);
         var fileId = _resolveFileIds && !isDirectory
             ? TryGetFileId(absolute)
             : null;
@@ -408,33 +410,63 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         };
     }
 
-    /// <summary>把系统绝对路径还原成端点内相对路径。</summary>
-    private RelativePath ToRelative(string absolute)
+    /// <summary>
+    /// 拼出条目的相对路径：父相对路径 + 条目名。
+    ///
+    /// 旧实现是「绝对路径 → 去掉根 → Trim → 反斜杠换斜杠 → 解析」，
+    /// 每条目要额外分配三四个中间字符串（实测 761 B/条目，是枚举阶段最大单项）。
+    /// 枚举器返回的路径必然是「父绝对路径 + 分隔符 + 条目名」，
+    /// 所以取末段名字与父相对路径拼一次即可，语义完全一致。
+    /// </summary>
+    private static RelativePath CombineRelative(RelativePath parent, string absolute)
     {
-        if (absolute.StartsWith(_root, StringComparison.OrdinalIgnoreCase))
+        var name = Path.GetFileName(absolute);
+        if (name.Length == 0)
         {
-            var rest = absolute[_root.Length..].Trim(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return rest.Length == 0 ? RelativePath.Root : RelativePath.Parse(rest.Replace(Path.DirectorySeparatorChar, RelativePath.Separator));
+            // 枚举器不会返回目录自身；真到了这里说明路径形态异常，按根处理而不是硬拼。
+            return RelativePath.Root;
         }
 
-        return RelativePath.Parse(Path.GetFileName(absolute));
+        return parent.Combine(name);
     }
 
     // ---------------------------------------------------------------- 元数据
 
-    public async ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct)
+    public ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct)
+        => GetMetadataCoreAsync(path, includeFileId: true, ct);
+
+    /// <inheritdoc />
+    public ValueTask<FileMetadata?> GetMetadataWithoutIdentityAsync(RelativePath path, CancellationToken ct)
+        => GetMetadataCoreAsync(path, includeFileId: false, ct);
+
+    private async ValueTask<FileMetadata?> GetMetadataCoreAsync(RelativePath path, bool includeFileId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         var absolute = Resolve(path);
         FileAttributes attributes;
         long length;
+        DateTime lastWriteTimeUtc;
 
         try
         {
             // FileInfo.Exists 对目录恒为 false，目录必须用属性判断。
             attributes = File.GetAttributes(absolute);
-            length = (attributes & FileAttributes.Directory) == 0 ? new FileInfo(absolute).Length : 0;
+
+            // 长度与修改时间一次拿全：原来的
+            // File.GetAttributes + new FileInfo().Length + File.GetLastWriteTimeUtc 是三次系统调用，
+            // 扫描摘要路径每文件要查两次元数据，这里省掉的是实打实的系统调用次数。
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                var info = new FileInfo(absolute);
+                length = info.Length;
+                lastWriteTimeUtc = info.LastWriteTimeUtc;
+            }
+            else
+            {
+                length = 0;
+                lastWriteTimeUtc = new DirectoryInfo(absolute).LastWriteTimeUtc;
+            }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -448,7 +480,10 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
         }
 
         var isDirectory = (attributes & FileAttributes.Directory) != 0;
-        var fileId = TryGetFileId(absolute);
+
+        // 取身份是一次额外的句柄打开（还要拼一个 "卷序列号:文件索引" 字符串）。
+        // 调用方明确说「不要身份」时不取；是否**能**取仍由端点自己的规矩把关。
+        var fileId = includeFileId ? TryGetFileId(absolute) : null;
 
         await Task.CompletedTask;
 
@@ -457,7 +492,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
             Path = path,
             Kind = isDirectory ? EntryKind.Directory : EntryKind.File,
             Length = length,
-            LastWriteTimeUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(absolute), TimeSpan.Zero),
+            LastWriteTimeUtc = new DateTimeOffset(lastWriteTimeUtc, TimeSpan.Zero),
             Attributes = attributes,
             FileId = fileId,
         };

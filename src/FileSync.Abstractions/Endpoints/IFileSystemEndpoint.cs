@@ -22,6 +22,18 @@ public interface IFileSystemEndpoint
 
     ValueTask<FileMetadata?> GetMetadataAsync(RelativePath path, CancellationToken ct);
 
+    /// <summary>
+    /// 取元数据，但**不取文件身份**（FileId）。
+    ///
+    /// 取身份是一次额外的句柄打开，还要拼一个身份字符串（实测约 552 B/次）。
+    /// 只需要长度与修改时间的调用方（例如扫描摘要前后的稳定性复核）
+    /// 用这个入口，省掉那一次句柄打开。
+    ///
+    /// 默认实现退回到 <see cref="GetMetadataAsync"/>：对不支持的端点行为不变，只是没省到开销。
+    /// </summary>
+    ValueTask<FileMetadata?> GetMetadataWithoutIdentityAsync(RelativePath path, CancellationToken ct)
+        => GetMetadataAsync(path, ct);
+
     /// <summary>幂等创建目录；已存在目录视为成功，文件同路径必须报类型冲突。</summary>
     ValueTask CreateDirectoryAsync(RelativePath path, CancellationToken ct);
 
