@@ -43,6 +43,9 @@ public sealed class JournalReader
 {
     private const int ReadBufferSize = 64 * 1024;
 
+    /// <summary>body 缓冲初始租用大小（按需增长到单条记录的实际长度）。</summary>
+    private const int BodyBufferInitialSize = 64 * 1024;
+
     /// <summary>尾部探测窗口：必须装得下最大的一条记录（头 + TaskId + payload）。</summary>
     private const int TailProbeWindowSize =
         JournalFormat.HeaderSize + JournalFormat.MaxTaskIdLength + JournalFormat.MaxPayloadLength;
@@ -69,10 +72,30 @@ public sealed class JournalReader
     /// <summary>
     /// 从指定序号之后重放记录。遇到尾部半写会停止并记录诊断；遇到中间损坏会停止并要求只读诊断。
     /// </summary>
+    public IAsyncEnumerable<StateRecord> ReplayAsync(
+        long fromSequenceExclusive,
+        CancellationToken ct) =>
+        ReplayAsync(fromSequenceExclusive, JournalReplayPolicy.All, ct);
+
+    /// <summary>
+    /// 按策略从指定序号之后重放记录。
+    ///
+    /// ### 内存口径（2026-12-25 优化）
+    ///
+    /// - body 缓冲从 <see cref="ArrayPool{T}.Shared"/> 借用并复用：旧实现每条记录
+    ///   <c>new byte[bodyLength]</c>，1.2 万条记录就是 1.2 万次大块分配；
+    /// - 载荷按 <see cref="JournalReplayPolicy"/> 裁剪：只看记录类型的消费方
+    ///   不再为用不到的载荷付一次 <c>ToArray()</c> 拷贝。
+    ///
+    /// 两条都不改变读到的记录条数、顺序、序号连续性校验与 CRC 校验结果。
+    /// </summary>
     public async IAsyncEnumerable<StateRecord> ReplayAsync(
         long fromSequenceExclusive,
+        JournalReplayPolicy policy,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(policy);
+
         if (!File.Exists(_path))
         {
             Diagnosis = new JournalDiagnosis { Diagnostics = ["journal 文件不存在"] };
@@ -92,116 +115,139 @@ public sealed class JournalReader
         using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, ReadBufferSize, FileOptions.SequentialScan);
         var header = new byte[JournalFormat.HeaderSize];
 
-        while (true)
+        // body 缓冲：整本重放复用一块，按需增长（池化租用，最后归还）。
+        var bodyBuffer = ArrayPool<byte>.Shared.Rent(BodyBufferInitialSize);
+
+        try
         {
-            var recordStart = stream.Position;
-
-            var headerRead = await ReadAtLeastAsync(stream, header, JournalFormat.HeaderSize, ct).ConfigureAwait(false);
-            if (headerRead < JournalFormat.HeaderSize)
+            while (true)
             {
-                truncatedBytes = stream.Length - recordStart;
-                diagnostics.Add($"尾部存在不完整记录：起始偏移 {recordStart}，剩余 {truncatedBytes} 字节。");
-                break;
-            }
+                var recordStart = stream.Position;
 
-            if (JournalFormat.ReadMagic(header) != JournalFormat.Magic)
-            {
-                corruptAtOffset = recordStart;
-                corruptReason = "记录头 Magic 不匹配";
-                diagnostics.Add($"偏移 {recordStart} 处 Magic 不匹配，判定为中间损坏。");
-                break;
-            }
-
-            var version = JournalFormat.ReadFormatVersion(header);
-            if (version > JournalFormat.FormatVersion)
-            {
-                corruptAtOffset = recordStart;
-                corruptReason = $"未知的记录格式版本 {version}，拒绝写入与继续重放";
-                diagnostics.Add($"偏移 {recordStart} 处记录版本 {version} 高于当前支持的 {JournalFormat.FormatVersion}。");
-                break;
-            }
-
-            var payloadLength = JournalFormat.ReadPayloadLength(header);
-            var taskIdLength = JournalFormat.ReadTaskIdLength(header);
-            if (payloadLength < 0 || payloadLength > JournalFormat.MaxPayloadLength
-                || taskIdLength < 0 || taskIdLength > JournalFormat.MaxTaskIdLength)
-            {
-                corruptAtOffset = recordStart;
-                corruptReason = "记录长度字段越界";
-                diagnostics.Add($"偏移 {recordStart} 处长度字段越界（payload={payloadLength}, taskId={taskIdLength}）。");
-                break;
-            }
-
-            var checksumAlgorithm = JournalFormat.ReadChecksumAlgorithm(header);
-            if (checksumAlgorithm != JournalFormat.ChecksumAlgorithmCrc32Iso)
-            {
-                corruptAtOffset = recordStart;
-                corruptReason = $"未知的校验和算法标识 {checksumAlgorithm}";
-                diagnostics.Add($"偏移 {recordStart} 处校验和算法标识 {checksumAlgorithm} 不受支持，拒绝继续重放。");
-                break;
-            }
-
-            var bodyLength = payloadLength + taskIdLength;
-            var body = new byte[bodyLength];
-            var bodyRead = bodyLength == 0 ? 0 : await ReadAtLeastAsync(stream, body, bodyLength, ct).ConfigureAwait(false);
-            if (bodyRead < bodyLength)
-            {
-                truncatedBytes = stream.Length - recordStart;
-                diagnostics.Add($"尾部存在不完整记录：起始偏移 {recordStart}，剩余 {truncatedBytes} 字节。");
-                break;
-            }
-
-            var crc = _crc;
-            crc.Reset();
-            crc.Append(header.AsSpan(0, JournalFormat.OffsetChecksum));
-            crc.Append(body);
-            var actualChecksum = crc.GetCurrentHashAsUInt32();
-            var expectedChecksum = JournalFormat.ReadChecksum(header);
-            if (actualChecksum != expectedChecksum)
-            {
-                // 长度完整但校验失败：若这是文件最后一条记录，按尾部半写处理（可安全截断）；
-                // 否则是中间损坏，必须进入只读诊断。
-                var recordEnd = recordStart + JournalFormat.HeaderSize + bodyLength;
-                if (recordEnd >= stream.Length)
+                var headerRead = await ReadAtLeastAsync(stream, header, JournalFormat.HeaderSize, ct).ConfigureAwait(false);
+                if (headerRead < JournalFormat.HeaderSize)
                 {
                     truncatedBytes = stream.Length - recordStart;
-                    diagnostics.Add($"尾部记录校验失败（期望 0x{expectedChecksum:X8}，实际 0x{actualChecksum:X8}），按尾部半写截断处理。");
+                    diagnostics.Add($"尾部存在不完整记录：起始偏移 {recordStart}，剩余 {truncatedBytes} 字节。");
                     break;
                 }
 
-                corruptAtOffset = recordStart;
-                corruptReason = $"CRC 校验失败（期望 0x{expectedChecksum:X8}，实际 0x{actualChecksum:X8}）";
-                diagnostics.Add($"偏移 {recordStart} 处 CRC 校验失败，判定为中间损坏。");
-                break;
+                if (JournalFormat.ReadMagic(header) != JournalFormat.Magic)
+                {
+                    corruptAtOffset = recordStart;
+                    corruptReason = "记录头 Magic 不匹配";
+                    diagnostics.Add($"偏移 {recordStart} 处 Magic 不匹配，判定为中间损坏。");
+                    break;
+                }
+
+                var version = JournalFormat.ReadFormatVersion(header);
+                if (version > JournalFormat.FormatVersion)
+                {
+                    corruptAtOffset = recordStart;
+                    corruptReason = $"未知的记录格式版本 {version}，拒绝写入与继续重放";
+                    diagnostics.Add($"偏移 {recordStart} 处记录版本 {version} 高于当前支持的 {JournalFormat.FormatVersion}。");
+                    break;
+                }
+
+                var payloadLength = JournalFormat.ReadPayloadLength(header);
+                var taskIdLength = JournalFormat.ReadTaskIdLength(header);
+                if (payloadLength < 0 || payloadLength > JournalFormat.MaxPayloadLength
+                    || taskIdLength < 0 || taskIdLength > JournalFormat.MaxTaskIdLength)
+                {
+                    corruptAtOffset = recordStart;
+                    corruptReason = "记录长度字段越界";
+                    diagnostics.Add($"偏移 {recordStart} 处长度字段越界（payload={payloadLength}, taskId={taskIdLength}）。");
+                    break;
+                }
+
+                var checksumAlgorithm = JournalFormat.ReadChecksumAlgorithm(header);
+                if (checksumAlgorithm != JournalFormat.ChecksumAlgorithmCrc32Iso)
+                {
+                    corruptAtOffset = recordStart;
+                    corruptReason = $"未知的校验和算法标识 {checksumAlgorithm}";
+                    diagnostics.Add($"偏移 {recordStart} 处校验和算法标识 {checksumAlgorithm} 不受支持，拒绝继续重放。");
+                    break;
+                }
+
+                var bodyLength = payloadLength + taskIdLength;
+                if (bodyLength > bodyBuffer.Length)
+                {
+                    ArrayPool<byte>.Shared.Return(bodyBuffer);
+                    bodyBuffer = ArrayPool<byte>.Shared.Rent(bodyLength);
+                }
+
+                var bodyRead = bodyLength == 0 ? 0 : await ReadAtLeastAsync(stream, bodyBuffer, bodyLength, ct).ConfigureAwait(false);
+                if (bodyRead < bodyLength)
+                {
+                    truncatedBytes = stream.Length - recordStart;
+                    diagnostics.Add($"尾部存在不完整记录：起始偏移 {recordStart}，剩余 {truncatedBytes} 字节。");
+                    break;
+                }
+
+                var crc = _crc;
+                crc.Reset();
+                crc.Append(header.AsSpan(0, JournalFormat.OffsetChecksum));
+                crc.Append(bodyBuffer.AsSpan(0, bodyLength));
+                var actualChecksum = crc.GetCurrentHashAsUInt32();
+                var expectedChecksum = JournalFormat.ReadChecksum(header);
+                if (actualChecksum != expectedChecksum)
+                {
+                    // 长度完整但校验失败：若这是文件最后一条记录，按尾部半写处理（可安全截断）；
+                    // 否则是中间损坏，必须进入只读诊断。
+                    var recordEnd = recordStart + JournalFormat.HeaderSize + bodyLength;
+                    if (recordEnd >= stream.Length)
+                    {
+                        truncatedBytes = stream.Length - recordStart;
+                        diagnostics.Add($"尾部记录校验失败（期望 0x{expectedChecksum:X8}，实际 0x{actualChecksum:X8}），按尾部半写截断处理。");
+                        break;
+                    }
+
+                    corruptAtOffset = recordStart;
+                    corruptReason = $"CRC 校验失败（期望 0x{expectedChecksum:X8}，实际 0x{actualChecksum:X8}）";
+                    diagnostics.Add($"偏移 {recordStart} 处 CRC 校验失败，判定为中间损坏。");
+                    break;
+                }
+
+                var sequence = JournalFormat.ReadSequence(header);
+                if (expectedSequence != 0 && sequence != expectedSequence)
+                {
+                    corruptAtOffset = recordStart;
+                    corruptReason = $"序号不连续（期望 {expectedSequence}，实际 {sequence}）";
+                    diagnostics.Add($"偏移 {recordStart} 处序号不连续，判定为中间损坏。");
+                    break;
+                }
+
+                expectedSequence = sequence + 1;
+                lastCompleteOffset = recordStart + JournalFormat.HeaderSize + bodyLength;
+                lastCompleteSequence = sequence;
+
+                if (sequence <= fromSequenceExclusive)
+                {
+                    continue;
+                }
+
+                var recordType = (StateRecordType)JournalFormat.ReadRecordType(header);
+                var materializePayload = policy.MaterializePayload
+                    && (policy.PayloadTypeFilter is null || policy.PayloadTypeFilter(recordType));
+
+                yield return new StateRecord
+                {
+                    Sequence = sequence,
+                    Type = recordType,
+                    TaskId = policy.MaterializeTaskId
+                        ? Encoding.UTF8.GetString(bodyBuffer.AsSpan(0, taskIdLength))
+                        : string.Empty,
+                    Payload = materializePayload
+                        ? bodyBuffer.AsSpan(taskIdLength, payloadLength).ToArray()
+                        : ReadOnlyMemory<byte>.Empty,
+                    Checksum = expectedChecksum,
+                    WrittenAtUtc = DateTimeOffset.MinValue,
+                };
             }
-
-            var sequence = JournalFormat.ReadSequence(header);
-            if (expectedSequence != 0 && sequence != expectedSequence)
-            {
-                corruptAtOffset = recordStart;
-                corruptReason = $"序号不连续（期望 {expectedSequence}，实际 {sequence}）";
-                diagnostics.Add($"偏移 {recordStart} 处序号不连续，判定为中间损坏。");
-                break;
-            }
-
-            expectedSequence = sequence + 1;
-            lastCompleteOffset = recordStart + JournalFormat.HeaderSize + bodyLength;
-            lastCompleteSequence = sequence;
-
-            if (sequence <= fromSequenceExclusive)
-            {
-                continue;
-            }
-
-            yield return new StateRecord
-            {
-                Sequence = sequence,
-                Type = (StateRecordType)JournalFormat.ReadRecordType(header),
-                TaskId = Encoding.UTF8.GetString(body.AsSpan(0, taskIdLength)),
-                Payload = body.AsSpan(taskIdLength).ToArray(),
-                Checksum = expectedChecksum,
-                WrittenAtUtc = DateTimeOffset.MinValue,
-            };
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bodyBuffer);
         }
 
         Diagnosis = new JournalDiagnosis
@@ -384,7 +430,9 @@ public sealed class JournalReader
     /// </summary>
     public async Task<JournalDiagnosis> RecoverAsync(CancellationToken ct)
     {
-        await foreach (var _ in ReplayAsync(0, ct).ConfigureAwait(false))
+        // 尾部半写恢复只关心「记录读到哪儿了、校验过没过」，不关心载荷内容：
+        // 用只校验策略，避免为一次纯校验付整本载荷的物化成本。
+        await foreach (var _ in ReplayAsync(0, JournalReplayPolicy.ValidateOnly, ct).ConfigureAwait(false))
         {
         }
 

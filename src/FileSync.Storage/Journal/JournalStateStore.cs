@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FileSync.Abstractions;
 using FileSync.Abstractions.State;
 using FileSync.Storage.Snapshots;
 
@@ -147,6 +148,20 @@ public sealed class JournalStateStore : IStateStore, IDisposable
     {
         var reader = new JournalReader(JournalPath);
         await foreach (var record in reader.ReplayAsync(fromSequenceExclusive, ct).ConfigureAwait(false))
+        {
+            yield return record;
+        }
+    }
+
+    public async IAsyncEnumerable<StateRecord> ReplayAsync(
+        long fromSequenceExclusive,
+        JournalReplayPolicy policy,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+
+        var reader = new JournalReader(JournalPath);
+        await foreach (var record in reader.ReplayAsync(fromSequenceExclusive, policy, ct).ConfigureAwait(false))
         {
             yield return record;
         }

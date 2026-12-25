@@ -171,7 +171,7 @@ public static class JournalCostCommand
         }
 
         output.WriteLine();
-        output.WriteLine($"M2 消费记录数：{replayed:N0}（平均每条 {(journalBytes / Math.Max(1, replayed)) :N0} 字节）");
+        output.WriteLine($"M2 消费记录数：{replayed:N0}（平均每条 {(journalBytes / Math.Max(1, replayed)):N0} 字节）");
 
         output.WriteLine();
         output.WriteLine("## journal 记录类型分布");

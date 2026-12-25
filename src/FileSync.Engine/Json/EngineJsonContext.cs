@@ -16,6 +16,7 @@ namespace FileSync.Engine;
 [JsonSourceGenerationOptions(WriteIndented = false)]
 [JsonSerializable(typeof(RecoveryJournalPayload))]
 [JsonSerializable(typeof(RecoveryOperationPayload))]
+[JsonSerializable(typeof(RecoveryOperationIdPayload))]
 [JsonSerializable(typeof(AuditMarker.AuditPayload))]
 [JsonSerializable(typeof(CompensationMarker.MarkerPayload))]
 [JsonSerializable(typeof(TemporaryFileCleanupPayload))]

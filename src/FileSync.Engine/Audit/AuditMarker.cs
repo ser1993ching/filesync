@@ -28,7 +28,13 @@ public static class AuditMarker
 
         var state = AuditState.Never;
 
-        await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+        // 审计只关心两种记录的载荷（2026-12-25 内存优化）：
+        // 整本重放时不再为其它上万条记录物化载荷。
+        var policy = JournalReplayPolicy.PayloadTypes(
+            [StateRecordType.FullAuditPerformed, StateRecordType.AuditDeferred],
+            materializeTaskId: false);
+
+        await foreach (var record in journal.ReplayAsync(0, policy, ct).ConfigureAwait(false))
         {
             switch (record.Type)
             {

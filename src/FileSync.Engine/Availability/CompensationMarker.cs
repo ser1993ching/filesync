@@ -33,7 +33,8 @@ internal static class CompensationMarker
 
         var pending = false;
 
-        await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+        // 只看记录类型，不看载荷（2026-12-25 内存优化）：整本重放不必物化载荷。
+        await foreach (var record in journal.ReplayAsync(0, JournalReplayPolicy.ValidateOnly, ct).ConfigureAwait(false))
         {
             switch (record.Type)
             {

@@ -54,6 +54,27 @@ public sealed class RecoveryOperationPayload
 }
 
 /// <summary>
+/// 恢复索引的**轻量**载荷视图：只取 <see cref="OperationId"/>。
+///
+/// ### 为什么需要（2026-12-25 内存优化）
+///
+/// 恢复索引要重放整本 journal 才能找出未收敛的操作。旧实现对**每条**记录都做一次
+/// 完整 DTO 反序列化（12 个字段），实测 12,101 条记录 ≈ 11.6 MB 分配。
+/// 而绝大多数记录是「已终结的基线更新」—— 它们只需要知道「属于哪个操作」才能划块。
+///
+/// 现在先用只含 OperationId 的 DTO 划块，只有**未终结**的操作块才在结算时做完整解析。
+///
+/// ### 口径
+///
+/// 完整解析推迟到「未终结块」后，「载荷字段类型写错」这类**语义损坏**在已终结块上不再被发现。
+/// 字节级损坏仍由 journal 自身的 CRC32 校验发现（校验和覆盖 TaskId + 载荷全部字节）。
+/// </summary>
+public sealed class RecoveryOperationIdPayload
+{
+    public string? OperationId { get; init; }
+}
+
+/// <summary>
 /// journal 重放结果：未完成的操作清单。
 ///
 /// 内存边界：只保留**未完成**的操作。已完成的操作在遇到终态记录时立即丢弃，
@@ -88,6 +109,12 @@ public sealed class RecoveryJournalIndex
     ///
     /// 同一个操作的多条记录在 journal 里是连续的一段（状态提交者串行追加），
     /// 因此这里按「记录块」推进内存：块结束就结算一次，完结的操作立即丢弃。
+    ///
+    /// ### 内存口径（2026-12-25 优化）
+    ///
+    /// 划块只需要 OperationId，因此先用**轻量 DTO** 取它；
+    /// 完整 DTO 解析推迟到「块结算且未终结」时才做。
+    /// 已终结的块（绝大多数是基线更新）不再反序列化整份载荷。
     /// </summary>
     public static async Task<RecoveryJournalIndex> BuildAsync(
         IAsyncEnumerable<StateRecord> records,
@@ -97,13 +124,13 @@ public sealed class RecoveryJournalIndex
 
         var index = new RecoveryJournalIndex();
         PendingOperation? block = null;
+        var blockRecords = new List<StateRecord>();
 
         await foreach (var record in records.WithCancellation(ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
 
-            var payload = Parse(record.Payload);
-            var operationId = payload?.OperationId;
+            var operationId = TryReadOperationId(record.Payload);
 
             // 非操作记录（基线、任务元数据等）不参与恢复判定。
             if (string.IsNullOrEmpty(operationId))
@@ -119,11 +146,11 @@ public sealed class RecoveryJournalIndex
 
             if (block is null || !string.Equals(block.OperationId, operationId, StringComparison.Ordinal))
             {
-                index.CloseBlock(block);
+                index.CloseBlock(block, blockRecords);
+                blockRecords.Clear();
                 block = index.BlockFor(operationId!, record.TaskId);
             }
 
-            Apply(block, payload!);
             block.Records.Add(record.Type);
             block.LastRecordType = record.Type;
 
@@ -131,9 +158,11 @@ public sealed class RecoveryJournalIndex
             {
                 block.Resolved = true;
             }
+
+            blockRecords.Add(record);
         }
 
-        index.CloseBlock(block);
+        index.CloseBlock(block, blockRecords);
         return index;
     }
 
@@ -188,10 +217,55 @@ public sealed class RecoveryJournalIndex
     /// <summary>
     /// 结算一个记录块：未终结的操作登记为待恢复。
     /// 已登记过的操作不重复登记（同一操作跨块出现时合并状态）。
+    ///
+    /// ### 载荷解析时机（2026-12-25 优化）
+    ///
+    /// 只有需要恢复事实的块才做完整载荷解析：
+    ///
+    /// - 已终结且从未登记为待恢复 → 这段记录不提供任何待恢复事实，直接丢弃；
+    /// - 其余情况 → 逐条完整解析并合并（保持与旧行为一致的事实口径）。
+    ///
+    /// ### 整块都读不出来时不登记（口径与旧实现一致）
+    ///
+    /// 旧实现逐条解析：载荷读不出来的记录**直接跳过**，连操作编号都取不到，
+    /// 于是它既不归属、也不提供事实；整块都读不出来时这个操作压根不会进待恢复清单。
+    /// 现在划块用轻量 DTO，载荷「轻量可读、完整不可读」（比如某个字段类型写错）
+    /// 仍能拿到操作编号，于是它会落进块里 —— 这里补一条口径：
+    /// **整块没有一条记录能完整解析 → 同样不登记**，与旧实现一致。
     /// </summary>
-    private void CloseBlock(PendingOperation? block)
+    private void CloseBlock(PendingOperation? block, List<StateRecord> records)
     {
-        if (block is null || block.Resolved)
+        if (block is null)
+        {
+            return;
+        }
+
+        if (!block.Resolved || _pendingById.ContainsKey(block.OperationId))
+        {
+            var parsedAny = false;
+
+            foreach (var record in records)
+            {
+                var payload = Parse(record.Payload);
+                if (payload is null)
+                {
+                    // 载荷损坏：这条记录不提供证据（与旧行为一致：不可归属 → 证据不足）。
+                    UnreadableOperationRecords++;
+                    continue;
+                }
+
+                parsedAny = true;
+                Apply(block, payload);
+            }
+
+            if (!parsedAny)
+            {
+                // 整块都读不出来 → 无法归属到具体操作 → 不登记为待恢复（与旧实现一致）。
+                return;
+            }
+        }
+
+        if (block.Resolved)
         {
             return;
         }
@@ -289,6 +363,31 @@ public sealed class RecoveryJournalIndex
         if (!string.IsNullOrEmpty(payload.Side))
         {
             operation.Side = payload.Side!;
+        }
+    }
+
+    /// <summary>
+    /// 轻量取 OperationId：载荷损坏或不是操作载荷时返回 null。
+    ///
+    /// 只反序列化一个字段，避开 12 字段 DTO 的完整解析成本。
+    /// </summary>
+    private static string? TryReadOperationId(ReadOnlyMemory<byte> payload)
+    {
+        if (payload.Length == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer
+                .Deserialize(payload.Span, EngineJsonContext.Default.RecoveryOperationIdPayload)
+                ?.OperationId;
+        }
+        catch (JsonException)
+        {
+            // 载荷损坏：这条记录不提供证据，交由判定阶段按「证据不足」处理。
+            return null;
         }
     }
 

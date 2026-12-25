@@ -198,6 +198,19 @@ public interface IStateStore
     /// <summary>从指定序号之后重放记录。</summary>
     IAsyncEnumerable<StateRecord> ReplayAsync(long fromSequenceExclusive, CancellationToken ct);
 
+    /// <summary>
+    /// 按策略从指定序号之后重放记录。
+    ///
+    /// 策略只裁剪「内存里物化多少载荷」，不改变记录条数、顺序与校验结果。
+    /// 默认实现忽略策略、按 <see cref="ReplayAsync(long, CancellationToken)"/> 全量返回：
+    /// 不支持裁剪的状态存储（内存态实现）无需改代码。
+    /// </summary>
+    IAsyncEnumerable<StateRecord> ReplayAsync(
+        long fromSequenceExclusive,
+        JournalReplayPolicy policy,
+        CancellationToken ct) =>
+        ReplayAsync(fromSequenceExclusive, ct);
+
     ValueTask<StateSnapshotInfo> WriteSnapshotAsync(IAsyncEnumerable<StateRecord> records, CancellationToken ct);
 
     ValueTask<StateSnapshotInfo?> GetCurrentSnapshotAsync(CancellationToken ct);

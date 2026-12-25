@@ -1,3 +1,4 @@
+using FileSync.Abstractions;
 using FileSync.Abstractions.Tasks;
 using System.Buffers;
 using System.Text.Json;
@@ -663,7 +664,19 @@ public sealed class Executor
         var prepared = new HashSet<string>(StringComparer.Ordinal);
         var completed = new HashSet<string>(StringComparer.Ordinal);
 
-        await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+        // 只需要这五种记录的载荷（2026-12-25 内存优化）：
+        // 整本重放时不再为其它上万条记录物化载荷。
+        var policy = JournalReplayPolicy.PayloadTypes(
+            [
+                StateRecordType.OperationPrepared,
+                StateRecordType.OperationRecycled,
+                StateRecordType.OperationRecyclePlaceholderCreated,
+                StateRecordType.OperationSourceRemoved,
+                StateRecordType.OperationCompleted,
+            ],
+            materializeTaskId: false);
+
+        await foreach (var record in journal.ReplayAsync(0, policy, ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
 
@@ -1336,6 +1349,8 @@ public sealed class Executor
     /// <summary>
     /// 复制 + 提交：写临时文件 → Flush → 校验 → 提交（实验八验证过的顺序）。
     /// </summary>
+
+
     private async Task<ExecutionItemResult> CopyAndCommitAsync(
         SyncPlanItem item,
         SyncTask task,
@@ -1358,8 +1373,10 @@ public sealed class Executor
             return Failed(item, ex.Kind, $"创建临时文件失败：{ex.Message}");
         }
 
+
         await AppendAsync(journal, StateRecordType.OperationTempCreated, task.TaskId, item, targetPath, side, temporary.Path, ct)
             .ConfigureAwait(false);
+
 
         long copied;
         try
@@ -1445,6 +1462,7 @@ public sealed class Executor
             ExpectedLength = copied,
             ExpectedFullHash = digest,
         }, ct).ConfigureAwait(false);
+
 
         if (!commitResult.Succeeded)
         {

@@ -231,7 +231,12 @@ public sealed class TaskCenterService
         {
             using var journal = new JournalStateStore(journalPath);
 
-            await foreach (var record in journal.ReplayAsync(0, ct).ConfigureAwait(false))
+            // 只关心「已完成」一种记录的载荷（2026-12-25 内存优化）。
+            var policy = JournalReplayPolicy.PayloadTypes(
+                [StateRecordType.OperationCompleted],
+                materializeTaskId: false);
+
+            await foreach (var record in journal.ReplayAsync(0, policy, ct).ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
 
