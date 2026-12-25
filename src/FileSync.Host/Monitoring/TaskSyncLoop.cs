@@ -125,7 +125,7 @@ public sealed class TaskSyncLoop : IAsyncDisposable
     public async Task<MonitorLoopReport?> RunAsync(CancellationToken ct)
     {
         // 1. 启动序列（恢复 → 清理）。**恢复没收敛就不许开监视** —— 硬约束。
-        var startup = await new StartupSequence()
+        var startup = await new StartupSequence(cleanupMarkerPath: _workspace.Layout.TempCleanupMarkerPath)
             .RunAsync(_task, _workspace.Journal, _workspace.BaseStore, ct)
             .ConfigureAwait(false);
 

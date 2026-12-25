@@ -39,6 +39,15 @@ public sealed record StateLayout
     /// </summary>
     public string MonitorStatePath => Path.Combine(MonitorDirectory, "dirty.json");
 
+    /// <summary>
+    /// 临时文件清理「已完成」标记（跨轮证据，L0 收尾 §156）。
+    ///
+    /// 独立于 journal：它表达的是「上一轮清理跑完了」这一位事实。
+    /// 启动序列据此在「journal 无未收敛操作 + 恢复没动手 + 标记在」时**跳过全树清理**
+    /// —— 否则每一轮都要把两侧整棵树再走一遍找临时文件（实测 46 MB/轮的分配来源）。
+    /// </summary>
+    public string TempCleanupMarkerPath => Path.Combine(MonitorDirectory, "temp-cleanup.done");
+
     /// <summary>扫描外部排序的临时段目录（用完即清）。</summary>
     public string ScanSpillDirectory => Path.Combine(DataRoot, "scans", "spill");
 

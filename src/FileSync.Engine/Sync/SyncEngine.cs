@@ -123,6 +123,14 @@ public sealed record SyncEngineOptions
     public string? MonitorStatePath { get; init; }
 
     /// <summary>
+    /// 临时文件清理「已完成」标记路径（L0 收尾 §156）。
+    ///
+    /// 非空时启动序列在「journal 无未收敛操作 + 恢复没动手 + 标记在」时跳过全树清理；
+    /// null = 旧行为（每轮都全树走）。语义与跳错方向的论证见 <see cref="Cleanup.StartupSequence"/>。
+    /// </summary>
+    public string? TempCleanupMarkerPath { get; init; }
+
+    /// <summary>
     /// 任务租约接入（T2.4 第二刀）。
     ///
     /// null = **不接管**（默认）：单客户端行为与以前完全一模一样。
@@ -911,7 +919,7 @@ public sealed class SyncEngine
         StartupSequenceReport? startup = null;
         if (_options.RunStartupSequence)
         {
-            startup = await new StartupSequence()
+            startup = await new StartupSequence(cleanupMarkerPath: _options.TempCleanupMarkerPath)
                 .RunAsync(task, journal, baseStore, ct)
                 .ConfigureAwait(false);
 

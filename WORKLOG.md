@@ -12,6 +12,13 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§156/§157 内存方案 v3 收尾 · 增量 4/5：startup 稳态跳过 + L7 CI 门禁）**：改了产品代码与工具。
+  Build 12 项目 0 错误 0 警告；Test 全量 **1979 通过 / 0 失败**；format 干净。
+  ★ §156：TemporaryFileCleaner 稳态跳过（pending==0 + 恢复没动手 + 完成标记在；论证与方向安全分析见该节）
+  —— 实测稳态轮 7.9 → 6.0 s（−24%）、WS 88 → 81.8 MB、Private 56.3 → 50.5 MB。
+  ★ §157：L7 落地 = `memory-gate` 实验命令（G1 分配斜率 **口径修订**：WS 斜率在小规模退化，改用分配斜率）+
+  G4 journal 增长 + 基线入库 + `memory-gate.yml` workflow；G3 = `run-ui-close-gate.ps1`（真机 PASS，不进 CI）。
+
 - **最新一轮本地门禁（2026-12-25，§155 内存方案 v3 收尾 · 增量 3：P6 CLI 开关 + L3 线程/缓冲）**：改了产品代码。
   Build 12 项目 0 错误 0 警告；Test 全量 **1974 通过 / 0 失败**；format 干净。
   ★ P6：`task add --journal-compact-mb`（0 = 关闭，默认 8 MB）全链路 + IPC 往返 + status 可见（+8 测试）。
@@ -7197,3 +7204,58 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
 - **门禁**：build 12 项目 0 错 0 警；test 全量 **1974 通过 / 0 失败**（P6 +8，FSW +1）；format 干净。
 - **明确没做**：Ui.exe 的入口没有套池上限（它的池用量与 WS 本来就低，本轮不动）；
   L3③ 句柄基线表与「≤ 12」复核留给 L5 场景。
+
+### 156. 2026-12-25：内存方案 v3 收尾 · 增量 4——startup:sequence 攻击：稳态跳过全树临时文件清理
+
+- **背景**（§151.3/§152）：稳态轮分配分布 = scan:both 148 MB（66%）/ **startup:sequence 46 MB（20%）** /
+  decision:plan 26 MB（12%）。启动序列 = 启动恢复（journal 重放，L2 已优化过）+ **TemporaryFileCleaner
+  全树找临时文件** —— 后者等于每轮把两侧整棵树再走一遍，是 46 MB 的主体。
+- **关键论证（改语义的依据，先论证再动手）**：临时文件只会由执行器创建（`CreateNewTemporaryAsync`），
+  而失败路径与提交路径都会消费掉临时文件（提交 = `CommitAsync` 把临时文件**改名**进正式位；
+  失败 = 先删临时文件再记 `OperationFailed`，`Executor.cs:1440-1476`）——
+  所以「磁盘上有孤儿临时文件」⟹「journal 里有未收敛操作，或恢复阶段刚处理过」。
+  journal 每条记录 `FlushAsync`（进程崩溃下 OS 页缓存保留，TempCreated 记录不会丢），
+  该蕴含关系在进程崩溃语义下成立（掉电语义是 X3 的独立实验，不在本次承诺内）。
+- **做法**：三个条件**同时成立**才跳过全树清理：① `PendingOperationCount == 0`；
+  ② `ResolvedCount == 0`（恢复这次没动手——恢复的提交/回滚可能留下要清理器接手的现场）；
+  ③ 清理完成标记在（`StateLayout.TempCleanupMarkerPath` = `<数据根>/monitor/temp-cleanup.done`）。
+  标记只在一次**完整跑完**的清理后写入（`Truncated` 或有目录读不到都不写）——崩在清理半路不会留假标记。
+  跳错的后果**方向安全**：漏删一个孤儿临时文件（下次任一条件变化就会被清），绝不会删掉在用的临时文件。
+  标记拿不到路径（`SyncEngineOptions.TempCleanupMarkerPath == null`）时保持旧行为。
+- **接线**：`StateLayout.TempCleanupMarkerPath` → `SyncEngineOptions.TempCleanupMarkerPath`
+  （照 `MonitorStatePath` 的模式）→ `SyncEngine` / `TaskSyncLoop` 两处 `StartupSequence` 调用传入；
+  `StartupSequenceReport` 新增 `CleanupSkippedBecauseClean`（只加不改）。
+- **实测**（`work-l3/host` 任务，12,241 条目/侧，`cli-profile` 3 轮）：
+  第 1 轮 88.3 MB / 7.8 s（首次写标记）→ **第 2/3 轮 6.0 s（−24%）**、
+  WS 87.3 / **81.8 MB**、Private 55.9 / **50.5 MB**（稳态跳过后 GC 提交堆随轮次回落）。
+- **测试**：`TemporaryFileCleanupTests` 新增 4 项——三条件跳过（树上真有孤儿也不走）/
+  首轮写标记+次轮跳过 / journal 有未收敛操作标记在也必走（孤儿被清、标记重写）/
+  截断不写标记。25/25 全绿。
+- **门禁**：build 12 项目 0 错 0 警；test 全量 1978 通过（1 个失败为既有负载偶发项，复跑全绿 1979/0）；format 干净。
+
+### 157. 2026-12-25：内存方案 v3 收尾 · 增量 5——L7 CI 内存门禁（G1/G2/G4 + G3 探针）
+
+- **`memory-gate` 实验命令**（`tools/FileSync.Experiments/Memory/MemoryGateCommand.cs`）：
+  每个规模一个独立 worker 进程跑稳态轮，采样峰值 WS（20 ms）与 `GC.GetTotalAllocatedBytes` 增量。
+  - **G1**：跨规模**稳态轮累计分配斜率**（MB/千条目），相对基线回退 > 20% 失败。
+    ★ **口径修订（相对 §151.7，如实记录）**：原文是「ΔWS/千条目」，但 CI 可承受的规模
+    （2k/6k）下峰值 WS 被运行时固定基线淹没——实测 2000 与 6000 条目峰值 WS 同为 ~65-70 MB，
+    WS 斜率退化为噪声（甚至为负，负基线会让判据永真/永假）；分配才随条目线性且与机器无关。
+    斜率的「跨规模相减消固定开销」思想不变，只是把被减的对象从 WS 换成它真正随规模变化的量。
+  - **G2**：最大规模稳态轮每条目累计分配（B/条目），相对基线回退 > 20% 失败（GC 口径，与机器无关）。
+  - **G4**：最小规模连续 24 轮稳态，journal 体积相对第 2 轮的增长 > 10% 失败（绝对判据；
+    L1 已把自动收敛阈值定在 8 MB，稳态 journal 不应单调涨）。实测 24 轮 ~2%。
+  - **G3**：不进 CI（共享 runner 的交互桌面不可靠，误报比漏报更糟）——
+    独立探针 `tools/ui-check/run-ui-close-gate.ps1`：起真实 `FileSync.Ui.exe` → 等窗口 →
+    `WM_CLOSE` → 5 秒内存活 FileSync* 进程数 > 0 即失败。真机 PASS。
+- **基线入库**：`docs/experiments/baselines/memory-gate-baseline.json`
+  （G1 = 9.54 MB/千条目、G2 = 11.5 KB/条目、G4 = 2.1%；commit `4db731b`）。
+  **改基线必须在提交说明里显式写明原因**（不许悄悄改口径）。复跑比对模式通过（G1 10.08 vs 9.54，20% 内）。
+- **CI**：新增 `.github/workflows/memory-gate.yml`（独立 workflow，不动 `ci.yml`）：
+  checkout → `setup-dotnet`（global.json）→ Release build → `memory-gate` 比对。
+  **首次 CI 运行前由监督者验证一次**：共享 runner 的时间/噪声与本地不同，
+  若 G1/G2 在 CI 首跑即红，先用 `--update-baseline` 在 CI 上重采一次基线（并在 PR 里说明），
+  不要为了让门禁变绿而改判据。
+- **门禁**：build 12 项目 0 错 0 警；test 全量 **1979 通过 / 0 失败**；format 干净。
+- **明确没做**：G1/G2/G4 的数据集规模刻意选小（2k/6k，CI 总时长 < 2 分钟）；
+  大规模的斜率/10 万外推仍按 §152 记录待重算；G3 在 CI 上不跑（理由如上）。

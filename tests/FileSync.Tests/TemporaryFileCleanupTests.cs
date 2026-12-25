@@ -349,6 +349,109 @@ public sealed class TemporaryFileCleanupTests : IDisposable
         Assert.Empty(report.Cleanup.Actions);
     }
 
+    // ---------------------------------------------------------------- 稳态跳过（§156）
+
+    [Fact]
+    public async Task 稳态跳过_三条件同时成立_不走全树()
+    {
+        var endpoint = NewEndpoint();
+        var orphan = AddTemporaryFile(endpoint, "dir", OperationId);
+
+        var journal = new InMemoryStateStore();
+        var marker = Path.Combine(_stateRoot, "temp-cleanup.done");
+        Directory.CreateDirectory(_stateRoot);
+        await File.WriteAllTextAsync(marker, string.Empty);
+
+        var report = await new StartupSequence(cleanupMarkerPath: marker).RunAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, new BaseStore(Path.Combine(_stateRoot, "base.idx")), CancellationToken.None);
+
+        // 跳过：即使树上真有一个孤儿临时文件也不走（跳错方向安全：下次条件变化就清）。
+        Assert.False(report.CleanupExecuted);
+        Assert.True(report.CleanupSkippedBecauseClean);
+        Assert.True(endpoint.FileExists(orphan));
+    }
+
+    [Fact]
+    public async Task 标记不存在_照旧全树走_跑完写标记()
+    {
+        var endpoint = NewEndpoint();
+        var journal = new InMemoryStateStore();
+        var marker = Path.Combine(_stateRoot, "temp-cleanup.done");
+        Directory.CreateDirectory(_stateRoot);
+
+        var first = await new StartupSequence(cleanupMarkerPath: marker).RunAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, new BaseStore(Path.Combine(_stateRoot, "base.idx")), CancellationToken.None);
+
+        Assert.True(first.CleanupExecuted);
+        Assert.False(first.CleanupSkippedBecauseClean);
+        Assert.True(File.Exists(marker));
+
+        // 第二轮：标记在 + journal 干净 → 跳过。
+        var second = await new StartupSequence(cleanupMarkerPath: marker).RunAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, new BaseStore(Path.Combine(_stateRoot, "base.idx")), CancellationToken.None);
+
+        Assert.False(second.CleanupExecuted);
+        Assert.True(second.CleanupSkippedBecauseClean);
+    }
+
+    [Fact]
+    public async Task journal有未收敛操作_标记在也必走全树()
+    {
+        var endpoint = NewEndpoint();
+        var orphan = AddTemporaryFile(endpoint, "dir", "op-done-1");
+
+        var journal = new InMemoryStateStore();
+        await AppendAsync(journal, StateRecordType.OperationPrepared, "op-done-1");
+        await AppendAsync(journal, StateRecordType.OperationCompleted, "op-done-1");
+
+        // 恢复阶段这次动了手（有未收敛操作被收敛）→ ResolvedCount > 0 → 必走。
+        await AppendAsync(journal, StateRecordType.OperationPrepared, "op-live-1");
+        await AppendAsync(journal, StateRecordType.OperationTempCreated, "op-live-1");
+
+        var marker = Path.Combine(_stateRoot, "temp-cleanup.done");
+        Directory.CreateDirectory(_stateRoot);
+        await File.WriteAllTextAsync(marker, string.Empty);
+
+        var report = await new StartupSequence(cleanupMarkerPath: marker).RunAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, new BaseStore(Path.Combine(_stateRoot, "base.idx")), CancellationToken.None);
+
+        Assert.True(report.CleanupExecuted);
+        Assert.False(report.CleanupSkippedBecauseClean);
+
+        // 孤儿被清；标记被重写（这轮清理完整跑完）。
+        Assert.False(endpoint.FileExists(orphan));
+        Assert.True(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task 截断或有目录读不到_不写标记()
+    {
+        var endpoint = NewEndpoint();
+        for (var i = 0; i < 3; i++)
+        {
+            AddTemporaryFile(endpoint, "dir", $"op-done-{i}");
+        }
+
+        var journal = new InMemoryStateStore();
+        foreach (var suffix in new[] { "0", "1", "2" })
+        {
+            await AppendAsync(journal, StateRecordType.OperationPrepared, $"op-done-{suffix}");
+            await AppendAsync(journal, StateRecordType.OperationCompleted, $"op-done-{suffix}");
+        }
+
+        var marker = Path.Combine(_stateRoot, "temp-cleanup.done");
+        Directory.CreateDirectory(_stateRoot);
+
+        // 单次上限 2：第三个候选没看 → 截断 → 绝不写标记。
+        var cleaner = new TemporaryFileCleaner(new TemporaryFileCleanupOptions { MaxEntriesPerRun = 2 });
+        var report = await new StartupSequence(cleaner: cleaner, cleanupMarkerPath: marker).RunAsync(
+            CreateTask(NewEndpoint(), endpoint), journal, new BaseStore(Path.Combine(_stateRoot, "base.idx")), CancellationToken.None);
+
+        Assert.True(report.CleanupExecuted);
+        Assert.True(report.Cleanup.Truncated);
+        Assert.False(File.Exists(marker));
+    }
+
     [Fact]
     public async Task 隔离区落盘_真实文件系统_隔离目录与记录文件都在任务数据目录()
     {

@@ -190,6 +190,9 @@ public sealed class TaskWorkspace : IDisposable
             // 文件不存在 = 从来没脏过 = 行为与以前完全一样（默认不变）。
             MonitorStatePath = Layout.MonitorStatePath,
 
+            // 临时文件清理完成标记（L0 收尾 §156）：稳态跳过全树清理的依据。
+            TempCleanupMarkerPath = Layout.TempCleanupMarkerPath,
+
             // 端点不可达的退避重试（T2.3）。测试需要注入「不真的等待」的策略时，从这里传。
             Retry = retry ?? RetryBackoffOptions.Default,
 
