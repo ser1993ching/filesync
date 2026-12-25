@@ -32,7 +32,7 @@ namespace FileSync.Experiments.Memory;
 /// </summary>
 public static class CliProfileCommand
 {
-    private sealed record Sample(double Seconds, long WorkingSet, long Private, long PeakWorkingSet);
+    private sealed record Sample(double Seconds, long WorkingSet, long Private, long PeakWorkingSet, int Threads, long Handles);
 
     private sealed record OutputLine(double Seconds, string Text);
 
@@ -150,7 +150,9 @@ public static class CliProfileCommand
                     stopwatch.Elapsed.TotalSeconds,
                     process.WorkingSet64,
                     process.PrivateMemorySize64,
-                    process.PeakWorkingSet64));
+                    process.PeakWorkingSet64,
+                    process.Threads.Count,
+                    process.HandleCount));
             }
             catch (InvalidOperationException)
             {
@@ -168,10 +170,13 @@ public static class CliProfileCommand
         var peakWs = samples.Count == 0 ? 0 : samples.Max(s => s.WorkingSet);
         var peakPrivate = samples.Count == 0 ? 0 : samples.Max(s => s.Private);
         var systemPeak = samples.Count == 0 ? 0 : samples.Max(s => s.PeakWorkingSet);
+        var peakThreads = samples.Count == 0 ? 0 : samples.Max(s => s.Threads);
+        var peakHandles = samples.Count == 0 ? 0 : samples.Max(s => s.Handles);
 
         output.WriteLine($"== 第 {round}/{rounds} 轮 ==");
         output.WriteLine($"退出码 {exitCode}，耗时 {stopwatch.Elapsed.TotalSeconds:F1} s，采样 {samples.Count} 点（间隔 {interval} ms）。");
         output.WriteLine($"采样峰值 WS {peakWs / 1048576.0:F1} MB，Private {peakPrivate / 1048576.0:F1} MB；系统自记 PeakWorkingSet {systemPeak / 1048576.0:F1} MB。");
+        output.WriteLine($"峰值线程 {peakThreads}，峰值句柄 {peakHandles}（L3 出口判据：同步期线程 ≤ 12）。");
 
         WriteJumps(output, samples);
         WriteTimeline(output, outputLines);
@@ -184,14 +189,14 @@ public static class CliProfileCommand
             using var writer = new StreamWriter(fullCsv, append: !header);
             if (header)
             {
-                writer.WriteLine("round,t_seconds,ws_mb,private_mb");
+                writer.WriteLine("round,t_seconds,ws_mb,private_mb,threads,handles");
             }
 
             foreach (var sample in samples)
             {
                 writer.WriteLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"{round},{sample.Seconds:F3},{sample.WorkingSet / 1048576.0:F2},{sample.Private / 1048576.0:F2}"));
+                    $"{round},{sample.Seconds:F3},{sample.WorkingSet / 1048576.0:F2},{sample.Private / 1048576.0:F2},{sample.Threads},{sample.Handles}"));
             }
         }
 

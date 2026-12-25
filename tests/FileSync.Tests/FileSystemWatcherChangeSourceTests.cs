@@ -152,4 +152,13 @@ public sealed class FileSystemWatcherChangeSourceTests : IDisposable
 
         return hints;
     }
+
+    [Fact]
+    public void 默认内部缓冲是16KB_L3收窄_且仍是可配的()
+    {
+        // L3（WORKLOG §151.5）：缓冲是常驻非托管提交，64 KB → 16 KB；
+        // 溢出方向是安全的（Overflow 提示 → 对账），需要更大缓冲的调用方显式给。
+        Assert.Equal(16 * 1024, new FileSystemWatcherChangeSourceOptions { RootPath = _root }.InternalBufferSize);
+        Assert.Equal(64 * 1024, new FileSystemWatcherChangeSourceOptions { RootPath = _root, InternalBufferSize = 64 * 1024 }.InternalBufferSize);
+    }
 }

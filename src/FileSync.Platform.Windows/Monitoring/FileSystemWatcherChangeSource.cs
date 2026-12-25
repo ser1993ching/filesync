@@ -23,8 +23,12 @@ public sealed record FileSystemWatcherChangeSourceOptions
     /// 内部缓冲区溢出会抛 <see cref="System.IO.InternalBufferOverflowException"/>，
     /// 由 <see cref="FileSystemWatcher.Error"/> 事件报上来 —— 本源把它转成
     /// <see cref="ChangeHintKind.Overflow"/> 提示，**绝不**当成「没有变化」。
+    ///
+    /// 默认 16 KB（L3，WORKLOG §151.5）：缓冲区是**常驻**的非托管提交（每侧一份），
+    /// 64 KB 在同步期贡献非托管私有字节；溢出方向是安全的 —— 多一条 Overflow 提示，
+    /// 多一轮对账，绝不丢变化。需要更大缓冲的调用方显式给。
     /// </summary>
-    public int InternalBufferSize { get; init; } = 64 * 1024;
+    public int InternalBufferSize { get; init; } = 16 * 1024;
 }
 
 /// <summary>

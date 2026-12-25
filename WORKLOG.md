@@ -12,6 +12,13 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§155 内存方案 v3 收尾 · 增量 3：P6 CLI 开关 + L3 线程/缓冲）**：改了产品代码。
+  Build 12 项目 0 错误 0 警告；Test 全量 **1974 通过 / 0 失败**；format 干净。
+  ★ P6：`task add --journal-compact-mb`（0 = 关闭，默认 8 MB）全链路 + IPC 往返 + status 可见（+8 测试）。
+  ★ L3：Host 入口线程池上限 min(核数, 8)（scratch 验证封顶生效）+ FSW 缓冲 64→16 KB（+1 测试）。
+  ★ A/B（12,241 条目/侧，3 轮）：WS 92.0 → 87.8 MB、Private 59.6 → 56.3 MB、耗时零回退。
+  ★ 如实记录：「线程 ≤ 12」在 CLI 场景不可达（两版峰值 14–15 一致，池从未超 8）；复核挪到 L5 的 serve 场景。
+
 - **最新一轮本地门禁（2026-12-25，§154 内存方案 v3 收尾 · 增量 2：L6 数量上限 + 流式读回）**：改了产品代码。
   Build 12 项目 0 错误 0 警告；Test 全量 **1966 通过 / 0 失败**；format 干净。
   ★ `StateDirectoryPolicy` 新增 `MaxScanIndexesPerSide`（3）/ `MaxPlanFiles`（5），`StateArtifactPruner`
@@ -7157,3 +7164,36 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
 - **门禁**：build 12 项目 0 错 0 警；test 全量 **1966 通过 / 0 失败**；format 干净。
 - **明确没做**：CLI / UI / `status` 的数量上限入口（§151.6 只要求策略生效；要暴露时按 #32 的
   做法加选项与字段）；溢写段不设数量上限（本身用完即清）。
+
+### 155. 2026-12-25：内存方案 v3 收尾 · 增量 3——P6 journal 收敛阈值 CLI 可配 + L3 线程/缓冲（附 A/B 实测）
+
+- **P6（§151.9 Q2 定稿补最后一格）**：`task add --journal-compact-mb`（≥ 0 整数 MB；不给 = 引擎默认
+  **8 MB**；0 = 显式关闭自动收敛；负数 / 非数字 = 用法错误退出码 2）。链路照 #32 的纪律：
+  `SyncEngineOptions.DefaultJournalCompactThresholdBytes`（8 MB）提为常量 → `TaskWorkspace` 从任务定义
+  接线（**调用方注入不覆盖**，与 `StatePrune` 同一条纪律）→ `TaskDefinition` / `SyncTask` /
+  `TaskLoader` / IPC `TaskConfig` 往返都带 `long? JournalCompactThresholdMb`（缺省 = null，
+  与 `bool? AutoSync` 同模式：老任务零行为变化、不升 schema）→ `task list` / `status --json`
+  新增 `journalCompact` 段（configured + thresholdMb，只加不改）。UI 无输入项，
+  但 CLI 配的值在 UI 改配置时**往返保留**。新增 `JournalCompactThresholdTests` 8 项全绿。
+- **L3①（线程池上限）**：`FileSync.Host/Program.cs` 进程入口
+  `SetMaxThreads(min(ProcessorCount, 8), iocp 不变)`（先 `SetMinThreads` 收齐下限再设上限，
+  防止「上限 < 下限」被拒绝）。scratch 验证（`work-l3/thrtest`，已删）：24 核机器
+  设 `min=8/max=8` 后 64 个并发任务的峰值并发池线程 = **8** ✓。
+- **L3②（FSW 缓冲）**：`FileSystemWatcherChangeSourceOptions.InternalBufferSize` 默认 64 KB → **16 KB**
+  （常驻非托管提交每侧一份；溢出 → `Overflow` 提示 → 对账，方向安全；新测试钉住默认值与可配性）。
+  `NotifyFilter` **保持不收窄**：`Size` 需要钉住「truncate 不改时间」类编辑，收窄它有漏检风险，
+  而收益只有几十字节 —— 不值。
+- **L3 A/B 实测**（本机 24 核，框架依赖 Release exe，`cli-profile` 50 ms 采样，
+  数据集 12,241 条目/侧、两侧内容一致，稳态 3 轮交替；BASE = `L6 提交`，NEW = 本轮）：
+  - 峰值 WS **92.0 / 91.2 / 92.3 → 87.8 / 88.6 / 88.0 MB**（−3.7 MB 均值）；
+  - 峰值 Private **59.6 / 58.7 / 59.8 → 56.3 / 56.5 / 56.2 MB**（−3.2 MB 均值）；
+  - 单轮耗时 **7.9 / 8.0 / 7.8 → 7.9 / 7.8 / 7.7 s**（**零回退**，出口判据 ≤ 15% ✓）；
+  - 峰值句柄 ~286（两版一致）。
+- **如实记录：线程出口判据「≤ 12」在 CLI 场景不可达**——CLI 稳态轮的峰值线程两版都是 14–15
+  （CSV 分布逐点一致）：线程池从未超过 8（24 核下限原本是 24，实际工作负载根本用不满），
+  大头是运行时固有线程（主线程 / finalizer / GC / FSW 等待等）。「16–19 条线程」的旧观测
+  来自别的场景（§151.5），封顶这刀仍然是对的（防患 + WS −4 MB 的来源就是池线程栈提交），
+  但「≤ 12」要在 **L5 的 serve / 托盘场景**重新量才算数；L3③ 的「句柄两张基线表」同属那个场景，本轮未做。
+- **门禁**：build 12 项目 0 错 0 警；test 全量 **1974 通过 / 0 失败**（P6 +8，FSW +1）；format 干净。
+- **明确没做**：Ui.exe 的入口没有套池上限（它的池用量与 WS 本来就低，本轮不动）；
+  L3③ 句柄基线表与「≤ 12」复核留给 L5 场景。
