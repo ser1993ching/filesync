@@ -12,6 +12,11 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§153 内存方案 v3 收尾 · 增量 1：枚举等价性测试）**：只补测试，产品代码零改动。
+  Build 12 项目 0 错误 0 警告；Test 全量 **1961 通过 / 0 失败**；format 干净。
+  ★ 新增 `tests/FileSync.Tests/EnumerationEquivalenceTests.cs`（6 项）：逐项一致 / 消失文件必须跳过（端点级 + 扫描级装饰器）/ 
+  身份保护不削弱（`GetMetadataAsync` 契约 + 无身份显式变体）——Opt C 的前置纪律已落成。
+
 - **最新一轮本地门禁（2026-12-25，§152 内存方案 v3 的 P0-3 定位 + P1 第一批治理）**：改了产品代码。
   Build 12 项目 0 错误 0 警告；Test **1990 项 = 1953 通过 / 35 跳过 / 2 失败**
   （`MemoryAcceptanceToolTests.采样器_单点样本的六口径齐全_句柄与线程为正`、
@@ -313,6 +318,10 @@
 **分支已合并进主分支（2026-12-25）**：`feat/memory-v2` 已快进合并到 `main`（`bbdaf28`），主分支门禁全绿
 （build 0 错 0 警 / test 1990 项 = 1955 通过 / 35 跳过 / 0 失败 / format 干净），并已推 `origin main` + `gitee main`。
 **后续工作直接在 `main` 上继续**，分支 `feat/memory-v2` 已归档（远端保留一份）。
+
+**v3 收尾进行中（§153 起，2026-12-25）**：增量 1 = 枚举等价性测试已落（6 项全绿，Opt C 前置纪律成立）；
+后续增量：L6（数量上限 + 流式读回）→ L3（线程池 + FSW 缓冲）→ 8 MB 阈值 CLI 开关 → L7（CI 门禁）→
+startup/plan 攻击与 L5 只读原型 → 目标线差距重算。
 
 **P0-3 定位 + P1 第一批已落地（§152，2026-12-25，分支 `feat/memory-v2`）**：新增 `cli-profile` / `plan-alloc`
 两个实验工具；定位出稳态轮分配分布（scan:both 148.0 / startup:sequence 46.0 / decision:plan 26.2 MB）；
@@ -7084,3 +7093,26 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
   ③ L6（每侧 `scan-*.idx` 数量上限、`plans/` 保留策略、4 处整份读回改流式）；
   ④ L3（线程池上限 + FSW 缓冲）、L7（CI 相对量门禁）、8 MB 阈值的 CLI 开关；
   ⑤ L5 托盘瘦身排最后（先只读原型量数字）；⑥ 目标线草案请监督者签署。
+
+### 153. 2026-12-25：内存方案 v3 收尾 · 增量 1——枚举等价性测试（Opt C 前置纪律落成）
+
+- **背景**：§151.3/§152 定了纪律——再动端点枚举（Opt C）之前，必须先把三条语义钉成测试：
+  逐项一致 / 消失文件必须跳过 / 身份保护不削弱。上一会话的枚举重写正是因为缺这三条
+  （死文件进索引 → 执行器前置校验 100 红）被回退。本轮只补测试，**产品代码零改动**。
+- **新增**：`tests/FileSync.Tests/EnumerationEquivalenceTests.cs`（6 项，全真文件系统 + 真端点）：
+  1. `Enumerate_逐项一致_整棵树与文件系统真实内容一一对应`——嵌套树 + 空格/中文名，
+     枚举产出与 `Directory.EnumerateFileSystemEntries` 地面真值逐项对（路径 / 种类 / 文件长度）；
+  2. `Enumerate_消失文件必须跳过_不产出幽灵条目`——消费第一项后删光其余文件再继续枚举：
+     不抛异常、已消失的文件不产出条目（`DescribeAsync` 的 null 跳过路径）；
+  3. `Enumerate_消失目录必须跳过_不产出幽灵条目`——同上，目录版；
+  4. `Scan_消失文件不进扫描索引_且扫描仍完整`——测试侧装饰器（生产代码零钩子）复现竞态，
+     断言扫描索引里只有存活的文件（上一会话 100 红的根因路径）；
+  5. `Enumerate_身份保护不削弱_文件取身份_目录不取`——`resolveFileIds: true` 时文件条目带身份、
+     目录不带，且与 `GetMetadataAsync` 取到的身份一致；
+  6. `GetMetadata_默认契约仍取身份_不带身份变体不取`——钉住 Opt A 的契约：
+     `GetMetadataAsync` 仍返回身份（`CommitProtocol`/`Executor` 的覆盖保护靠它），
+     「不取身份」只存在于显式的 `GetMetadataWithoutIdentityAsync`。
+- **门禁**：build 12 项目 0 错误 0 警告；test 全量 **1961 通过 / 0 失败**（含新增 6 项）；
+  `dotnet format --verify-no-changes` 干净。
+- **明确没做**：没动 Opt C（枚举仍是现实现的 `Directory.EnumerateFiles/Directories` +
+  逐条 `DescribeAsync` 复核）；§152 的其余待办（L6/L3/L7/8 MB 开关/L5）未动，后续增量逐个落。
