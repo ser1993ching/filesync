@@ -12,6 +12,23 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§151 内存方案 v3：下一步实施计划）**：纯方案文档，未改产品代码。
+  Build 12 项目 0 错误 0 警告；Test **1955 通过 / 0 失败 / 35 跳过 / 共 1990**；
+  `dotnet format --verify-no-changes` 干净。
+  ★ **新文档**：`docs/experiments/33-内存优化下一步实施计划-2026-12-25.md`（v3）
+  —— 把方案 v2 里**还没做的每一项**写成可执行计划（现状事实带文件行号 / 做法 / 出口判据 / 风险 / 工作量）。
+  ★ **用户已拍板 journal 收敛阈值 = 8 MB**（原台账 Q2 的「256 MB / 5 万未收敛操作 / 保留 7 天 / 压缩前备份」作废，
+  销账理由见 32 号文档 §6.0）；代码默认值本就是 8 MB（`src/FileSync.Engine/Sync/SyncEngine.cs:210`）。
+  ★ **L4（Ui 关窗即退）复核结论：已实现**，不需再写代码（`src/FileSync.Ui/Win32Window.cs:501/505/510`
+  `WM_CLOSE → DestroyWindow → PostQuitMessage(0)`；托盘「打开主窗口」见
+  `src/FileSync.Host/Shell/BackgroundShell.cs:61/115`）→ 只差一次实测登记。
+  ★ **L0 剩余工作的头号嫌疑已锁定到「端点枚举 / 元数据」**：每条目枚举 1,554 B、每次 `GetMetadataAsync` 1,258 B
+  （其中「取文件身份」668 B，因为 `WindowsFileSystemEndpoint.GetMetadataAsync:451` 无条件取身份，
+  与同文件构造函数的注释和枚举路径口径矛盾）；上一会话那版 `FileSystemEnumerable` 重写因 **100 个测试变红**
+  而被回退，根因大概率是「枚举后文件消失不再复核 → 把死文件写进索引」，重做时必须补等价性测试。
+  ★ **峰值模型修正**：峰值 WS 主要由「分配 churn 撑大的 GC 已提交堆」决定（committed 49.7 MB / live 13.7 MB /
+  peakWS 105 MB），不是活对象；常驻 worker 轮峰 82 MB vs 一次性 CLI 110–113 MB，差在「fresh 进程无已提交堆可复用」。
+
 - **最新一轮本地门禁（2026-12-25，§150 内存方案实施：L1 + L2 落到代码）**：改了产品代码。
   Build 12 项目 0 错误 0 警告；Test **1955 通过 / 0 失败 / 35 跳过 / 共 1990**
   （上一轮跑出的 `AutoSyncIpcTests.删除任务后_循环停掉不留孤儿` 为 §123.3 既有偶发项，单跑与全量重跑均通过）；
@@ -266,6 +283,18 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**下一步实施计划已出（§151，2026-12-25，分支 `feat/memory-v2`）**：方案 v3 = `docs/experiments/33-内存优化下一步实施计划-2026-12-25.md`。
+L1（journal 自动收敛）+ L2（少重放）+ 路径校验零分配已落地过门禁（§150）；
+**Q2 定稿为 8 MB**（用户拍板，原 256 MB 台账作废）；**L4 复核后确认已实现**（只差实测登记）。
+**未做**：L0 主段（每条目成本：端点枚举 1,554 B/条目、元数据 1,258 B/次，其中取身份 668 B）、
+L3 线程句柄、L6 的数量上限与整份读回、L7 CI 内存门禁、L5 托盘瘦身。
+**下一步**：① **P0-3 定位**（四个实验，只加在 `tools/`）：E1 `cli-profile`（50 ms 采样 CLI 路径尖峰）、
+E2 `plan-alloc`（计划读回单价）、E3 CLI/worker 三路对照、E4 `scan-alloc` 加「含/不含身份」两档；
+② **P1 治理**（Opt A 取身份按需 / B 一次 stat / C 枚举重做 / D 计划读回 / E journal 拷贝），
+**重做枚举必须先补等价性测试**（枚举与旧实现逐项一致 + 消失文件必须跳过 + 身份保护不削弱）；
+③ 可并行 L6（数量上限 + 4 处整份读回改流式）、L3、L4 实测、L7 CI 门禁（只能用相对量，CI 跑在共享 runner）；
+④ L5 托盘瘦身排最后，先做只读原型量数字；⑤ 目标线草案请监督者签署。
 
 **内存方案已开始实施（§150，2026-12-25，分支 `feat/memory-v2`）**：L1（journal 自动收敛）+ L2（少重放，
 含尾部探测与重放策略/载荷按需物化/恢复索引延迟解析）+ 路径校验零分配 + 实验工具已落地并过门禁。
@@ -6787,3 +6816,168 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
 2. **L0 治理**：按定位结果改（流式归并 / 路径共享 / 分配热点治理）→ 斜率 ≤ 2 MB/千条目、12k 稳态 ≤ 60 MB。
 3. 可并行：**L4（Ui 关窗即退）**（用户已拍板，收益直接、风险低）。
 4. 目标线草案请监督者签署。
+
+---
+
+## 151. 内存方案 v3：下一步实施计划（2026-12-25，纯方案，未改产品代码）
+
+### 151.1 背景与触发
+
+- 用户拍板：**journal 自动收敛阈值 = 8 MB**（原决策台账 Q2 的「256 MB / 未收敛操作 > 50,000 /
+  保留最近 7 天 / 压缩前备份 1 份」作废）。
+- 用户要求：**制定下一步未做项的详细方案**。
+- 三个调研 agent（进程模型 / 线程句柄 + 状态目录 / CI + 验收工具）**全部被 429 打断**，没有产出结论
+  → 改为自己读代码复核，结论全部落到 33 号文档。
+- 产出：新增 `docs/experiments/33-内存优化下一步实施计划-2026-12-25.md`（v3），
+  同时修订 32 号文档（§4 L1 阈值改写 + 新增 §6.0「Q2 定稿」）。
+
+### 151.2 起点状态（2026-12-25 收口时）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| L1 journal 自动收敛 | ✅ 已提交 | `41e9f21`；阈值 8 MB（`src/FileSync.Engine/Sync/SyncEngine.cs:210`）；失败只记诊断不中断 |
+| L2 journal 少重放 / 按需物化 | ✅ 已提交 | `07b0d6b` + `ce3e83c`；启动序列分配 76.8 → 51.6 MB（−33%） |
+| 路径判定零分配 | ✅ 已提交 | `6a22e7a`；稳态轮总分配 1099.2 → 814.3 MB（−26%） |
+| 基线更新记录算终态 | ✅ 已提交 | `7de65f0`；启动恢复 39.95 s / 944 MB → 3.64 s / 107.9 MB |
+| L4 Ui 关窗即退 | ✅ **已实现（本次复核确认）** | 见 151.4 |
+| L0 稳态每条目成本 | ❌ 未做（最大的一块） | 见 151.3 |
+| L3 线程 / 句柄 | ❌ 未做 | 见 151.5 |
+| L6 状态目录 | ⚠️ 一半已有 | 见 151.6 |
+| L7 CI 内存门禁 | ❌ 未做 | 见 151.7 |
+| L5 托盘瘦身 | ❌ 未做 | 见 151.8 |
+
+### 151.3 L0 核心：峰值模型修正 + 头号嫌疑（本次最重要的结论）
+
+- **峰值构成模型修正**：峰值 WS ≈ 进程基线 + **GC 已提交堆** + 少量真保留数据（< 2 MB，可忽略）。
+  实测稳态轮 `committed = 49.7 MB` / `live = 13.7 MB` / `allocTotal ≈ 250 MB/轮` / `peakWS = 105 MB`
+  → **WS 峰值是被分配 churn 撑大的已提交堆，不是被活对象撑起来的**。
+  常驻 worker 轮峰 82 MB vs 一次性 CLI 110–113 MB → 差 ≈ 30 MB，来自「fresh 进程没有已提交堆可复用」。
+  ⇒ L0 的唯一有效手段是**把每条目分配单价打下来**，且**必须用「同进程连续多轮」口径验证**。
+- **已排除的假设**（别再走一遍）：journal 体积驱动峰值（压到 182 B 仍 113 MB）、
+  旧计划文件（删光仍 114.5 MB）、JSON 输出（1,849 B）、复制/基线推进（`--preview` 同样尖峰 108.7 MB）、
+  判定物化全量（`Reconciler` 三路 `Head<T>` 流式；`BaseStore.cs:39/100` 读写也是流式）、
+  计划生成物化全量（`Planner.PlanAsync` 只返回 `PlanSummary`，条目流式落盘）、
+  GC 调参（无效）、池化（T1.12 §4.2：分配 −96.8% 但 WS +7.9 MB）。
+- **头号嫌疑：端点枚举 / 元数据**（12,101 条目/侧实测单价）：
+  - 仅枚举 **1,554 B/条目**（每条 3 次多余 stat + `FileInfo` 分配 + `ToRelative` 字符串重写）；
+  - 每条 1 次 `GetMetadataAsync` **+1,258 B**，其中**取文件身份单独占 668 B**；
+  - 加全文摘要只 **+229 B**（摘要已池化，很便宜）。
+  - 矛盾点：`src/FileSync.Platform.Windows/Endpoints/WindowsFileSystemEndpoint.cs:451` 的 `GetMetadataAsync`
+    **无条件**调 `TryGetFileId`（多开一次句柄 + 身份字符串），而同文件构造函数注释（:37-44）明写
+    「取身份是一次额外的句柄打开，不能默认打开」，枚举路径 `DescribeAsync`（:393）也只在
+    `_resolveFileIds && !isDirectory` 时取 → **同一文件两套口径**。
+  - 底线：**不能删身份**——`src/FileSync.Abstractions/Endpoints/CommitProtocol.cs:61` 与
+    `src/FileSync.Engine/Plan/Executor.cs:912/1626` 靠 `FileId` 判断「目标是否被外部改动」；
+    只能「换取法」（不取身份的元数据变体）。
+- **上一会话那版枚举重写的红根因（复盘）**：`FileSystemEnumerable`/`FindData` 拿到的是枚举瞬间的属性，
+  而旧路径对每个条目做 3 次 stat、**stat 失败（文件在枚举与取属性之间消失）就跳过该条目**；
+  新实现不再复核 → **把已消失的文件写进扫描索引** → 计划预期与目标端实际不符 →
+  `Executor.ValidateTargetPreconditionAsync` 报「目标端状态与计划预期不符」→ 100 个测试红。
+  ⇒ 重做必须补**枚举等价性测试**（逐项一致 + 消失文件必须跳过 + 身份保护不削弱）。
+- **P0-3 的四个实验（只加在 `tools/`，不改 `src/`）**：
+  E1 `cli-profile`（父进程起 `FileSync.Host.exe sync --run`，50 ms 采样 WS/Private + GC 计数 + 累计分配）；
+  E2 `plan-alloc`（只跑 `PlanReader.ReadItemsAsync`，`src/FileSync.Engine/Plan/PlanStore.cs:656`，
+  验证「计划读回」是不是 91 MB 的来源：12,101 × 7.5 KB 的量级）；
+  E3 三路对照（CLI `--preview` / CLI `--run` / worker 引擎路径，同数据集同状态目录）；
+  E4 `scan-alloc` 加「含身份 / 不含身份」两档。
+- **P1 改造清单**：Opt A（不取身份的元数据变体）· Opt B（三次 stat → 一次）·
+  Opt C（枚举重做，**必须先补等价性测试**）· Opt D（计划读回只取必要字段）· Opt E（journal 每条的重复拷贝）。
+
+### 151.4 L4 复核：Ui 关窗即退**已经实现**（不是待做项）
+
+- `src/FileSync.Ui/Win32Window.cs:501` `WM_CLOSE → DestroyWindow`；`:505` `WM_DESTROY` → 释放字体/取消定时器
+  → `:510` `PostQuitMessage(0)` → **主窗口关闭后 Ui 进程即退出**
+  （既有回归测试 `tests/FileSync.Tests/UiWindowStartupTests.cs:519`）。
+- `src/FileSync.Host/Shell/BackgroundShell.cs:61` 托盘菜单「打开主窗口」；`:115` `OpenMainWindow()`
+  优先拉 `FileSync.exe`（Launcher 能把已有界面叫到前台），找不到再拉 `FileSync.Ui.exe`
+  → **托盘可以重新拉起主窗口**。
+- ⇒ v2 §4 的 L4 不需要再写代码；剩余工作 = 一次实测（关窗后进程数 2 → 1、WS 65.4 → 38.4 MB、
+  Private 32.8 → 24.1 MB；再点托盘能重开）并登记。**目标线未签署前只写「实测达成」，不写「达标」。**
+
+### 151.5 L3 线程 / 句柄收敛
+
+- 常驻线程源：`src/FileSync.Host/Shell/TrayIcon.cs:117`（托盘消息循环）、
+  `src/FileSync.Platform.Windows/Monitoring/SmbChangeNotificationSource.cs:171`（SMB 通知，每侧 1 条）、
+  `src/FileSync.Platform.Windows/Monitoring/FileSystemWatcherChangeSource.cs:27`（FSW `InternalBufferSize = 64 KB`）、
+  .NET 线程池（Workstation GC，池上限 = 处理器数 → **同步期 16–19 线程的主因**）。
+- 实测：同步期非托管私有 15.1 MB、句柄 276。
+- 做法：① 进程入口 `ThreadPool.SetMaxThreads`（建议 max = min(处理器数, 8)，19 条线程栈提交 ≈ 9–10 MB）
+  → **必须同时量耗时**（出口判据「耗时回退 ≤ 15%」；Workstation GC 的 GC 线程数不受此设置影响）；
+  ② FSW 缓冲 64 KB → 8/16 KB 并收窄 `NotifyFilter`；③ 把 276 个句柄拆成「常驻 / 每轮开关」两张基线表。
+- 出口判据：线程 ≤ 12；非托管私有 ≤ 12 MB；耗时回退 ≤ 15%。
+
+### 151.6 L6 状态目录：数量上限 + 整份读回改流式
+
+- **已有**：`src/FileSync.Storage/Cleanup/StateArtifactPruner.cs`（由 `src/FileSync.Engine/Sync/SyncEngine.cs:717`
+  自动调用）只删自己生成的命名（`scans/<侧>/scan-<32hex>.idx`、`plans/plan-<32hex>.plan`、
+  `scans/spill/**/run-*.tmp`）、只删不在用中的、删了写 journal 审计；阈值在
+  `src/FileSync.Abstractions/State/StateDirectoryPolicy.cs`（4 GB / 10 分钟 / 每次 200 个）。
+- **缺**：只有**总量上限**没有**数量上限** → 实测每侧堆了 12 个 `scan-*.idx`（2.45 MB/个）、
+  `plans/` 17 个（最大 3.8 MB），状态目录共 74 MB。
+- 做法：① `StateDirectoryPolicy` 加 `MaxScanIndexesPerSide`（默认 3）与 `MaxPlanFiles`（默认 5），
+  三条安全纪律不变；② 4 处 `File.ReadAllBytesAsync` 整份读回改流式
+  （`src/FileSync.Storage/Index/ScanCheckpoint.cs:203`、`src/FileSync.Storage/Journal/JournalStateStore.cs:221`、
+  `src/FileSync.Storage/Snapshots/SnapshotStore.cs:141`、`src/FileSync.Engine/Monitoring/DirtyFlag.cs:72`）；
+  ③ 确认 `JournalStateStore.WriteSnapshotAsync` / `GetCurrentSnapshotAsync`（**无生产调用方**）是不是死代码。
+- 出口判据：状态目录 ≤ 25 MB；`plans/` ≤ 5 个；每侧 `scan-*.idx` ≤ 3。
+
+### 151.7 L7 CI 内存门禁
+
+- CI 现状：`.github/workflows/ci.yml` = `build-and-test`（build/test/`dotnet format --verify-no-changes`）
+  + `architecture-gate`（`ArchitectureTests`）；`.github/workflows/aot-gate.yml` = AOT 发布 + 冒烟 + 包体积对比。
+- **关键约束**：CI 跑在 `windows-latest` **共享 runner** → 绝对 WS/Private 不可比 → **只能用相对量**。
+- 四道门：G1 斜率（ΔWS/千条目，回退 > 20% 失败）、G2 每条目累计分配（> 20% 失败）、
+  G3 Ui 关窗后存活 `FileSync*` 进程数（> 1 失败）、G4 连续 24 轮稳态后 journal 体积增长（> 10% 失败）。
+- 基线取法：基线 JSON 存 `docs/experiments/baselines/`，改基线必须在 PR 里显式更新。
+
+### 151.8 L5 托盘瘦身（排最后）
+
+- 现状：托盘进程静态链接 Engine + Storage → AOT 空闲 38.4 MB WS / 24.1 MB Private；
+  且托盘内的自动同步循环（`src/FileSync.Host/Monitoring/TaskSyncLoop.cs`）**在同一个进程里跑引擎**
+  → 同步瞬间托盘涨到 51–87 MB。参照实现：`monitor serve` 的父子模式
+  （父 12.1 MB + worker 20.5 MB），派生子进程套路在 `src/FileSync.Host/MonitorSupervisor.cs:217`。
+- 先做 **P5-0 只读原型**：量「只含 IPC + 托盘 + 调度、不引用 Engine」的最小 Host 变体的空闲内存，
+  再决定是否动。风险：退出码语义、崩溃恢复、租约/互斥体、跨进程状态传递；
+  崩溃注入按 `AGENTS.md` 用「标记文件 + 父进程 `Process.Kill(entireProcessTree: true)`」，**禁止 `Environment.FailFast`**。
+
+### 151.9 Q2 定稿与台账销账（8 MB）
+
+| 原台账条目 | 定稿 | 理由 |
+|---|---|---|
+| 阈值 256 MB | **8 MB**（用户拍板；代码本就是 8 MB） | 256 MB 按磁盘/重放开销定，但对内存峰值目标是反方向的：journal 10.2 MB 时 WS 已 69.7–86.6 MB |
+| 或 未收敛操作 > 50,000 | 不做 | 压缩器本来就保留全部未收敛操作 |
+| 保留最近 7 天 | 不做 | 按天保留比「保留全部未收敛操作」更宽松，风险更高 |
+| 压缩前备份 1 份 | 不做 | 压缩器写临时文件再原子替换，失败时原文件原样保留 |
+| 阈值可配 | **缺口**：补 `task add --journal-compact-mb`（0 = 关闭） | 0.5 天 |
+
+### 151.10 实施顺序与门禁
+
+`P0-3（测 E1–E4）→ P1（改 Opt A–E + 等价性测试）`；可并行 `P2-b/P2-c（L6）`、`P3-a（L3）`、
+`P3-b（L4 实测）`、`P4（CI 门禁）`、`P6（阈值可配）`；最后 `P5-0/P5（L5 托盘瘦身）`。
+每个增量一个提交（出问题可单条 revert），门禁照旧：build 0 错 0 警 → test 全绿 → format 干净
+→ WORKLOG 追加章节并同步 §1/§2。
+
+### 151.11 明确没做
+
+- 没有改任何产品代码（本节是纯方案）；`src/**` 零改动。
+- 没有动 `docs/` 规范正文（只读）；`docs/任务计划.md` 未改（本分支无对应任务卡可勾）。
+- 没有重跑上一会话被回退的枚举重写（它带着 100 个测试红的坑，重做前必须先补等价性测试）。
+- 没有新增任何测试专用钩子进 `src/`；E1–E4 全部计划放在 `tools/FileSync.Experiments`。
+- 目标线草案仍未签署 → 本节所有数字按「实测差距」表述，未宣称达标。
+
+### 151.12 门禁
+
+- `dotnet build FileSync.sln --nologo -v q` → 12 项目 **0 错误 / 0 警告**。
+- `dotnet test FileSync.sln --nologo -v q` → **1990 项 = 1955 通过 / 35 跳过 / 0 失败**。
+- `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净。
+- 本次只改文档（`docs/experiments/32`、`docs/experiments/33` 新增、`WORKLOG.md`）→ 代码行为零变化。
+
+### 151.13 下一步
+
+1. **P0-3**：在 `tools/FileSync.Experiments` 加 `cli-profile`（E1）与 `plan-alloc`（E2），
+   跑出「每条目分配单价表」与「CLI 末尾 +91 MB 尖峰」的归属 → 写进 33 号文档 §3.4 的表。
+2. **P1**：按定位结果治理（Opt A–E）；**枚举重做前先补等价性测试**（枚举逐项一致 / 消失文件跳过 / 身份保护不削弱）。
+3. 可并行：L6 数量上限 + 整份读回改流式；L3 线程池上限 + FSW 缓冲；L4 一次实测登记；
+   L7 CI 内存门禁（相对量口径）；8 MB 阈值 CLI 开关。
+4. L5 托盘瘦身排最后（先只读原型量数字）。
+5. 目标线草案请监督者签署。
