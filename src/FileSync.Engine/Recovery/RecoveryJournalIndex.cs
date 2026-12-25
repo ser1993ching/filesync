@@ -137,9 +137,33 @@ public sealed class RecoveryJournalIndex
         return index;
     }
 
-    /// <summary>终态记录：出现后该操作不再需要自动恢复。</summary>
+    /// <summary>
+    /// 终态记录：出现后该操作不再需要自动恢复。
+    ///
+    /// ### 为什么 <see cref="StateRecordType.OperationBaselineUpdated"/> 算终态（2026-12-25 修）
+    ///
+    /// 压缩器早就把这条记录当成「操作结束标记」了
+    /// （<c>JournalCompactor.OperationTerminal</c>，注释写明：
+    /// 「实测每个操作的最后一条是 OperationBaselineUpdated，OperationCompleted 在它之前」）。
+    /// 但这里的判定集合**漏了它**，两边对同一批记录给出相反结论：
+    ///
+    /// - 压缩器：基线已推进 → 操作收敛 → 记录可以丢；
+    /// - 恢复器：基线更新不是终态 → 操作**未收敛** → 每次启动都要重新取证判定。
+    ///
+    /// 后果实测（2026-12-25，12,101 条目的任务）：
+    /// 一轮「内容相同、只更新基线」的同步写下 12,101 条基线更新记录，
+    /// 下一次启动恢复把它们**全部**当成待恢复操作，
+    /// 逐条去两端取证（stat 源端 + 目标端）——
+    /// 启动序列耗时 **39.9 s、累计分配 944 MB**，
+    /// 而且每次启动还会补写 12,101 条 <c>RecoveryResolved</c>，
+    /// journal 越滚越大，形成「越同步越慢、越慢越占内存」的自放大回路。
+    ///
+    /// 这里补齐终态集合，让恢复器与压缩器口径一致：
+    /// 基线已推进 = 这次操作已经落地，不需要再恢复。
+    /// </summary>
     private static bool IsTerminal(StateRecordType type) =>
         type is StateRecordType.OperationCompleted
+            or StateRecordType.OperationBaselineUpdated
             or StateRecordType.RecoveryResolved
             or StateRecordType.RecoveryRequired;
 

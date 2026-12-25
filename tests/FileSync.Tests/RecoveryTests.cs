@@ -776,6 +776,98 @@ public sealed class RecoveryTests
         }
     }
 
+    // ---------------------------------------------------------------- 基线更新记录（2026-12-25 修）
+
+    [Fact]
+    public async Task 基线更新记录不算待恢复操作()
+    {
+        // 「内容相同、只更新基线」的同步只会写 OperationBaselineUpdated。
+        // 修复前：它被当成未完成的操作 → 每次启动都逐条取证（实测 12,101 条 = 39.9 s / 944 MB）。
+        var content = Encoding("相同内容");
+        var source = new FakeEndpoint().AddFile("file.txt", content);
+        var target = new FakeEndpoint().AddFile("file.txt", content);
+
+        var item = CopyItem(content, targetExpectedToExist: true, targetContent: content);
+        var journal = new InMemoryStateStore();
+
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, item);
+
+        var basePath = NewBasePath();
+        try
+        {
+            var report = await new StartupRecovery().RecoverAsync(
+                CreateTask(source, target), journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, report.PendingOperationCount);
+            Assert.Empty(report.Outcomes);
+            Assert.False(report.BaseAdvanced);
+
+            // 关键：不许因为「基线更新」而补写恢复结论（那会让 journal 自我放大）。
+            Assert.DoesNotContain(StateRecordType.RecoveryResolved, journal.Types);
+        }
+        finally
+        {
+            DeleteFile(basePath);
+        }
+    }
+
+    [Fact]
+    public async Task 已完成复制含基线更新的操作不算待恢复操作()
+    {
+        var content = Encoding("新内容");
+        var source = new FakeEndpoint().AddFile("file.txt", content);
+        var target = new FakeEndpoint().AddFile("file.txt", content);
+
+        var item = CopyItem(content, targetExpectedToExist: true, targetContent: content);
+        var journal = new InMemoryStateStore();
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, item);
+        await AppendAsync(journal, StateRecordType.OperationCompleted, item);
+        await AppendAsync(journal, StateRecordType.OperationBaselineUpdated, item);
+
+        var basePath = NewBasePath();
+        try
+        {
+            var report = await new StartupRecovery().RecoverAsync(
+                CreateTask(source, target), journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(0, report.PendingOperationCount);
+            Assert.Empty(report.Outcomes);
+        }
+        finally
+        {
+            DeleteFile(basePath);
+        }
+    }
+
+    [Fact]
+    public async Task 没有完成记录的操作仍然待恢复()
+    {
+        // 回归护栏：修复不能把「真的没做完」的操作也放过。
+        var content = Encoding("新内容");
+        var source = new FakeEndpoint().AddFile("file.txt", content);
+        var target = new FakeEndpoint().AddFile("file.txt", content);
+
+        var item = CopyItem(content, targetExpectedToExist: true, targetContent: content);
+        var journal = new InMemoryStateStore();
+
+        await AppendAsync(journal, StateRecordType.OperationPrepared, item);
+
+        var basePath = NewBasePath();
+        try
+        {
+            var report = await new StartupRecovery().RecoverAsync(
+                CreateTask(source, target), journal, new BaseStore(basePath), CancellationToken.None);
+
+            Assert.Equal(1, report.PendingOperationCount);
+            Assert.Single(report.Outcomes);
+        }
+        finally
+        {
+            DeleteFile(basePath);
+        }
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     private static byte[] Encoding(string text) => System.Text.Encoding.UTF8.GetBytes(text);
