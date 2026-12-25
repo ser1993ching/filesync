@@ -12,6 +12,27 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§152 内存方案 v3 的 P0-3 定位 + P1 第一批治理）**：改了产品代码。
+  Build 12 项目 0 错误 0 警告；Test **1990 项 = 1953 通过 / 35 跳过 / 2 失败**
+  （`MemoryAcceptanceToolTests.采样器_单点样本的六口径齐全_句柄与线程为正`、
+  `IpcSessionHostTests.GetTaskStatus往返_返回单条任务`，两类单跑 20/20 全过 → 既有负载偶发项）；
+  `dotnet format --verify-no-changes` 干净。
+  ★ **新增两个实验工具**（只在 `tools/`，生产代码零实验钩子）：`cli-profile`（E1，进程外 50 ms 采样 CLI 路径的
+  WS/Private/系统自记 PeakWorkingSet/WS 跳变时间点）、`plan-alloc`（E2，计划读回的每条目分配单价）。
+  ★ **P0-3 定位**：稳态轮分配分布 = **scan:both 148.0 MB（66 %）/ startup:sequence 46.0 MB（20 %）/
+  decision:plan 26.2 MB（12 %）**；摘要段单价 = 打开读文件 848 B/次、取元数据 752 B/次、摘要本身 327 B/次
+  → **大头在端点层（枚举 + 元数据 + 打开），不在摘要算法**。
+  ★ **P1 第一批已落地**：Opt A（`IFileSystemEndpoint.GetMetadataWithoutIdentityAsync`，
+  **`GetMetadataAsync` 契约不变、并发覆盖保护照旧取身份**）、Opt B（元数据三次 stat → 一次 `FileInfo`）、
+  枚举相对路径（删 `ToRelative`，改「父相对路径 + 条目名」拼一次）、摘要复核（「哈希前」用枚举值、
+  「哈希后」用无身份变体；**语义更保守**：只会让摘要作废，不会拿不稳定摘要参与内容等价判断）。
+  ★ **A/B 实测**（12,101 条目/侧）：进程内稳态轮分配 **255.7 → 193.9 MB（−24 %）**、
+  轮耗时 **48.8 → 26.2 s（−46 %）**、Scanning 分配 **176.9 → 126.5 MB**；
+  **产品路径 AOT CLI 峰值 WS 68.0/67.2/67.3 → 64.1/63.5/64.1 MB**、Private **56.7 → 54.5 MB**。
+  ★ **目标线差距更新**：稳态峰值 WS **113 MB（§149 基线）→ 64.1 MB**，草案 ≤ 60 MB → **仍差 4.1 MB**；
+  斜率与 10 万外推待按新基线重算。目标线草案未签署 → 只记差距。
+  ★ **Opt C（枚举改 FindData）故意不做**：上一会话那版带 100 个测试红的坑；等价性测试没补之前不动枚举。
+
 - **最新一轮本地门禁（2026-12-25，§151 内存方案 v3：下一步实施计划）**：纯方案文档，未改产品代码。
   Build 12 项目 0 错误 0 警告；Test **1955 通过 / 0 失败 / 35 跳过 / 共 1990**；
   `dotnet format --verify-no-changes` 干净。
@@ -283,6 +304,13 @@
   会伪装成 9 项 SMB 用例失败 —— 这就是先前误判「NAS 不可达」的同一个坑（§5 坑 20）。
 
 ## 2. 断点（2026-12-16）
+
+**P0-3 定位 + P1 第一批已落地（§152，2026-12-25，分支 `feat/memory-v2`）**：新增 `cli-profile` / `plan-alloc`
+两个实验工具；定位出稳态轮分配分布（scan:both 148.0 / startup:sequence 46.0 / decision:plan 26.2 MB）；
+已治理 Opt A（取身份按需）、Opt B（元数据一次 stat）、枚举相对路径拼接、摘要复核（哈希前用枚举值 + 哈希后无身份）。
+**A/B**：进程内稳态轮分配 **255.7 → 193.9 MB（−24 %）**、耗时 **48.8 → 26.2 s**；
+**AOT CLI 峰值 WS 68.0 → 64.1 MB、Private 56.7 → 54.5 MB**；目标线差距 113 → 64.1 MB（草案 ≤60，仍差 4.1）。
+**未做**：Opt C 枚举重做（先补等价性测试）、startup:sequence 与 decision:plan 两段、L6、L3、L7、8 MB 阈值 CLI 开关、L5。
 
 **下一步实施计划已出（§151，2026-12-25，分支 `feat/memory-v2`）**：方案 v3 = `docs/experiments/33-内存优化下一步实施计划-2026-12-25.md`。
 L1（journal 自动收敛）+ L2（少重放）+ 路径校验零分配已落地过门禁（§150）；
@@ -6981,3 +7009,69 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
    L7 CI 内存门禁（相对量口径）；8 MB 阈值 CLI 开关。
 4. L5 托盘瘦身排最后（先只读原型量数字）。
 5. 目标线草案请监督者签署。
+### 152. 2026-12-25：内存方案 v3 的 P0-3 定位 + P1 第一批治理（枚举相对路径 / 元数据 / 摘要复核）
+
+- **背景**：§151 定的 L0（稳态每条目成本）是唯一还挡着大目标的一块。本轮做 §151.13 的
+  **P0-3 定位（E1/E2）** 与 **P1 第一批治理（Opt A + Opt B + 枚举相对路径 + 摘要复核）**。
+- **新增实验工具（只加在 `tools/`，生产代码零实验钩子）**：
+  - `tools/FileSync.Experiments/Memory/CliProfileCommand.cs`（**E1** `cli-profile`）：
+    父进程拉起 `FileSync.Host.exe sync --run`，**50 ms** 采样 WS/Private，
+    同时输出「系统自记 PeakWorkingSet」（交叉验证采样间隔没漏尖峰）与「WS 跳变 ≥ 8 MB 的时间点」。
+  - `tools/FileSync.Experiments/Memory/PlanAllocCommand.cs`（**E2** `plan-alloc`）：
+    只跑 `PlanReader.ReadItemsAsync`，量「计划读回」的每条目分配单价。
+- **P0-3 定位结论**（临时分配探针，**已删除，不进提交**；口径：12,101 条目/侧，AOT CLI，稳态轮）：
+  - 阶段分配：**scan:both 148.0 MB（66 %）** / **startup:sequence 46.0 MB（20 %）** /
+    **decision:plan 26.2 MB（12 %）**，其余约 5 MB。
+  - 摘要段单项单价：打开读文件 **848 B/次**、取元数据 **752 B/次**、摘要本身 **327 B/次**（已池化，很便宜）。
+  - 枚举段单项：相对路径拼接 **282 B/条目**、`ScanEntry` 构造 221 B/条目。
+  - ⇒ 结论：**「每条目成本」的大头在「枚举 + 元数据 + 打开文件」这三样，不在摘要算法本身**；
+    与 §151.3 的怀疑一致（端点层），而 §151.2 排除的假设（判定物化全量、计划物化全量）继续成立。
+- **本轮实施（4 处产品代码，全部不削弱既有保护）**：
+  1. **Opt A（取身份按需）**：`src/FileSync.Abstractions/Endpoints/IFileSystemEndpoint.cs` 新增
+     `GetMetadataWithoutIdentityAsync`（默认实现退回 `GetMetadataAsync`，对不支持的端点行为不变）；
+     `src/FileSync.Platform.Windows/Endpoints/WindowsFileSystemEndpoint.cs` 拆出
+     `GetMetadataCoreAsync(path, includeFileId, ct)`。
+     ★ **`GetMetadataAsync` 的契约没变（仍返回身份）** → `CommitProtocol`（`src/FileSync.Abstractions/Endpoints/CommitProtocol.cs:61`）
+     与 `Executor`（`src/FileSync.Engine/Plan/Executor.cs:912/1626`）的「目标被外部改动就拒绝覆盖」**照旧取身份**。
+  2. **Opt B（三次 stat → 一次）**：元数据查询由 `File.GetAttributes` + `new FileInfo().Length` +
+     `File.GetLastWriteTimeUtc`（三次系统调用）改为一次 `FileInfo`/`DirectoryInfo`。
+  3. **枚举相对路径**：删掉 `ToRelative`（substring + Trim + Replace + Parse，每条目 3~4 个中间字符串），
+     改 `CombineRelative(parent, absolute)` = `parent.Combine(Path.GetFileName(absolute))`。
+     枚举器返回的路径必然是「父绝对路径 + 分隔符 + 条目名」，取末段名与父相对路径拼一次即可，语义一致。
+  4. **摘要复核**：`src/FileSync.Engine/Scan/Scanner.cs` 的 `WithDigestAsync`
+     「哈希前」的长度/修改时间**直接用枚举时拿到的值**（不再单独取一次元数据），
+     「哈希后」改用**不取身份**的元数据变体。
+     ★ 语义论证：枚举更早 → 比较比原来**更保守** → 只会让摘要作废（这一轮多同步一次），
+     不会拿不稳定的摘要参与内容等价判断。
+- **A/B 实测**（同一数据集 12,101 条目/侧，两侧内容一致；BASE = `947048d`，NEW = 本轮工作区）：
+  - **进程内**（框架依赖 `memory-profile`，稳态第 2 轮）：
+    BASE 累计分配 **255.7 MB** / 轮耗时 **48.8 s** / WS 峰 **87.3 MB**；
+    NEW **193.9 MB（−24 %）** / **26.2 s（−46 %）** / **86.3 MB**。
+    分段：Scanning 44.5 → **21.5 s**、Scanning 分配 176.9 → **126.5 MB**；准备 53.2 → 41.9 MB；
+    Planning 25.1 → 25.2 MB（不变，判定段本来就不是大头）。
+  - **产品路径**（AOT CLI，`cli-profile` 进程外采样，**交替 3 轮**、同一数据集、等价状态目录）：
+    WS **68.0 / 67.2 / 67.3 MB → 64.1 / 63.5 / 64.1 MB**；
+    Private 56.7 / 56.5 / 56.7 MB → **54.6 / 53.7 / 54.5 MB**（WS −3.9 MB，Private −2.2 MB）。
+  - **分配探针口径**（两侧同口径、含探针自身开销）：271.7 → **225.0 MB/轮（−17 %）**。
+- **门禁**：`dotnet build FileSync.sln -c Release --nologo -v q` → 12 项目 **0 错误 / 0 警告**；
+  `dotnet test FileSync.sln --nologo -v q` → **1990 项 = 1953 通过 / 35 跳过 / 2 失败**
+  （`MemoryAcceptanceToolTests.采样器_单点样本的六口径齐全_句柄与线程为正`、
+  `IpcSessionHostTests.GetTaskStatus往返_返回单条任务`；**这两类单跑 20/20 全过** → 既有负载偶发项，
+  与本轮改动无关；基线在同机同负载下也出现过同族失败）；
+  `dotnet format FileSync.sln --verify-no-changes --no-restore` 干净。
+- **明确没做**：
+  - **Opt C（枚举改 `FileSystemEnumerable`/`FindData`）故意不做**：上一会话那版带「100 个测试红」的坑
+    （枚举后文件消失不再复核 → 死文件进索引 → 执行器前置校验失败），
+    本轮只取其中「相对路径拼接」这一段收益；**枚举等价性测试（逐项一致 / 消失文件跳过 / 身份保护不削弱）尚未补**，
+    按 §151.6 的纪律，要动枚举必须先补测试。
+  - 没有改 `docs/` 规范正文；`docs/任务计划.md` 未改（本分支无对应任务卡可勾）。
+  - 临时分配探针（`src/FileSync.Abstractions/AllocProbe.cs` 与各文件插桩）**已全部删除**，不进提交。
+  - 目标线草案仍未签署 → 下面只写「实测差距」，不写「达标」。
+- **目标线差距更新**（AOT 口径，12,101 条目/侧，稳态轮）：
+  稳态同步峰值 WS **113 MB（§149 基线）→ 64.1 MB（本轮）**，草案 ≤ 60 MB → **仍差 4.1 MB**；
+  Private 98 → 54.5 MB（草案 ≤ 40 MB，仍差 14.5 MB）；斜率与 10 万外推**待按新基线重算**。
+- **下一步**：① 补枚举等价性测试 → 再决定是否做 Opt C；
+  ② 攻 `startup:sequence`（46 MB/轮，启动序列整本读 journal + 全树找临时文件）与 `decision:plan`（26.2 MB/轮）；
+  ③ L6（每侧 `scan-*.idx` 数量上限、`plans/` 保留策略、4 处整份读回改流式）；
+  ④ L3（线程池上限 + FSW 缓冲）、L7（CI 相对量门禁）、8 MB 阈值的 CLI 开关；
+  ⑤ L5 托盘瘦身排最后（先只读原型量数字）；⑥ 目标线草案请监督者签署。
