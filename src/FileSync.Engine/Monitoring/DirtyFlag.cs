@@ -69,9 +69,10 @@ public static class DirtyFlag
                 return null;
             }
 
-            var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
-
-            var state = JsonSerializer.Deserialize(bytes, DirtyFlagJsonContext.Default.FlagPayload);
+            // 流式反序列化（L6）：不再把整份文件物化成 byte[] 再解析；
+            // 文件极小（几十字节），但这条路径每轮开头都要走，顺手消掉一份分配。
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var state = await JsonSerializer.DeserializeAsync(stream, DirtyFlagJsonContext.Default.FlagPayload, ct).ConfigureAwait(false);
 
             if (state is null)
             {

@@ -92,6 +92,61 @@ public sealed class SnapshotStore
     }
 
     /// <summary>
+    /// 从一个已落盘的源文件**流式**写入 Snapshot：复制 → 双端流式测长/校验 → 原子替换 → manifest。
+    ///
+    /// 为什么要有这个重载（L6，WORKLOG §151.6）：journal 快照可达 MB～10 MB 级，
+    /// 旧的「整份读回成 byte[] 再写」会把整份内容在内存里再物化一遍；
+    /// 快照文件本来就在磁盘上，逐块复制 + 逐块校验即可，零整份分配。
+    /// </summary>
+    public async Task<SnapshotWriteResult> WriteSnapshotAsync(long sequence, string sourcePath, CancellationToken ct)
+    {
+        Directory.CreateDirectory(_layout.SnapshotDirectory);
+
+        var finalPath = _layout.SnapshotPath(sequence);
+        var tempPath = finalPath + ".tmp";
+
+        var (expectedLength, expectedChecksum) = await MeasureAsync(sourcePath, ct).ConfigureAwait(false);
+
+        await using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamVerify.ChunkSize, FileOptions.SequentialScan))
+        await using (var target = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamVerify.ChunkSize, FileOptions.None))
+        {
+            await source.CopyToAsync(target, StreamVerify.ChunkSize, ct).ConfigureAwait(false);
+            await target.FlushAsync(ct).ConfigureAwait(false);
+            target.Flush(flushToDisk: true);
+        }
+
+        // 重新读取验证：不能只相信写入返回值。
+        var (verifiedLength, verifiedChecksum) = await MeasureAsync(tempPath, ct).ConfigureAwait(false);
+        var contentVerified = verifiedLength == expectedLength && verifiedChecksum == expectedChecksum;
+        if (!contentVerified)
+        {
+            throw new IOException($"Snapshot 校验失败：源 {expectedLength} 字节 / 0x{expectedChecksum:X8}，写入 {verifiedLength} 字节 / 0x{verifiedChecksum:X8}。");
+        }
+
+        // 发布 Snapshot 文件。manifest 此刻仍指向旧 Snapshot，旧 Snapshot 仍然可用。
+        await AtomicFileReplace.MoveAsync(tempPath, finalPath, overwrite: true, ct).ConfigureAwait(false);
+
+        var manifest = new StateManifest
+        {
+            SchemaVersion = StateManifest.CurrentSchemaVersion,
+            CurrentSnapshotSequence = sequence,
+            CurrentSnapshotFile = Path.GetFileName(finalPath),
+            CurrentSnapshotLength = verifiedLength,
+            CurrentSnapshotChecksum = verifiedChecksum,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        var manifestVerified = await WriteManifestAsync(manifest, ct).ConfigureAwait(false);
+
+        return new SnapshotWriteResult
+        {
+            Manifest = manifest,
+            ContentVerified = contentVerified,
+            ManifestVerified = manifestVerified,
+        };
+    }
+
+    /// <summary>
     /// 清理早于当前 Snapshot 的旧文件。只能在 manifest 指向新 Snapshot 之后调用。
     /// </summary>
     public Task<int> CleanupOldSnapshotsAsync(long currentSequence, CancellationToken ct)
@@ -138,8 +193,8 @@ public sealed class SnapshotStore
 
         await WriteAndFlushAsync(tempPath, bytes, ct).ConfigureAwait(false);
 
-        var readBack = await File.ReadAllBytesAsync(tempPath, ct).ConfigureAwait(false);
-        if (!readBack.AsSpan().SequenceEqual(bytes))
+        // 重新读取验证：不能只相信写入返回值。流式逐块比对，不把整份内容再物化成 byte[]（L6）。
+        if (!await StreamVerify.FileMatchesAsync(tempPath, bytes, ct).ConfigureAwait(false))
         {
             throw new IOException("状态清单重新读取校验失败，拒绝替换 manifest。");
         }

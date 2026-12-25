@@ -12,6 +12,13 @@
 
 ## 1. 当前状态（2026-12-15）
 
+- **最新一轮本地门禁（2026-12-25，§154 内存方案 v3 收尾 · 增量 2：L6 数量上限 + 流式读回）**：改了产品代码。
+  Build 12 项目 0 错误 0 警告；Test 全量 **1966 通过 / 0 失败**；format 干净。
+  ★ `StateDirectoryPolicy` 新增 `MaxScanIndexesPerSide`（3）/ `MaxPlanFiles`（5），`StateArtifactPruner`
+  新增数量上限阶段（保最新 N 份，审计理由 `count-cap`；checkpoint 引用的部分索引不参与也永不被删）；
+  4 处整份读回改流式（`StreamVerify.FileMatchesAsync` 逐块校验 ×2、journal 快照按源文件流式复制重载、
+  `DirtyFlag` 流式反序列化）。§151.6③ 死代码确认：journal 快照两方法无生产调用方，接口成员保留。
+
 - **最新一轮本地门禁（2026-12-25，§153 内存方案 v3 收尾 · 增量 1：枚举等价性测试）**：只补测试，产品代码零改动。
   Build 12 项目 0 错误 0 警告；Test 全量 **1961 通过 / 0 失败**；format 干净。
   ★ 新增 `tests/FileSync.Tests/EnumerationEquivalenceTests.cs`（6 项）：逐项一致 / 消失文件必须跳过（端点级 + 扫描级装饰器）/ 
@@ -320,7 +327,8 @@
 **后续工作直接在 `main` 上继续**，分支 `feat/memory-v2` 已归档（远端保留一份）。
 
 **v3 收尾进行中（§153 起，2026-12-25）**：增量 1 = 枚举等价性测试已落（6 项全绿，Opt C 前置纪律成立）；
-后续增量：L6（数量上限 + 流式读回）→ L3（线程池 + FSW 缓冲）→ 8 MB 阈值 CLI 开关 → L7（CI 门禁）→
+增量 2 = **L6 已落**（数量上限：每侧 `scan-*.idx` ≤ 3、`plans/` ≤ 5，4 处整份读回改流式；1966 通过 / 0 失败）；
+后续增量：L3（线程池 + FSW 缓冲，需实测耗时回退 ≤ 15%）→ 8 MB 阈值 CLI 开关 → L7（CI 门禁）→
 startup/plan 攻击与 L5 只读原型 → 目标线差距重算。
 
 **P0-3 定位 + P1 第一批已落地（§152，2026-12-25，分支 `feat/memory-v2`）**：新增 `cli-profile` / `plan-alloc`
@@ -7116,3 +7124,36 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
   `dotnet format --verify-no-changes` 干净。
 - **明确没做**：没动 Opt C（枚举仍是现实现的 `Directory.EnumerateFiles/Directories` +
   逐条 `DescribeAsync` 复核）；§152 的其余待办（L6/L3/L7/8 MB 开关/L5）未动，后续增量逐个落。
+
+### 154. 2026-12-25：内存方案 v3 收尾 · 增量 2——L6 状态目录数量上限 + 4 处整份读回改流式
+
+- **数量上限**（§151.6①）：`StateDirectoryPolicy` 新增 `MaxScanIndexesPerSide`（默认 3）与
+  `MaxPlanFiles`（默认 5，按计划 ID 计、含临时段），0 = 不限（退回旧行为）；
+  `StatePruneOptions.FromPolicy` 映射。`StateArtifactPruner` 新增 **3.5 数量上限阶段**
+  （在常规清理之后、总量上限之前，审计理由 `count-cap`）：
+  - 每侧扫描索引保留**最新 3 份**，更旧的清掉；计划保留**最新 5 个**（整组清，不留孤儿临时段）；
+  - **纪律②细化为可审计的判定**（这是本轮唯一的语义放宽，如实记录）：数量上限触及的清理
+    可以动年龄门槛内的文件——依据是「唯一有读方的永远是最新一份」：预览读的是
+    `preview/<runId>.jsonl` 派生物（`SyncRunManager.BuildPreviewAsync`，不读 `scan-*.idx`）、
+    改名配对读的是扫描器自维护的 `previous/previous.idx` 副本（`SyncEngine.ScanBothAsync` 先复制再扫）、
+    checkpoint 引用的部分索引**不参与上限也永不被删**。极端竞态删到在读文件的后果是
+    一次预览/配对失败重扫，不是数据错。三条纪律的「只删自己命名 + 删了写审计」原样保留。
+  - 动机数字（§151.6 实测）：高频会话在年龄门槛保护下堆出每侧 12 份 `scan-*.idx`
+    （2.45 MB/份）+ 17 份计划（最大 3.8 MB）= 状态目录 74 MB；总量上限 4 GB 对此太松。
+- **整份读回改流式**（§151.6②，4 处）：
+  1. `ScanCheckpoint.WriteAsync` 的读回校验 → 新增 `FileSync.Storage.StreamVerify.FileMatchesAsync`
+     （64 KB 逐块比对，不再物化整份 `byte[]`）；
+  2. `SnapshotStore.WriteManifestAsync` 的读回校验 → 同上；
+  3. `JournalStateStore.WriteSnapshotAsync`（journal 快照 MB～10 MB 级）→
+     `SnapshotStore` 新增**按源文件流式复制**的重载 `WriteSnapshotAsync(sequence, sourcePath, ct)`
+     （逐块复制 + 双端 `MeasureAsync` 校验，零整份分配），字节版重载原样保留（`tools/` 在用）；
+  4. `DirtyFlag.ReadAsync` → `JsonSerializer.DeserializeAsync` 直接流式反序列化。
+- **死代码确认**（§151.6③）：`JournalStateStore.WriteSnapshotAsync(IAsyncEnumerable<StateRecord>)` /
+  `GetCurrentSnapshotAsync` 在 `src/` **无生产调用方**（只有 `IStateStore` 接口与测试假件引用；
+  `tools/FileSync.Experiments/JournalFaultCommand` 调的是字节版 `SnapshotStore.WriteSnapshotAsync`）。
+  结论：**接口契约成员，保留不删**；流式化照做（读回不再是整份 `byte[]`）。
+- **测试**：`StatePruneTests` 新增 5 项——每侧超上限保最新 3 / 逐侧独立计数 /
+  checkpoint 部分索引不参与也不被删 / 计划超 5 整组清含 `.dir-delete` / 上限设 0 退回旧行为。
+- **门禁**：build 12 项目 0 错 0 警；test 全量 **1966 通过 / 0 失败**；format 干净。
+- **明确没做**：CLI / UI / `status` 的数量上限入口（§151.6 只要求策略生效；要暴露时按 #32 的
+  做法加选项与字段）；溢写段不设数量上限（本身用完即清）。

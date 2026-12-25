@@ -411,19 +411,152 @@ public sealed class StatePruneTests : IDisposable
         }
     }
 
+    // ---------------------------------------------------------------- 数量上限（L6）
+
+    [Fact]
+    public async Task 每侧索引数量超上限_保留最新三份_更旧的即使新鲜也清()
+    {
+        // 5 份都在年龄门槛内（模拟高频轮次）：常规清理动不了它们，数量上限必须能兜住。
+        var paths = new List<string>();
+        for (var i = 1; i <= 5; i++)
+        {
+            paths.Add(WriteIndex("a", i.ToString("X").PadLeft(32, '0'), 128, minutesOld: i));
+        }
+
+        var result = await PruneAsync(new StatePruneOptions { DataRoot = _root });
+
+        // 保留最新 3 份（minutesOld 1/2/3），清掉更旧的 2 份。
+        Assert.True(File.Exists(paths[0]));
+        Assert.True(File.Exists(paths[1]));
+        Assert.True(File.Exists(paths[2]));
+        Assert.False(File.Exists(paths[3]));
+        Assert.False(File.Exists(paths[4]));
+        Assert.Equal(2, result.DeletedCount);
+        Assert.All(result.Deleted, d => Assert.Equal(StateArtifactPruner.ReasonCountCap, d.Reason));
+        Assert.All(result.Deleted, d => Assert.Equal(StateArtifactKind.ScanIndex, d.Kind));
+    }
+
+    [Fact]
+    public async Task 数量上限_每侧独立计数()
+    {
+        for (var i = 1; i <= 5; i++)
+        {
+            WriteIndex("a", i.ToString("X").PadLeft(32, '0'), 128, minutesOld: i);
+        }
+
+        for (var i = 1; i <= 2; i++)
+        {
+            WriteIndex("b", (i + 10).ToString("X").PadLeft(32, '0'), 128, minutesOld: i);
+        }
+
+        var result = await PruneAsync(new StatePruneOptions { DataRoot = _root });
+
+        // a 侧清 2 份；b 侧 2 ≤ 3 一份不动。
+        Assert.Equal(2, result.DeletedCount);
+        Assert.Equal(3, Directory.GetFiles(Path.Combine(_root, "scans", "a"), "scan-*.idx").Length);
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(_root, "scans", "b"), "scan-*.idx").Length);
+    }
+
+    [Fact]
+    public async Task checkpoint保护的部分索引_不参与数量上限也不被清()
+    {
+        var partial = WriteIndex("a", "33333333333333333333333333333333", 512, hoursOld: 5);
+        await ScanCheckpoint.WriteAsync(
+            Path.Combine(_root, "scans", "a", "scan.ckpt"),
+            new ScanCheckpointData
+            {
+                EpochId = Guid.Parse("33333333333333333333333333333333"),
+                EndpointId = "endpoint-a",
+                RootIdentity = "root-a",
+                NameComparison = "OrdinalIgnoreCase",
+                ScannerVersion = "1.1",
+                PartialIndexFileName = Path.GetFileName(partial),
+                ObservedEntryCount = 3,
+                CompletedDirectoryCount = 1,
+                CompletedDirectoryPrefix = [string.Empty],
+            },
+            CancellationToken.None);
+
+        for (var i = 1; i <= 3; i++)
+        {
+            WriteIndex("a", i.ToString("X").PadLeft(32, '0'), 128, minutesOld: i);
+        }
+
+        var result = await PruneAsync(new StatePruneOptions { DataRoot = _root });
+
+        // 受保护的部分索引不算进 N：3 份普通索引都在上限内，一份不删；部分索引照旧受保护。
+        Assert.True(File.Exists(partial));
+        Assert.Equal(0, result.DeletedCount);
+    }
+
+    [Fact]
+    public async Task 计划数量超上限_保留最新五个_整组清含临时段()
+    {
+        var ids = new List<string>();
+        for (var i = 1; i <= 7; i++)
+        {
+            ids.Add(i.ToString("X").PadLeft(32, '0'));
+            WritePlan(ids[^1], 1000, hoursOld: 8 - i);
+        }
+
+        // 最旧那个计划还留着一个 .dir-delete 临时段：整组清，不能只删正式文件留下孤儿段。
+        var oldestTemp = Path.Combine(_root, "plans", $"plan-{ids[0]}.plan.dir-delete");
+        Directory.CreateDirectory(Path.GetDirectoryName(oldestTemp)!);
+        await File.WriteAllTextAsync(oldestTemp, "temp");
+        File.SetLastWriteTimeUtc(oldestTemp, DateTime.UtcNow.AddHours(-8));
+
+        var result = await PruneAsync(new StatePruneOptions { DataRoot = _root });
+
+        // 保留最新 5 个计划，清掉最旧 2 个（含临时段）。
+        Assert.False(File.Exists(Path.Combine(_root, "plans", $"plan-{ids[0]}.plan")));
+        Assert.False(File.Exists(oldestTemp));
+        Assert.False(File.Exists(Path.Combine(_root, "plans", $"plan-{ids[1]}.plan")));
+        for (var i = 2; i < 7; i++)
+        {
+            Assert.True(File.Exists(Path.Combine(_root, "plans", $"plan-{ids[i]}.plan")));
+        }
+
+        Assert.Equal(3, result.DeletedCount);
+        Assert.All(result.Deleted, d => Assert.Equal(StateArtifactPruner.ReasonCountCap, d.Reason));
+    }
+
+    [Fact]
+    public async Task 数量上限设零_退回只按总量与常规清理()
+    {
+        for (var i = 1; i <= 5; i++)
+        {
+            WriteIndex("a", i.ToString("X").PadLeft(32, '0'), 128, minutesOld: i);
+        }
+
+        var stale = WriteIndex("a", "F0000000000000000000000000000000", 128, hoursOld: 2);
+
+        var result = await PruneAsync(new StatePruneOptions
+        {
+            DataRoot = _root,
+            MaxScanIndexesPerSide = 0,
+            MaxPlanFiles = 0,
+        });
+
+        // 上限关掉：常规清理仍删旧索引（stale），年龄门槛内的一律不动（旧行为）。
+        Assert.False(File.Exists(stale));
+        Assert.Equal(StateArtifactPruner.ReasonStaleIndex, result.Deleted[0].Reason);
+        Assert.Equal(1, result.DeletedCount);
+        Assert.Equal(5, Directory.GetFiles(Path.Combine(_root, "scans", "a"), "scan-*.idx").Length);
+    }
+
     // ---------------------------------------------------------------- 辅助
 
     private Task<StatePruneResult> PruneAsync(StatePruneOptions options) =>
         StateArtifactPruner.PruneAsync(options, null, TaskId, CancellationToken.None);
 
-    private string WriteIndex(string side, string epoch, int size, int hoursOld)
+    private string WriteIndex(string side, string epoch, int size, int hoursOld = 0, int minutesOld = 0)
     {
         var directory = Path.Combine(_root, "scans", side);
         Directory.CreateDirectory(directory);
 
         var path = Path.Combine(directory, $"scan-{epoch}.idx");
         File.WriteAllBytes(path, new byte[size]);
-        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-hoursOld));
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-hoursOld).AddMinutes(-minutesOld));
 
         return path;
     }

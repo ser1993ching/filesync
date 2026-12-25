@@ -218,7 +218,7 @@ public sealed class JournalStateStore : IStateStore, IDisposable
                     stream.Flush(flushToDisk: true);
                 }
 
-                var result = await _snapshots.WriteSnapshotAsync(sequence, await File.ReadAllBytesAsync(tempPath, ct).ConfigureAwait(false), ct)
+                var result = await _snapshots.WriteSnapshotAsync(sequence, tempPath, ct)
                     .ConfigureAwait(false);
 
                 return new StateSnapshotInfo

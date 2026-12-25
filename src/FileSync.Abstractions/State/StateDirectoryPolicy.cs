@@ -34,6 +34,12 @@ public sealed record StateDirectoryPolicy
     /// <summary>单次清理文件数上限的默认值：200。</summary>
     public const int DefaultMaxFilesPerPass = 200;
 
+    /// <summary>每侧扫描索引数量上限的默认值：3。</summary>
+    public const int DefaultMaxScanIndexesPerSide = 3;
+
+    /// <summary>计划文件（按计划 ID 计）数量上限的默认值：5。</summary>
+    public const int DefaultMaxPlanFiles = 5;
+
     /// <summary>
     /// 状态目录总量上限（字节）；超过时按最旧优先清理。0 表示不限。
     /// </summary>
@@ -47,4 +53,18 @@ public sealed record StateDirectoryPolicy
 
     /// <summary>单次清理最多删除的文件数（限制单轮的工作量与风险）。</summary>
     public int MaxFilesPerPass { get; init; } = DefaultMaxFilesPerPass;
+
+    /// <summary>
+    /// 每侧扫描索引（<c>scans/&lt;侧&gt;/scan-&lt;32hex&gt;.idx</c>）的数量上限：超出时保留最新 N 份、清掉更旧的。
+    /// 实测（WORKLOG §151.6）一轮高频会话在年龄门槛保护下堆出每侧 12 份（2.45 MB/份），
+    /// 总量上限（4 GB）对这种「份数堆积」太松。0 表示不限（退回只按总量清理）。
+    /// </summary>
+    public int MaxScanIndexesPerSide { get; init; } = DefaultMaxScanIndexesPerSide;
+
+    /// <summary>
+    /// 计划文件（<c>plans/plan-&lt;32hex&gt;.plan</c>，按计划 ID 计，含其临时段）的数量上限：
+    /// 超出时保留最新 N 个计划、清掉更旧的。实测同一会话堆出 17 份（最大 3.8 MB）。
+    /// 0 表示不限（退回只按总量清理）。
+    /// </summary>
+    public int MaxPlanFiles { get; init; } = DefaultMaxPlanFiles;
 }

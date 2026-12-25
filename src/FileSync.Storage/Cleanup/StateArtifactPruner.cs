@@ -41,6 +41,12 @@ public sealed record StatePruneOptions
     /// <summary>单次清理最多删多少个文件（同时限制审计记录条数，防止 journal 被撑爆）。</summary>
     public int MaxFilesPerPass { get; init; } = StateDirectoryPolicy.DefaultMaxFilesPerPass;
 
+    /// <summary>每侧扫描索引数量上限（超出保留最新 N 份）；0 = 不限。</summary>
+    public int MaxScanIndexesPerSide { get; init; } = StateDirectoryPolicy.DefaultMaxScanIndexesPerSide;
+
+    /// <summary>计划文件（按计划 ID 计）数量上限（超出保留最新 N 个）；0 = 不限。</summary>
+    public int MaxPlanFiles { get; init; } = StateDirectoryPolicy.DefaultMaxPlanFiles;
+
     /// <summary>
     /// 「不在使用中」的判定门槛：最后修改时间落在门槛内的文件一律**视为在用，不删**。
     ///
@@ -74,6 +80,8 @@ public sealed record StatePruneOptions
             MaxTotalBytes = policy.MaxTotalBytes,
             MaxFilesPerPass = policy.MaxFilesPerPass,
             MinimumAge = TimeSpan.FromMinutes(policy.MinimumAgeMinutes),
+            MaxScanIndexesPerSide = policy.MaxScanIndexesPerSide,
+            MaxPlanFiles = policy.MaxPlanFiles,
         };
     }
 }
@@ -141,9 +149,11 @@ public sealed record StatePruneResult
 ///       （<see cref="StateRecordType.StateArtifactPruned"/>），与永久删除审计同一纪律。</item>
 /// </list>
 ///
-/// 清理分两步：
+/// 清理分三步：
 /// <list type="number">
 /// <item>**常规**：删掉不再被使用的旧扫描索引（上一轮 / 上上轮的产物）；</item>
+/// <item>**数量上限**（L6）：每侧扫描索引保留最新 N 份、计划保留最新 N 个，
+///       更旧的即使还在年龄门槛内也清（总量上限对「份数堆积」太松，WORKLOG §151.6）；</item>
 /// <item>**超上限**：总量超过 <see cref="StatePruneOptions.MaxTotalBytes"/> 时，
 ///       按最旧优先继续清理自己生成的产物（计划文件 / 溢写段 / 剩余索引）。</item>
 /// </list>
@@ -155,6 +165,9 @@ public static class StateArtifactPruner
 
     /// <summary>删除理由：状态目录总量超上限，按最旧清理。</summary>
     public const string ReasonOverLimit = "over-limit";
+
+    /// <summary>删除理由：数量上限（保留最新 N 份，更旧的清掉，即使还在年龄门槛内）。</summary>
+    public const string ReasonCountCap = "count-cap";
 
     /// <summary>checkpoint 文件名（<c>scan.ckpt</c>）。</summary>
     private const string CheckpointFileName = "scan" + ScanCheckpoint.FileExtension;
@@ -194,6 +207,10 @@ public static class StateArtifactPruner
         var skipped = new List<string>();
         long totalBytes = 0;
 
+        // 数量上限（L6）要看**全部**自己的产物（含年龄门槛内的与 checkpoint 引用的），
+        // 否则保不出「最新 N 份」：门槛内的不删但要计数。
+        var classified = new List<Candidate>();
+
         foreach (var file in EnumerateFilesSafe(root))
         {
             ct.ThrowIfCancellationRequested();
@@ -211,6 +228,15 @@ public static class StateArtifactPruner
             {
                 continue;
             }
+
+            var candidate = new Candidate(
+                file,
+                kind.Value,
+                info.Length,
+                info.LastWriteTimeUtc,
+                Side: kind.Value == StateArtifactKind.ScanIndex ? ScanSideOf(root, file) : string.Empty,
+                PlanId: kind.Value == StateArtifactKind.Plan ? PlanIdFromName(Path.GetFileName(file)) ?? string.Empty : string.Empty);
+            classified.Add(candidate);
 
             if (protectedPaths.Contains(file))
             {
@@ -234,7 +260,7 @@ public static class StateArtifactPruner
                 continue;
             }
 
-            candidates.Add(new Candidate(file, kind.Value, info.Length, info.LastWriteTimeUtc));
+            candidates.Add(candidate);
         }
 
         var overLimitBefore = options.MaxTotalBytes > 0 && totalBytes > options.MaxTotalBytes;
@@ -257,6 +283,78 @@ public static class StateArtifactPruner
             {
                 budget--;
                 deletedBytes += candidate.Bytes;
+            }
+        }
+
+        // 3.5 数量上限（L6，WORKLOG §151.6）：总量上限（默认 4 GB）对「份数堆积」太松 ——
+        // 实测一轮高频会话堆出每侧 12 份扫描索引（2.45 MB/份）+ 17 份计划（最大 3.8 MB）= 状态目录 74 MB。
+        // 规则：每组保留最新 N 份，更旧的**即使还在年龄门槛内**也清（审计理由 count-cap）。
+        //
+        // 为什么可以动年龄门槛内的文件：唯一有读方的永远是**最新一份** ——
+        // 预览流程读的是 preview/&lt;runId&gt;.jsonl 派生物（Host 在轮内生成，不读 scan-*.idx）；
+        // 改名配对读的是扫描器自己维护的 previous/previous.idx 副本（SyncEngine.ScanBothAsync 先复制再扫）；
+        // checkpoint 引用的部分索引已在上面的保护名单里，不参与本阶段、也不计入 N。
+        // 数据安全不受影响：删错（极端竞态下删到在读的）的后果是那一次预览/配对失败重扫，不是数据错。
+        if (budget > 0 && (options.MaxScanIndexesPerSide > 0 || options.MaxPlanFiles > 0))
+        {
+            var capDeleted = new HashSet<string>(deleted.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
+
+            // 扫描索引：每侧保留最新 N 份（checkpoint 引用的部分索引不参与、永不被删）。
+            if (options.MaxScanIndexesPerSide > 0)
+            {
+                foreach (var side in classified
+                    .Where(c => c.Kind == StateArtifactKind.ScanIndex
+                        && !capDeleted.Contains(c.Path)
+                        && !protectedPaths.Contains(c.Path))
+                    .GroupBy(c => c.Side, StringComparer.Ordinal))
+                {
+                    foreach (var victim in side
+                        .OrderByDescending(c => c.LastWriteUtc, DateTimeOffsetComparer.Instance)
+                        .Skip(options.MaxScanIndexesPerSide))
+                    {
+                        if (budget <= 0)
+                        {
+                            break;
+                        }
+
+                        if (await TryDeleteAsync(victim, StateArtifactKind.ScanIndex, ReasonCountCap, journal, taskId, now, deleted, failed, ct).ConfigureAwait(false))
+                        {
+                            budget--;
+                            deletedBytes += victim.Bytes;
+                            capDeleted.Add(victim.Path);
+                        }
+                    }
+                }
+            }
+
+            // 计划：按计划 ID 计数，保留最新 N 个计划，更旧的整组清（含 .tmp / .dir-delete 临时段）。
+            if (options.MaxPlanFiles > 0 && budget > 0)
+            {
+                var planGroups = classified
+                    .Where(c => c.Kind == StateArtifactKind.Plan
+                        && !capDeleted.Contains(c.Path)
+                        && !protectedPaths.Contains(c.Path))
+                    .GroupBy(c => c.PlanId, StringComparer.Ordinal)
+                    .OrderByDescending(g => g.Max(c => c.LastWriteUtc).Ticks)
+                    .ToList();
+
+                for (var index = options.MaxPlanFiles; index < planGroups.Count && budget > 0; index++)
+                {
+                    foreach (var victim in planGroups[index].OrderBy(c => c.LastWriteUtc, DateTimeOffsetComparer.Instance))
+                    {
+                        if (budget <= 0)
+                        {
+                            break;
+                        }
+
+                        if (await TryDeleteAsync(victim, StateArtifactKind.Plan, ReasonCountCap, journal, taskId, now, deleted, failed, ct).ConfigureAwait(false))
+                        {
+                            budget--;
+                            deletedBytes += victim.Bytes;
+                            capDeleted.Add(victim.Path);
+                        }
+                    }
+                }
             }
         }
 
@@ -446,12 +544,26 @@ public static class StateArtifactPruner
         && name.EndsWith(".idx", StringComparison.Ordinal)
         && IsHex32(name.AsSpan(5, name.Length - 9));
 
-    /// <summary><c>plan-&lt;32 位十六进制&gt;.plan</c>（可带 <c>.tmp</c> / <c>.dir-delete</c> 后缀）。</summary>
-    private static bool IsPlanName(string name)
+    /// <summary>扫描索引所属的侧（<c>scans/&lt;侧&gt;/scan-*.idx</c> 的第二段）。</summary>
+    private static string ScanSideOf(string root, string path)
+    {
+        var relative = Path.GetRelativePath(root, path);
+        var segments = relative.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        return segments.Length >= 2 ? segments[1] : string.Empty;
+    }
+
+    /// <summary>
+    /// 从计划文件名取计划 ID（<c>plan-&lt;32 位十六进制&gt;</c>，剥掉 .plan / .tmp / .dir-delete 后缀）；
+    /// 不是本工具的计划命名返回 null。
+    /// </summary>
+    private static string? PlanIdFromName(string name)
     {
         if (!name.StartsWith("plan-", StringComparison.Ordinal))
         {
-            return false;
+            return null;
         }
 
         var rest = name.AsSpan(5);
@@ -472,11 +584,15 @@ public static class StateArtifactPruner
 
         if (!rest.EndsWith(".plan", StringComparison.Ordinal))
         {
-            return false;
+            return null;
         }
 
-        return IsHex32(rest[..^".plan".Length]);
+        var id = rest[..^".plan".Length];
+        return IsHex32(id) ? new string(id) : null;
     }
+
+    /// <summary><c>plan-&lt;32 位十六进制&gt;.plan</c>（可带 <c>.tmp</c> / <c>.dir-delete</c> 后缀）。</summary>
+    private static bool IsPlanName(string name) => PlanIdFromName(name) is not null;
 
     /// <summary>是不是 32 位十六进制（GUID 的 <c>N</c> 格式）。</summary>
     private static bool IsHex32(ReadOnlySpan<char> value)
@@ -547,8 +663,8 @@ public static class StateArtifactPruner
         }
     }
 
-    /// <summary>候选产物。</summary>
-    private sealed record Candidate(string Path, StateArtifactKind Kind, long Bytes, DateTimeOffset LastWriteUtc);
+    /// <summary>候选产物（Side / PlanId 供数量上限分组用；不相关种类为空串）。</summary>
+    private sealed record Candidate(string Path, StateArtifactKind Kind, long Bytes, DateTimeOffset LastWriteUtc, string Side, string PlanId);
 
     /// <summary>审计载荷（源生成 JSON，见 <see cref="StorageJsonContext"/>）。</summary>
     internal sealed record StateArtifactPrunedPayload

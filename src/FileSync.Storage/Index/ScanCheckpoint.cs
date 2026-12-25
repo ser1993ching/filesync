@@ -199,9 +199,8 @@ public static class ScanCheckpoint
             stream.Flush(flushToDisk: true);
         }
 
-        // 重新读取验证：不能只相信写入返回值。
-        var readBack = await File.ReadAllBytesAsync(tempPath, ct).ConfigureAwait(false);
-        if (!readBack.AsSpan().SequenceEqual(bytes))
+        // 重新读取验证：不能只相信写入返回值。流式逐块比对，不把整份内容再物化成 byte[]（L6）。
+        if (!await StreamVerify.FileMatchesAsync(tempPath, bytes, ct).ConfigureAwait(false))
         {
             SafeDelete(tempPath);
             throw new IOException("扫描 checkpoint 重新读取校验失败，拒绝替换。");
