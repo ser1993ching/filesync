@@ -29,6 +29,8 @@ public static class Program
             "memory-profile" => await MemoryProfileCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "memory-profile-worker" => await MemoryProfileCommand.RunWorkerAsync(rest, Console.Out).ConfigureAwait(false),
             "journal-cost" => await JournalCostCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "cli-profile" => await CliProfileCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "plan-alloc" => await PlanAllocCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
             "lease-file" => await LeaseFileCommand.Run(rest, Console.Out).ConfigureAwait(false),
@@ -71,6 +73,8 @@ public static class Program
         writer.WriteLine("  memory-profile --root <目录> [--files N] [--rounds R] 分阶段内存剖析（定位峰值涨在哪个阶段）");
         writer.WriteLine("  memory-profile-worker --spec <文件>          分阶段剖析的测量进程（由父进程派发）");
         writer.WriteLine("  journal-cost --root <目录>                 启动阶段成本拆解（journal 相关动作逐项计时）");
+        writer.WriteLine("  cli-profile --exe <Host.exe> --data-root <目录> --task-id <任务>   进程外 CLI 内存剖析（50 ms 采样 WS/Private）");
+        writer.WriteLine("  plan-alloc --plan <计划文件> [--index <扫描索引>]  状态文件读回的分配单价");
         writer.WriteLine("  commit-recovery --root <目录> [--mode atomic|degraded]  提交协议崩溃注入与恢复");
         writer.WriteLine("  lease-file --root <目录> | --unc-server <主机> --unc-share <共享>");
         writer.WriteLine("                                             产品租约实现的真机验收（并发抢占 / 过期接管 / 锁互斥）");
