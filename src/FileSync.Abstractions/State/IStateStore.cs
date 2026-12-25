@@ -149,6 +149,35 @@ public sealed record StateRecoveryReport
 }
 
 /// <summary>
+/// journal 收敛（压缩）结果。
+///
+/// 「收敛」= 丢弃已完成操作的过程记录，只保留未收敛操作与必须留存的证据记录。
+/// </summary>
+public sealed record StateCompactionResult
+{
+    /// <summary>实现是否支持收敛（内存态实现不支持，返回 false）。</summary>
+    public bool Supported { get; init; } = true;
+
+    /// <summary>是否真的重写了 journal（false = 没到阈值或没东西可丢）。</summary>
+    public bool Performed { get; init; }
+
+    /// <summary>收敛前的字节数。</summary>
+    public long BytesBefore { get; init; }
+
+    /// <summary>收敛后的字节数。</summary>
+    public long BytesAfter { get; init; }
+
+    /// <summary>收敛前的记录数。</summary>
+    public int RecordsBefore { get; init; }
+
+    /// <summary>收敛后的记录数。</summary>
+    public int RecordsAfter { get; init; }
+
+    /// <summary>被整组保留的未收敛操作数。</summary>
+    public int UnresolvedOperations { get; init; }
+}
+
+/// <summary>
 /// 状态存储契约：纯托管 Journal + Snapshot，不引入 SQLite。
 /// 状态提交者串行追加；扫描器、哈希器、传输 Worker 不得直接写 Base。
 /// </summary>
@@ -175,4 +204,22 @@ public interface IStateStore
 
     /// <summary>校验 journal 与 snapshot 一致性，并报告需要恢复的操作。</summary>
     ValueTask<StateRecoveryReport> RecoverAsync(CancellationToken ct);
+
+    /// <summary>
+    /// 按阈值收敛（压缩）journal：丢弃已完成操作的过程记录，保留未收敛操作与证据记录。
+    ///
+    /// ### 语义约定
+    ///
+    /// - <paramref name="minBytes"/> &lt;= 0 或文件小于阈值 → 不做重写，只回报现状；
+    /// - 收敛**不得**丢未收敛操作的证据，也不得改写已写记录的内容；
+    /// - 本方法**可以抛异常**（例如 journal 中间损坏时禁止收敛）：调用方负责降级为「记诊断、跳过」。
+    ///
+    /// 默认实现返回 <see cref="StateCompactionResult.Supported"/> = false：
+    /// 不支持收敛的状态存储（内存态实现）无需改代码。
+    /// </summary>
+    ValueTask<StateCompactionResult> CompactIfNeededAsync(
+        string taskId,
+        long minBytes,
+        CancellationToken ct) =>
+        new(new StateCompactionResult { Supported = false });
 }

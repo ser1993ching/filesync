@@ -183,6 +183,31 @@ public sealed record SyncEngineOptions
     /// 可能正被预览流程读取（预览轮次不拿租约）。
     /// </summary>
     public StatePruneOptions? StatePrune { get; init; }
+
+    /// <summary>
+    /// journal 自动收敛阈值（字节；2026-12-25 内存优化 L1）。
+    ///
+    /// ### 为什么需要
+    ///
+    /// journal 是**只增不减**的：一轮 1 万文件约 +1.15 MB，15 分钟一轮约 +110 MB/天。
+    /// 实测：journal 5.4 MB 时进程 WS 51.3 MB、10.2 MB 时 69.7–86.6 MB；
+    /// 手动压缩后回落到 51.3 MB —— 这不是泄漏，是**历史未收敛**。
+    ///
+    /// ### 口径
+    ///
+    /// - 阈值 &lt;= 0 = **关闭**自动收敛（默认给 8 MB）；
+    /// - 收敛在**轮次末尾**做（此时 journal 本轮不再写入）；
+    /// - 收敛**失败只记诊断，不中断本轮同步**（用户 2026-12-25 拍板：「只记诊断跳过」）；
+    /// - 收敛保留未收敛操作与证据记录（<c>JournalCompactor</c> 已保证压缩前后未收敛集合一致）。
+    ///
+    /// ### 为什么默认是 8 MB
+    ///
+    /// 实测（docs/experiments/31）：journal 5.4 MB 时进程 WS 51.3 MB、10.2 MB 时 69.7–86.6 MB，
+    /// 即**峰值大致随 journal 体积线性涨**（约 3 倍放大，因为每轮要整本重放）。
+    /// 8 MB → 峰值贡献约 24 MB；再大就压不住了。
+    /// 代价是每轮多一次重放+重写 —— 相对它压住的峰值，这笔买卖划算。
+    /// </summary>
+    public long JournalCompactThresholdBytes { get; init; } = 8L * 1024 * 1024;
 }
 
 /// <summary>
@@ -345,6 +370,47 @@ public sealed record SyncRunResult
     /// null = 本轮没配瘦身（<see cref="SyncEngineOptions.StatePrune"/> 为 null）。
     /// </summary>
     public StatePruneResult? StatePrune { get; init; }
+
+    /// <summary>
+    /// 本轮末尾的 journal 收敛报告（内存优化 L1）。
+    ///
+    /// null = 本轮没配自动收敛（阈值 &lt;= 0）。
+    /// </summary>
+    public JournalMaintenanceReport? JournalMaintenance { get; init; }
+}
+
+/// <summary>
+/// 一轮末尾的 journal 维护（收敛）报告。
+///
+/// 为什么要单独一个报告而不是塞进执行摘要：收敛是**维护动作**，
+/// 它的成败**不代表同步成败**（用户 2026-12-25 拍板：失败只记诊断、跳过）。
+/// 把它单列出来，调用方才能既报告结果、又不会因为收敛失败把整轮标成失败。
+/// </summary>
+public sealed record JournalMaintenanceReport
+{
+    /// <summary>状态存储是否支持收敛（内存态实现不支持）。</summary>
+    public bool Supported { get; init; }
+
+    /// <summary>是否真的重写了 journal（false = 没到阈值或没东西可丢）。</summary>
+    public bool Performed { get; init; }
+
+    /// <summary>收敛前的字节数。</summary>
+    public long BytesBefore { get; init; }
+
+    /// <summary>收敛后的字节数。</summary>
+    public long BytesAfter { get; init; }
+
+    /// <summary>收敛前的记录数。</summary>
+    public int RecordsBefore { get; init; }
+
+    /// <summary>收敛后的记录数。</summary>
+    public int RecordsAfter { get; init; }
+
+    /// <summary>被整组保留的未收敛操作数。</summary>
+    public int UnresolvedOperations { get; init; }
+
+    /// <summary>诊断信息（收敛失败时写在这里，**不影响本轮同步结果**）。</summary>
+    public IReadOnlyList<string> Diagnostics { get; init; } = [];
 }
 
 /// <summary>
@@ -996,6 +1062,15 @@ public sealed class SyncEngine
             throw new EndpointSideFailureException(UnknownSide, ex);
         }
 
+        // ★ 轮次末尾：journal 收敛（内存优化 L1）。
+        //
+        // 为什么放在轮末而不是轮首：轮末 journal 本轮不再写入，压缩不与追加抢写锁；
+        // 而且「一轮写完再收拾」正是 journal 增长的本源（一轮 +1.15 MB/万文件）。
+        //
+        // 失败处置：**只记诊断，不中断**（用户 2026-12-25 拍板）。
+        // 收敛是维护动作，不是同步结果的一部分 —— 它坏了，这轮同步仍然是好的。
+        var maintenance = await CompactJournalIfNeededAsync(task, journal, ct).ConfigureAwait(false);
+
         return new SyncRunResult
         {
             ScanA = scanA,
@@ -1017,7 +1092,60 @@ public sealed class SyncEngine
             LeaseId = lease?.LeaseId,
             LeaseVerifiedBeforeExecution = lease is not null,
             ObservationFingerprint = fingerprint,
+            JournalMaintenance = maintenance,
         };
+    }
+
+    /// <summary>
+    /// 按阈值收敛 journal（内存优化 L1）。
+    ///
+    /// ### 失败处置：只记诊断，跳过
+    ///
+    /// 用户 2026-12-25 拍板：收敛失败**不得**中断同步。理由：
+    /// 收敛只影响「journal 多大」，不影响「这轮同步对不对」；
+    /// 把它变成硬失败，等于让一个维护动作把一次成功的同步打成失败。
+    ///
+    /// 因此这里捕获所有非致命异常（除 OOM / 栈溢出），
+    /// 把原因写进 <see cref="JournalMaintenanceReport.Diagnostics"/>。
+    /// </summary>
+    private async Task<JournalMaintenanceReport> CompactJournalIfNeededAsync(
+        SyncTask task,
+        IStateStore journal,
+        CancellationToken ct)
+    {
+        var threshold = _options.JournalCompactThresholdBytes;
+        if (threshold <= 0)
+        {
+            return new JournalMaintenanceReport { Supported = false };
+        }
+
+        try
+        {
+            var result = await journal.CompactIfNeededAsync(task.TaskId, threshold, ct).ConfigureAwait(false);
+
+            return new JournalMaintenanceReport
+            {
+                Supported = result.Supported,
+                Performed = result.Performed,
+                BytesBefore = result.BytesBefore,
+                BytesAfter = result.BytesAfter,
+                RecordsBefore = result.RecordsBefore,
+                RecordsAfter = result.RecordsAfter,
+                UnresolvedOperations = result.UnresolvedOperations,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            return new JournalMaintenanceReport
+            {
+                Supported = true,
+                Diagnostics = [$"journal 收敛失败（已跳过，不影响本轮同步结果）：{ex.Message}"],
+            };
+        }
     }
 
     /// <summary>

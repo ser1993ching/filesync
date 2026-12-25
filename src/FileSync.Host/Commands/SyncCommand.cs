@@ -556,6 +556,25 @@ public static class SyncCommand
             lines.Add(result.Execution.BaseAdvanced ? "基线已推进。" : "基线未推进。");
         }
 
+        // journal 收敛（内存优化 L1）：做了要说，失败也要说（但不把本轮改成失败）。
+        //
+        // 为什么失败不改成失败：收敛只影响「journal 多大」，不影响「这轮同步对不对」
+        // （用户 2026-12-25 拍板：只记诊断跳过）。
+        if (result.JournalMaintenance is { } maintenance)
+        {
+            if (maintenance.Performed)
+            {
+                lines.Add(
+                    $"journal 已收敛：{SizeOptions.Format(maintenance.BytesBefore)} → {SizeOptions.Format(maintenance.BytesAfter)}"
+                    + $"（记录 {maintenance.RecordsBefore} → {maintenance.RecordsAfter}，保留未收敛操作 {maintenance.UnresolvedOperations} 个）。");
+            }
+
+            foreach (var diagnostic in maintenance.Diagnostics)
+            {
+                lines.Add($"⚠ {diagnostic}");
+            }
+        }
+
         if (result.Plan.AttentionPaths.Count > 0)
         {
             lines.Add($"需人工关注 {result.Plan.AttentionPaths.Count} 条（跳过项）：");

@@ -93,6 +93,54 @@ public sealed class JournalStateStore : IStateStore, IDisposable
         }
     }
 
+    /// <summary>
+    /// 按阈值收敛 journal（2026-12-25 内存优化 L1）。
+    ///
+    /// 为什么需要：journal 只增不减 —— 一轮 1 万文件约 +1.15 MB，15 分钟一轮约 +110 MB/天。
+    /// 实测：journal 5.4 MB 时进程 WS 51.3 MB、10.2 MB 时 69.7–86.6 MB。
+    /// 收敛（压缩）后回落到 51.3 MB。
+    ///
+    /// 这里只做「体积超阈值才收敛」的门控；真正的收敛逻辑在
+    /// <see cref="JournalCompactor"/>（已验证：压缩前后**未收敛操作集合完全一致**）。
+    /// </summary>
+    public async ValueTask<StateCompactionResult> CompactIfNeededAsync(
+        string taskId,
+        long minBytes,
+        CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(taskId);
+
+        if (minBytes <= 0 || !File.Exists(JournalPath))
+        {
+            return new StateCompactionResult { Supported = true };
+        }
+
+        var bytesBefore = new FileInfo(JournalPath).Length;
+        if (bytesBefore < minBytes)
+        {
+            return new StateCompactionResult
+            {
+                Supported = true,
+                BytesBefore = bytesBefore,
+                BytesAfter = bytesBefore,
+            };
+        }
+
+        var result = await CompactAsync(taskId, ct).ConfigureAwait(false);
+
+        return new StateCompactionResult
+        {
+            Supported = true,
+            Performed = result.Performed,
+            BytesBefore = result.BytesBefore,
+            BytesAfter = result.BytesAfter,
+            RecordsBefore = result.RecordsBefore,
+            RecordsAfter = result.RecordsAfter,
+            UnresolvedOperations = result.UnresolvedOperations,
+        };
+    }
+
     public async IAsyncEnumerable<StateRecord> ReplayAsync(
         long fromSequenceExclusive,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
@@ -238,14 +286,27 @@ public sealed class JournalStateStore : IStateStore, IDisposable
     }
 
     /// <summary>
-    /// 读出最后一条完整记录的序号。
+    /// 读出最后一条完整记录的序号 + 1（下一个可用的序号）。
     /// 追加必须接续这个序号（实验八结论 8），否则重放会判定「序号不连续」。
+    ///
+    /// 快路径（2026-12-25 内存优化）：**只读文件尾部**，不整本重放。
+    /// 旧实现为了拿一个数字把整本 journal 重放一遍，10 万条记录时白白分配几十 MB。
+    /// 尾部探测拿不准时（读不满 / 候选校验不过）回退到整本重放 —— 宁可慢，不可错。
     ///
     /// 注意：异步迭代器（async iterator）的 <c>MoveNextAsync()</c> 返回值**不能阻塞等待**
     /// （<c>GetAwaiter().GetResult()</c> 会抛 NotSupportedException），必须用 <c>await foreach</c>。
     /// </summary>
     private async Task<long> ReadLastSequenceAsync()
     {
+        var fast = await JournalReader
+            .ProbeNextSequenceAsync(JournalPath, CancellationToken.None)
+            .ConfigureAwait(false);
+
+        if (fast is not null)
+        {
+            return fast.Value;
+        }
+
         var reader = new JournalReader(JournalPath);
         long last = 0;
 
