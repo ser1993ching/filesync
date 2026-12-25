@@ -6692,6 +6692,17 @@ System.ArgumentException : 非法隔离区路径：操作编号含非法字符�
 - `SyncEngine` 在**轮次末尾**收敛 —— 此时本轮不再写 journal，不与追加抢写锁。
 - 收敛失败**只记诊断、不中断本轮同步**（2026-12-25 用户拍板的 Q3），结果单列 `JournalMaintenanceReport`，不影响同步结果。
 
+**与 §149.3 决策台账 Q2 的差异（需监督者确认）**：台账写的是「journal > 256 MB **或** 未收敛操作 > 50,000，
+保留最近 7 天 + 全部未收敛操作，压缩前备份 1 份」；**代码实际落地的是**：
+阈值 `SyncEngineOptions.JournalCompactThresholdBytes` 默认 **8 MB**（可由调用方改，**目前没有 CLI/UI 开关**）、
+只有体积条件、没有「未收敛操作数」条件、
+保留的是 `JournalCompactor` 已验证的「未收敛操作 + 证据记录」（**没有「最近 7 天」与「压缩前备份」**）。
+改成 8 MB 的理由：台账的 256 MB 对内存目标是**反方向**的 —— journal 涨到 256 MB 才收敛，
+启动重放就要读 256 MB；早收敛才压得住启动窗口的内存。
+（收敛本身很便宜：实测 96,303 条 / 69.3 MB → 1 条 / 0.2 KB。）
+**待拍板**：① 8 MB 默认值是否认可；② 要不要补 CLI 开关（`--journal-compact-mb`）与任务级配置；
+③ 「最近 7 天 + 压缩前备份」是否补（补 = 要改 `JournalCompactor` 的保留口径，风险面比 L1 其余部分大）。
+
 ### 150.3 L2（少重放）后半：三处改动
 
 1. **重放策略**（新增 `src/FileSync.Abstractions/State/JournalReplayPolicy.cs`）：
