@@ -6722,6 +6722,19 @@ journal = 6.2 MB / 12,107 条（`OperationBaselineUpdated` 12,101 + `StateArtifa
 - 两边 M3 判定「待恢复操作数 = 0」「载荷不可读记录 = 0」**完全一致** → 判定口径未变。
 - 剩下的启动序列大头是 **M6 清理（37.5 MB / 3.6 s）**，journal 侧已经不是瓶颈。
 
+复现（数据在 `work-*/`，收口时已清；命令可原样重跑）：
+
+```bash
+# 「新」= 本分支；「旧」= HEAD 的 worktree
+git worktree add work-mem-ab/head HEAD
+dotnet run --project tools/FileSync.Experiments -c Release -- journal-cost --root work-mem-profile
+cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Release -- \
+  journal-cost --root E:/code/filesync/work-mem-profile
+```
+
+> `journal-cost --root` 需要 `<root>/{dataset-a,dataset-b,state}` 三个目录，其中
+> `state/journal/state.log` = 12,107 条 / 6.2 MB 的真实 journal（`memory-profile` 跑完第一轮即可得到）。
+
 ### 150.5 口径取舍（明写会丢什么）
 
 - 完整解析推迟后，「载荷字段类型写错」这类**语义损坏**在**已终结块**上不再被发现；
