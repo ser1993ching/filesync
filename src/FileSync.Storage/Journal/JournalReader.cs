@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -42,6 +43,17 @@ public sealed class JournalReader
 {
     private const int ReadBufferSize = 64 * 1024;
 
+    /// <summary>尾部探测窗口：必须装得下最大的一条记录（头 + TaskId + payload）。</summary>
+    private const int TailProbeWindowSize =
+        JournalFormat.HeaderSize + JournalFormat.MaxTaskIdLength + JournalFormat.MaxPayloadLength;
+
+    /// <summary>Magic 'F','S','J','R' 的逐字节形式（扫描尾部时用）。</summary>
+    private const byte MagicByte0 = (byte)'F';
+
+    private const byte MagicByte1 = (byte)'S';
+    private const byte MagicByte2 = (byte)'J';
+    private const byte MagicByte3 = (byte)'R';
+
     private readonly string _path;
     private readonly Crc32 _crc = new();
 
@@ -75,7 +87,9 @@ public sealed class JournalReader
         string? corruptReason = null;
         long expectedSequence = 0;
 
-        using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, ReadBufferSize, FileOptions.SequentialScan);
+        // FileShare.Delete：读者不能因为「打开着文件」而挡住 journal 压缩时的原子替换
+        // （压缩是写临时文件 + 替换原文件；读者持有句柄会让替换失败）。
+        using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, ReadBufferSize, FileOptions.SequentialScan);
         var header = new byte[JournalFormat.HeaderSize];
 
         while (true)
@@ -199,6 +213,169 @@ public sealed class JournalReader
             CorruptReason = corruptReason,
             Diagnostics = diagnostics,
         };
+    }
+
+    /// <summary>
+    /// 尾部探测：只读文件末尾的一段，求「最后一条完整记录的序号 + 1」。
+    ///
+    /// ### 为什么需要（2026-12-25 内存优化）
+    ///
+    /// <see cref="JournalStateStore"/> 打开写入器前只需要一个数字（下一个序号），
+    /// 旧实现却是**整本重放**一遍：10 万条记录、几十 MB 文件，
+    /// 光这一下就分配几十 MB —— 而这些字节全是白扔的（用完即弃）。
+    ///
+    /// ### 口径（与整本重放一致）
+    ///
+    /// 只认「长度完整且校验通过」的记录；尾部半写一律忽略（半写 = 追加没落完）。
+    /// 任何不确定的情况（读不满、找不到候选、候选校验不过）都返回 null，
+    /// 由调用方回退到整本重放 —— **宁可慢，不可错**。
+    /// </summary>
+    /// <param name="path">journal 路径。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>下一个可用的序号；无法确定时返回 null。</returns>
+    public static async Task<long?> ProbeNextSequenceAsync(string path, CancellationToken ct)
+    {
+        if (!File.Exists(path))
+        {
+            return 1;
+        }
+
+        var length = new FileInfo(path).Length;
+        if (length == 0)
+        {
+            return 1;
+        }
+
+        // 窗口必须能装下**最大的一条记录**（头 + TaskId + payload），
+        // 否则最后一条记录的头部可能落在窗口外。
+        var window = (int)Math.Min(length, TailProbeWindowSize);
+        var buffer = ArrayPool<byte>.Shared.Rent(window);
+
+        try
+        {
+            using (var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                ReadBufferSize,
+                FileOptions.SequentialScan))
+            {
+                stream.Seek(length - window, SeekOrigin.Begin);
+
+                var read = 0;
+                while (read < window)
+                {
+                    var count = await stream.ReadAsync(buffer.AsMemory(read, window - read), ct).ConfigureAwait(false);
+                    if (count == 0)
+                    {
+                        break;
+                    }
+
+                    read += count;
+                }
+
+                if (read < window)
+                {
+                    // 文件在读的过程中变短了（有人在删/改）：不可信。
+                    return null;
+                }
+            }
+
+            var sequence = ProbeLastCompleteSequence(buffer, window, length - window, length);
+            return sequence is null ? null : sequence.Value + 1;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    /// <summary>
+    /// 在缓冲区里从后往前找最后一条完整记录（返回它的序号）。
+    /// 找不到、或候选校验不过 → null（调用方回退整本重放）。
+    /// </summary>
+    /// <param name="buffer">池化缓冲区（长度可能大于 <paramref name="length"/>，只能读前 length 字节）。</param>
+    /// <param name="length">缓冲区内**有效**字节数。</param>
+    /// <param name="bufferStart">有效字节在文件中的起始偏移。</param>
+    /// <param name="fileLength">文件总长度。</param>
+    private static long? ProbeLastCompleteSequence(byte[] buffer, int length, long bufferStart, long fileLength)
+    {
+        var crc = new Crc32();
+
+        for (var i = length - 4; i >= 0; i--)
+        {
+            if (buffer[i] != MagicByte0 || buffer[i + 1] != MagicByte1
+                || buffer[i + 2] != MagicByte2 || buffer[i + 3] != MagicByte3)
+            {
+                continue;
+            }
+
+            // 头必须完整落在缓冲区内。
+            if (i + JournalFormat.HeaderSize > length)
+            {
+                continue;
+            }
+
+            var header = buffer.AsSpan(i, JournalFormat.HeaderSize);
+            if (JournalFormat.ReadMagic(header) != JournalFormat.Magic)
+            {
+                continue;
+            }
+
+            if (JournalFormat.ReadFormatVersion(header) > JournalFormat.FormatVersion)
+            {
+                continue;
+            }
+
+            if (JournalFormat.ReadChecksumAlgorithm(header) != JournalFormat.ChecksumAlgorithmCrc32Iso)
+            {
+                continue;
+            }
+
+            var payloadLength = JournalFormat.ReadPayloadLength(header);
+            var taskIdLength = JournalFormat.ReadTaskIdLength(header);
+            if (payloadLength < 0 || payloadLength > JournalFormat.MaxPayloadLength
+                || taskIdLength < 0 || taskIdLength > JournalFormat.MaxTaskIdLength)
+            {
+                continue;
+            }
+
+            var bodyLength = payloadLength + taskIdLength;
+            var recordStart = bufferStart + i;
+            var recordEnd = recordStart + JournalFormat.HeaderSize + bodyLength;
+
+            if (recordEnd > fileLength)
+            {
+                // payload 里的字节凑巧撞上 magic：不可能是一条完整记录。
+                continue;
+            }
+
+            if (i + JournalFormat.HeaderSize + bodyLength <= length)
+            {
+                // 整条记录都在窗口内：校验和必须过。
+                crc.Reset();
+                crc.Append(header[..JournalFormat.OffsetChecksum]);
+                crc.Append(buffer.AsSpan(i + JournalFormat.HeaderSize, bodyLength));
+                if (crc.GetCurrentHashAsUInt32() != JournalFormat.ReadChecksum(header))
+                {
+                    // 校验不过：可能是损坏的尾巴，也可能压根不是记录。
+                    // 交给整本重放去分辨（尾部半写 vs 中间损坏），这里不猜。
+                    return null;
+                }
+            }
+            else
+            {
+                // 记录没完整落在窗口内 → 校验不了 → 不敢认。
+                // （正常文件不会走到这里：窗口 = 头 + TaskId + 最大 payload，
+                //   而单条记录最大就这么多字节，最后一条必然完整落在窗口内。）
+                return null;
+            }
+
+            return JournalFormat.ReadSequence(header);
+        }
+
+        return null;
     }
 
     /// <summary>
