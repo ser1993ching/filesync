@@ -26,6 +26,9 @@ public static class Program
             "scan" => await ProductionScanCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "memory-acceptance" => await MemoryAcceptanceCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "memory-acceptance-worker" => await MemoryAcceptanceCommand.RunWorkerAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-profile" => await MemoryProfileCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
+            "memory-profile-worker" => await MemoryProfileCommand.RunWorkerAsync(rest, Console.Out).ConfigureAwait(false),
+            "journal-cost" => await JournalCostCommand.RunAsync(rest, Console.Out).ConfigureAwait(false),
             "lease-race" => await LeaseRaceCommand.Run(rest, Console.Out).ConfigureAwait(false),
             "lease-worker" => LeaseRaceCommand.RunWorker(rest, Console.Out),
             "lease-file" => await LeaseFileCommand.Run(rest, Console.Out).ConfigureAwait(false),
@@ -65,6 +68,9 @@ public static class Program
         writer.WriteLine("  scan --root <目录> [--state <目录>]            用产品扫描器复测内存曲线");
         writer.WriteLine("  memory-acceptance --root <目录> --files <N[,N...]>   低内存验收（独立进程测量引擎）");
         writer.WriteLine("  memory-acceptance-worker --spec <文件>           低内存验收的测量进程（由父进程派发）");
+        writer.WriteLine("  memory-profile --root <目录> [--files N] [--rounds R] 分阶段内存剖析（定位峰值涨在哪个阶段）");
+        writer.WriteLine("  memory-profile-worker --spec <文件>          分阶段剖析的测量进程（由父进程派发）");
+        writer.WriteLine("  journal-cost --root <目录>                 启动阶段成本拆解（journal 相关动作逐项计时）");
         writer.WriteLine("  commit-recovery --root <目录> [--mode atomic|degraded]  提交协议崩溃注入与恢复");
         writer.WriteLine("  lease-file --root <目录> | --unc-server <主机> --unc-share <共享>");
         writer.WriteLine("                                             产品租约实现的真机验收（并发抢占 / 过期接管 / 锁互斥）");
