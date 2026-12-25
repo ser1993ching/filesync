@@ -215,6 +215,7 @@ internal static class TaskLoader
             RecycleCleanupA = definition.RecycleCleanupA ?? new RecycleCleanupPolicy(),
             RecycleCleanupB = definition.RecycleCleanupB ?? new RecycleCleanupPolicy(),
             StateDirectory = definition.StateDirectory ?? new StateDirectoryPolicy(),
+            JournalCompactThresholdMb = definition.JournalCompactThresholdMb,
             // 审计报告保留策略（待办 #24 ④）：未配置时用默认（30 份 / 90 天）。
             AuditReportRetention = AuditReportRetentionPolicy.Effective(definition.AuditReportRetention),
             MaxTransferConcurrency = definition.MaxTransferConcurrency,

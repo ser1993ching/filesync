@@ -157,6 +157,14 @@ public static class StatusCommand
                 ["maxFilesPerPass"] = stateDirectoryPolicy.MaxFilesPerPass,
             },
 
+            // journal 自动收敛阈值（Q2 定稿 8 MB，task add --journal-compact-mb；0 = 关闭）：
+            // 只加新字段，不改旧字段。
+            ["journalCompact"] = new JsonObject
+            {
+                ["configured"] = definition.JournalCompactThresholdMb is not null,
+                ["thresholdMb"] = definition.JournalCompactThresholdMb ?? 8,
+            },
+
             // 审计报告保留策略（待办 #24 ④）：reportCount 为 null = 统计不出来，不是 0。
             ["auditReportRetention"] = new JsonObject
             {

@@ -85,6 +85,12 @@ public sealed record TaskDefinition
     public StateDirectoryPolicy? StateDirectory { get; init; }
 
     /// <summary>
+    /// journal 自动收敛阈值（MB）；<c>null</c> = 未配置（引擎默认 8 MB），<c>0</c> = 显式关闭。
+    /// 与 <c>bool? AutoSync</c> 同一模式：缺省值表达「老任务按默认走」，不升 schema、不写迁移器。
+    /// </summary>
+    public long? JournalCompactThresholdMb { get; init; }
+
+    /// <summary>
     /// 审计报告保留策略（份数上限 / 保留天数）。
     ///
     /// 为空时用默认值（30 份 / 90 天）。**任务级一份**：审计报告落在

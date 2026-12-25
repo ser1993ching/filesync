@@ -35,7 +35,8 @@ public sealed class TaskWorkspace : IDisposable
         SnapshotStore snapshots,
         RecycleCleanupPolicy recycleCleanupA,
         RecycleCleanupPolicy recycleCleanupB,
-        StateDirectoryPolicy stateDirectory)
+        StateDirectoryPolicy stateDirectory,
+        long? journalCompactThresholdMb)
     {
         Layout = layout;
         BaseStore = baseStore;
@@ -44,6 +45,7 @@ public sealed class TaskWorkspace : IDisposable
         RecycleCleanupA = recycleCleanupA;
         RecycleCleanupB = recycleCleanupB;
         StateDirectory = stateDirectory;
+        JournalCompactThresholdMb = journalCompactThresholdMb;
     }
 
     /// <summary>A 侧回收区保留策略（来自任务定义，逐侧各一份）。</summary>
@@ -59,6 +61,12 @@ public sealed class TaskWorkspace : IDisposable
     /// 不逐侧。
     /// </summary>
     public StateDirectoryPolicy StateDirectory { get; }
+
+    /// <summary>
+    /// journal 自动收敛阈值（MB；<c>null</c> = 未配置，用引擎默认 8 MB；0 = 显式关闭）。
+    /// 来自任务定义（Q2 定稿，WORKLOG §151.9）。
+    /// </summary>
+    public long? JournalCompactThresholdMb { get; }
 
     /// <summary>任务数据布局（数据根、扫描目录、计划目录等）。</summary>
     public StateLayout Layout { get; }
@@ -115,7 +123,7 @@ public sealed class TaskWorkspace : IDisposable
         var journal = new JournalStateStore(Path.Combine(layout.JournalDirectory, "state.log"), snapshots);
         var baseStore = new BaseStore(Path.Combine(layout.SnapshotDirectory, "base.idx"), comparison);
 
-        return new TaskWorkspace(layout, baseStore, journal, snapshots, task.RecycleCleanupA, task.RecycleCleanupB, task.StateDirectory)
+        return new TaskWorkspace(layout, baseStore, journal, snapshots, task.RecycleCleanupA, task.RecycleCleanupB, task.StateDirectory, task.JournalCompactThresholdMb)
         {
             Comparison = comparison,
         };
@@ -196,6 +204,12 @@ public sealed class TaskWorkspace : IDisposable
             // 调用方注入的选项不覆盖它们，否则「status 显示的阈值」与
             // 「引擎实际用的阈值」会分家。
             StatePrune = StatePruneOptions.FromPolicy(Layout.DataRoot, StateDirectory),
+
+            // journal 自动收敛阈值（Q2 定稿 8 MB）：任务级可配（task add --journal-compact-mb），
+            // 0 = 显式关闭。来自任务定义，调用方注入不覆盖 —— 与 StatePrune 同一条纪律。
+            JournalCompactThresholdBytes = JournalCompactThresholdMb is { } compactMb
+                ? checked(compactMb * 1024L * 1024L)
+                : SyncEngineOptions.DefaultJournalCompactThresholdBytes,
         };
     }
 

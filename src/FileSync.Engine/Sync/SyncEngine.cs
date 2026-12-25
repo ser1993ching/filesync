@@ -207,7 +207,14 @@ public sealed record SyncEngineOptions
     /// 8 MB → 峰值贡献约 24 MB；再大就压不住了。
     /// 代价是每轮多一次重放+重写 —— 相对它压住的峰值，这笔买卖划算。
     /// </summary>
-    public long JournalCompactThresholdBytes { get; init; } = 8L * 1024 * 1024;
+    public const long DefaultJournalCompactThresholdBytes = 8L * 1024 * 1024;
+
+    /// <summary>
+    /// journal 自动收敛阈值（字节）；≤ 0 = 关闭自动收敛。
+    /// 任务级可配（<c>task add --journal-compact-mb</c>，Q2 定稿 8 MB，0 = 显式关闭），
+    /// 落点在 <see cref="TaskWorkspace"/>：调用方注入不覆盖任务配置。
+    /// </summary>
+    public long JournalCompactThresholdBytes { get; init; } = DefaultJournalCompactThresholdBytes;
 }
 
 /// <summary>

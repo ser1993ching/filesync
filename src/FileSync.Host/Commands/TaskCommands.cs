@@ -26,6 +26,7 @@ public static class TaskCommands
             "recycle-days-a", "recycle-days-b",
             "recycle-max-entries-a", "recycle-max-entries-b",
             "state-dir-max-mb", "state-dir-min-age-minutes", "state-dir-max-files",
+            "journal-compact-mb",
             "audit-retention-max-reports", "audit-retention-max-age-days",
             "audit-interval", "audit-max-runs", "credential", "credential-a", "credential-b",
             "auto-sync-interval",
@@ -324,6 +325,12 @@ public static class TaskCommands
             return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, auditRetentionError!);
         }
 
+        // journal 自动收敛阈值（Q2 定稿 8 MB）：不给 = 用引擎默认 8 MB；0 = 显式关闭。
+        if (!TryParseJournalCompactMb(parsed, out var journalCompactMb, out var journalCompactError))
+        {
+            return CommandOutput.Fail(context, "task.add", ExitCodes.UsageError, journalCompactError!);
+        }
+
         var definition = new TaskDefinition
         {
             TaskId = taskId,
@@ -339,6 +346,7 @@ public static class TaskCommands
             RecycleCleanupA = recycleA,
             RecycleCleanupB = recycleB,
             StateDirectory = stateDirectory,
+            JournalCompactThresholdMb = journalCompactMb,
             AuditReportRetention = auditRetention,
             AcknowledgeUnrecoverableDeletes = parsed.Has("i-accept-unrecoverable-deletes"),
             MaxTransferConcurrency = concurrency,
@@ -400,6 +408,7 @@ public static class TaskCommands
             },
             ["maxTransferConcurrency"] = definition.MaxTransferConcurrency,
             ["stateDirectory"] = StateDirectoryPolicyJson(definition.StateDirectory),
+            ["journalCompact"] = JournalCompactJson(definition.JournalCompactThresholdMb),
             ["auditReportRetention"] = AuditReportRetentionJson(definition.AuditReportRetention),
             ["auditInterval"] = definition.AuditIntervalText,
             ["auditMaxRuns"] = EffectiveAuditMaxRuns(definition),
@@ -567,6 +576,8 @@ public static class TaskCommands
 
                 // 状态目录瘦身策略（待办 #32）：null = 未配置（用默认 4 GB / 10 分钟 / 200 个文件）。
                 ["stateDirectory"] = StateDirectoryPolicyJson(task.StateDirectory),
+                // journal 自动收敛阈值（Q2 定稿）：null = 未配置（用默认 8 MB）；0 = 显式关闭。
+                ["journalCompact"] = JournalCompactJson(task.JournalCompactThresholdMb),
                 // 审计报告保留策略（待办 #24 ④）：null = 未配置（用默认 30 份 / 90 天）。
                 ["auditReportRetention"] = AuditReportRetentionJson(task.AuditReportRetention),
                 ["auditInterval"] = task.AuditIntervalText,
@@ -864,6 +875,49 @@ public static class TaskCommands
             MaxFilesPerPass = files,
         };
 
+        return true;
+    }
+
+    /// <summary>
+    /// journal 自动收敛阈值 → JSON（Q2 定稿）：null（未配置）时回填**生效值**（引擎默认 8 MB），
+    /// 用 <c>configured: false</c> 标出「这是默认值，不是我配的」。0 = 显式关闭，如实显示。
+    /// </summary>
+    private static JsonObject JournalCompactJson(long? thresholdMb) => new()
+    {
+        ["configured"] = thresholdMb is not null,
+        ["thresholdMb"] = thresholdMb ?? 8,
+    };
+
+    /// <summary>
+    /// 解析 journal 自动收敛阈值（<c>--journal-compact-mb</c>，Q2 定稿，WORKLOG §151.9）。
+    ///
+    /// 不给 → null（未配置，用引擎默认 8 MB）；0 = 显式关闭自动收敛；
+    /// 上限按字节换算溢出防御。负数不接受（语义是「阈值」，不是「方向」）。
+    /// </summary>
+    private static bool TryParseJournalCompactMb(CliParseResult parsed, out long? thresholdMb, out string? error)
+    {
+        thresholdMb = null;
+        error = null;
+
+        var text = parsed.Value("journal-compact-mb");
+        if (text is null)
+        {
+            return true;
+        }
+
+        if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mb) || mb < 0)
+        {
+            error = $"--journal-compact-mb 必须是 ≥ 0 的整数（单位 MB；0 表示关闭自动收敛；不给 = 默认 8 MB）。当前值：「{text}」。";
+            return false;
+        }
+
+        if (mb > long.MaxValue / (1024 * 1024))
+        {
+            error = $"--journal-compact-mb 太大（{mb} MB）—— 换算成字节会溢出。";
+            return false;
+        }
+
+        thresholdMb = mb;
         return true;
     }
 

@@ -51,6 +51,12 @@ public sealed record SyncTask
     public StateDirectoryPolicy StateDirectory { get; init; } = new();
 
     /// <summary>
+    /// journal 自动收敛阈值（MB）；<c>null</c> = 未配置（用引擎默认 8 MB），<c>0</c> = 显式关闭。
+    /// Q2 定稿（WORKLOG §151.9）：原台账的 256 MB / 未收敛数 / 按天保留 / 压缩前备份作废。
+    /// </summary>
+    public long? JournalCompactThresholdMb { get; init; }
+
+    /// <summary>
     /// 审计报告保留策略（份数上限 / 保留天数）；默认 30 份 / 90 天。
     ///
     /// 任务级一份：报告落在 <c>&lt;任务数据目录&gt;/reports/</c>。

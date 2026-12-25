@@ -67,6 +67,13 @@ public sealed record TaskConfig
     public StateDirectoryPolicy? StateDirectory { get; init; }
 
     /// <summary>
+    /// journal 自动收敛阈值（MB）；<c>null</c> = 未配置（引擎默认 8 MB），<c>0</c> = 显式关闭。
+    /// 往返这一字段的理由：UI 侧没有这个输入项，但 <c>task add</c> 配的值不能在
+    /// 「UI 改一次配置」时被悄悄抹回默认（同 <c>AutoSync</c> 的往返纪律）。
+    /// </summary>
+    public long? JournalCompactThresholdMb { get; init; }
+
+    /// <summary>
     /// 审计报告保留策略（份数上限 / 保留天数）。
     ///
     /// 空 = 用默认值（30 份 / 90 天）。任务级一份（报告落在任务数据目录的 <c>reports/</c>，不逐侧）。
