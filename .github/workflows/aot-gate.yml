@@ -19,9 +19,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: aot-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  minimal:
+  aot-publish-and-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AOT_OUT: ${{ runner.temp }}/filesync-aot
+      SC_OUT: ${{ runner.temp }}/filesync-selfcontained
     steps:
-      - name: Probe
-        run: echo hi
+      - name: Probe folded
+        run: >
+          echo "one"
+          echo "two"
+      - name: Probe pwsh env
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:AOT_OUT 'nope.exe'
+          Write-Host "path=$exe"
