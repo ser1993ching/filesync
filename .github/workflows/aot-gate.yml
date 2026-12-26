@@ -27,8 +27,5 @@ jobs:
       AOT_OUT: ${{ runner.temp }}/filesync-aot
       SC_OUT: ${{ runner.temp }}/filesync-selfcontained
     steps:
-      - name: Probe pwsh env
-        shell: pwsh
-        run: |
-          $exe = Join-Path $env:AOT_OUT 'nope.exe'
-          Write-Host "path=$exe"
+      - name: Probe
+        run: echo hi
