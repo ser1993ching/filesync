@@ -7325,3 +7325,15 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
   自包含对照 + 体积门禁 + artifact 上传）后合入 main。
 - **教训**：workflow 的 0 秒红没有日志、UI 只有一句「workflow file issue」，最容易被人当噪声划过去；
   以后新 workflow 首跑必须看到「非 0 秒」的运行记录才算上线。
+
+### 160. 2026-12-26：Opt D 方向修正（稳态计划为空 → 判定段热点是判定对象，不是计划读回）
+
+- **实测**（`docs/experiments/34-判定段分配归因-2026-12-26.md`，数据集 28,402 条目两侧一致，稳态轮）：
+  Planning 段 **32.6 MB/轮（14%）**，而 `plan-alloc` 对稳态计划文件实测 **0 条 / 0 B/条** ——
+  §151.3 的 Opt D（「计划读回只取必要字段」）**没有可优化的对象**，方向修正。
+- **归因**：三路 `Head<ScanEntry>` 读回 ≈ 18.8 MB（221 B × 3 流 × 28,402）+
+  判定对象（PathDecision + 2 SideObservation + BaseEntry + ContentFingerprint）≈ 12–14 MB。
+- **下一批**（判定结果等价性测试先行）：SideObservation/BaseEntry 值对象化、
+  ScanEntry 解码按需延迟。Scanning 段 174 MB（75%）仍是最大的一块。
+- Scanning 段单价与 §151.3 吻合（本轮 ≈ 8.2 KB/条目 vs 上一轮 8.0 KB，数据集形状不同、单价一致）。
+- 测量目录 `work-optd/` 已删，数字全部在 34 号文档与本节。
