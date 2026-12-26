@@ -7309,3 +7309,19 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
 - **清理**：本次所有临时 worktree（`filesync-base152` / `filesync-bisect-*`）与 `work-*` 测量目录
   （`work-l3` / `work-l5` / `work-l7-gate` / `work-target`）在报告落库后已删除；
   关键数字已全部在上表与本节。
+
+### 159. 2026-12-26：收尾补账——aot-gate workflow 自创建起 0 秒失败（根因：job 级 env 用了 runner 上下文）
+
+- **发现**：推送 §158 后查 CI——`CI`（build/test）✅、**`memory-gate` 首跑 ✅**（入库基线在共享 runner
+  上直接通过：G1/G2/G4 全绿，验证了「分配口径与机器无关」的设计），但 `aot-gate.yml` 0 秒失败。
+  翻历史：该 workflow **自创建（§137）以来每次推送都是 0 秒失败**，从未真正跑过——纯旧账。
+- **根因**（在 `feat/aot-gate-debug` 试验分支上二分定位，7 个探针提交）：
+  job 级 `env:` 写了 `AOT_OUT: ${{ runner.temp }}/...` —— **`runner` 上下文在 job 级 `env` 不可用**
+  （GitHub 报 `Unrecognized named-value: 'runner'` → 整个 workflow 解析失败 → 0 jobs）。
+  二分过程：最小骨架过 → 加 concurrency/timeout 过 → 加 job env 挂 → env 换普通值过 →
+  锁定表达式本身。每次推送 0 秒红、无日志，之前没人去查。
+- **修法**：`AOT_OUT` / `SC_OUT` 下放到**步骤级 `env:`**（六个用到它的步骤各自声明；
+  `runner` 上下文在步骤级可用）。修复版在试验分支真跑通过（AOT publish + 冒烟 +
+  自包含对照 + 体积门禁 + artifact 上传）后合入 main。
+- **教训**：workflow 的 0 秒红没有日志、UI 只有一句「workflow file issue」，最容易被人当噪声划过去；
+  以后新 workflow 首跑必须看到「非 0 秒」的运行记录才算上线。
