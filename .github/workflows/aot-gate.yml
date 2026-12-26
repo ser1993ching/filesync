@@ -1,5 +1,14 @@
 name: AOT Gate
 
+# 待办清单 #23 第 3 条：AOT 产物持续门禁（NativeAOT publish + 产物冒烟）。
+#
+# 与 CI（ci.yml：build / test / format）分开成独立 workflow：
+#   · AOT publish 慢（NativeAOT 编译要跑 ILC），不适合塞进 20 分钟的常规门禁；
+#   · 独立文件也避免和主线其它工作改同一个文件时冲突。
+#
+# 触发：main / feat/** / fix/** 的推送、指向 main 的 PR、以及手动触发。
+# 手动触发时可以跳过耗时步骤（skip_aot / skip_selfcontained）。
+
 on:
   push:
     branches:
@@ -12,20 +21,237 @@ on:
   workflow_dispatch:
     inputs:
       skip_aot:
-        description: "skip"
+        description: "跳过 NativeAOT 发布与冒烟（只跑普通自包含对照时用）"
+        type: boolean
+        default: false
+      skip_selfcontained:
+        description: "跳过普通自包含对照发布与体积比较（省时）"
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: aot-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   aot-publish-and-smoke:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    # AOT publish + 自包含 publish + 冒烟，留足时间（NativeAOT 编译最慢的一步通常 3–8 分钟）。
     timeout-minutes: 45
-    env:
-      AOT_OUT: plain-value-aot
-      SC_OUT: plain-value-sc
+
     steps:
-      - name: Probe
-        run: echo hi
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # global.json 钉 11.0.101（rollForward=latestFeature）→ 装 11.0.1xx 即可。
+      # 这里**不装** 8.0.x：AOT 门禁只需要 .NET 11，装少一点省时间。
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.1xx
+
+      - name: Restore
+        run: dotnet restore FileSync.sln
+
+      - name: Publish Native AOT (FileSync.Host)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
+        env:
+          AOT_OUT: ${{ runner.temp }}/filesync-aot
+        run: >
+          dotnet publish src/FileSync.Host/FileSync.Host.csproj
+          --nologo
+          --configuration Release
+          --runtime win-x64
+          -p:PublishAot=true
+          --output "${{ env.AOT_OUT }}"
+
+      - name: Smoke test the AOT binary
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
+        env:
+          AOT_OUT: ${{ runner.temp }}/filesync-aot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:AOT_OUT 'FileSync.Host.exe'
+          if (-not (Test-Path $exe)) {
+              Write-Error "AOT 产物不存在: $exe"
+              exit 1
+          }
+
+          $logDir = Join-Path $env:RUNNER_TEMP 'filesync-smoke-logs'
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $dataRoot = Join-Path $env:RUNNER_TEMP 'filesync-smoke-dataroot'
+          $rootA = Join-Path $env:RUNNER_TEMP 'filesync-smoke-rootA'
+          $rootB = Join-Path $env:RUNNER_TEMP 'filesync-smoke-rootB'
+          New-Item -ItemType Directory -Force -Path $dataRoot, $rootA, $rootB | Out-Null
+          Set-Content -Path (Join-Path $rootA 'a.txt') -Value 'smoke'
+          Set-Content -Path (Join-Path $rootB 'b.txt') -Value 'smoke'
+
+          # 统一出口：拿到「退出码 + 合并后的 stdout/stderr」。
+          # 注意 $ErrorActionPreference 在函数内临时改回 Continue：
+          # Windows PowerShell 5.1 会把原生进程的 stderr 变成错误记录，Stop 会直接中断脚本。
+          function Invoke-Host {
+              param([string[]]$HostArgs)
+              $saved = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $out = & $exe @HostArgs 2>&1 | Out-String
+              $code = $LASTEXITCODE
+              $ErrorActionPreference = $saved
+              return [pscustomobject]@{ Out = $out; Code = $code }
+          }
+
+          $results = @()
+
+          # 依次跑的命令：每一条都必须「退出码 0 + 输出非空」，否则门禁红。
+          $cases = @(
+              @{ Name = 'help';     HostArgs = @('--help') },
+              @{ Name = 'version';  HostArgs = @('version', '--json') },
+              @{ Name = 'doctor';   HostArgs = @('doctor', '--json') },
+              @{ Name = 'tasklist'; HostArgs = @('task', 'list', '--json') }
+          )
+
+          foreach ($case in $cases) {
+              $r = Invoke-Host -HostArgs (@('--data-root', $dataRoot) + $case.HostArgs)
+              Set-Content -Path (Join-Path $logDir ($case.Name + '.log')) -Value $r.Out
+              Write-Host ("== {0} exit={1}" -f $case.Name, $r.Code)
+              $results += ("{0}: exit={1}" -f $case.Name, $r.Code)
+              if ($r.Code -ne 0) {
+                  Write-Error ("{0} 退出码 {1}（期望 0）" -f $case.Name, $r.Code)
+                  exit 1
+              }
+              if ([string]::IsNullOrWhiteSpace($r.Out)) {
+                  Write-Error ("{0} 输出为空（期望非空）" -f $case.Name)
+                  exit 1
+              }
+          }
+
+          # status --json 需要一个真实存在的任务：先加任务，再查状态。
+          $add = Invoke-Host -HostArgs @('--data-root', $dataRoot, 'task', 'add', '--name', 'smoke',
+              '--task-id', 'smoke-1', '--root-a', $rootA, '--root-b', $rootB)
+          Set-Content -Path (Join-Path $logDir 'task-add.log') -Value $add.Out
+          Write-Host ("== task-add exit={0}" -f $add.Code)
+          $results += ("task-add: exit={0}" -f $add.Code)
+          if ($add.Code -ne 0) {
+              Write-Error ("task add 退出码 {0}（期望 0）" -f $add.Code)
+              exit 1
+          }
+
+          $status = Invoke-Host -HostArgs @('--data-root', $dataRoot, 'status', '--task-id', 'smoke-1', '--json')
+          Set-Content -Path (Join-Path $logDir 'status-json.log') -Value $status.Out
+          Write-Host ("== status-json exit={0}" -f $status.Code)
+          $results += ("status-json: exit={0}" -f $status.Code)
+          if ($status.Code -ne 0) {
+              Write-Error ("status --json 退出码 {0}（期望 0）" -f $status.Code)
+              exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace($status.Out)) {
+              Write-Error 'status --json 输出为空（期望非空）'
+              exit 1
+          }
+          if ($status.Out -notmatch '"outcome"\s*:\s*"ok"') {
+              Write-Error 'status --json 的 outcome 不是 ok'
+              exit 1
+          }
+
+          $results | Set-Content -Path (Join-Path $logDir 'summary.txt')
+          Write-Host 'AOT 冒烟全部通过。'
+
+      - name: Publish self-contained (comparison baseline)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_selfcontained) }}
+        env:
+          SC_OUT: ${{ runner.temp }}/filesync-selfcontained
+        run: >
+          dotnet publish src/FileSync.Host/FileSync.Host.csproj
+          --nologo
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          --output "${{ env.SC_OUT }}"
+
+      - name: Compare package sizes (AOT vs self-contained)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_selfcontained) && !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
+        env:
+          AOT_OUT: ${{ runner.temp }}/filesync-aot
+          SC_OUT: ${{ runner.temp }}/filesync-selfcontained
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-PackageBytes([string]$dir) {
+              # 分发包不含 .pdb（NativeAOT 的 .pdb 是完整符号文件，比 exe 还大）。
+              $stage = Join-Path $env:RUNNER_TEMP ('stage-' + (Split-Path $dir -Leaf))
+              if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+              New-Item -ItemType Directory -Force -Path $stage | Out-Null
+              $root = (Resolve-Path $dir).Path.TrimEnd('\')
+              Get-ChildItem -Path $dir -Recurse -File |
+                  Where-Object { $_.Extension -ne '.pdb' } |
+                  ForEach-Object {
+                      $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+                      $target = Join-Path $stage $rel
+                      $targetDir = Split-Path $target -Parent
+                      if (-not (Test-Path $targetDir)) {
+                          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+                      }
+                      Copy-Item $_.FullName $target -Force
+                  }
+              $zip = Join-Path $env:RUNNER_TEMP ((Split-Path $dir -Leaf) + '.zip')
+              if (Test-Path $zip) { Remove-Item $zip -Force }
+              Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+              return (Get-Item $zip).Length
+          }
+
+          $aotExe = (Get-Item (Join-Path $env:AOT_OUT 'FileSync.Host.exe')).Length
+          $scExe = (Get-Item (Join-Path $env:SC_OUT 'FileSync.Host.exe')).Length
+          $aotZip = Get-PackageBytes $env:AOT_OUT
+          $scZip = Get-PackageBytes $env:SC_OUT
+
+          $summary = @(
+              "aot_exe_bytes=$aotExe",
+              "selfcontained_exe_bytes=$scExe",
+              "aot_zip_bytes=$aotZip",
+              "selfcontained_zip_bytes=$scZip"
+          )
+          $summary | ForEach-Object { Write-Host $_ }
+          $summary | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'package-size-comparison.txt')
+
+          # 体积门禁：AOT 分发包必须明显小于普通自包含（历史上约 1/10）。
+          if ($aotZip -ge $scZip) {
+              Write-Error ("AOT 包没有比自包含包小：aot={0} selfcontained={1}" -f $aotZip, $scZip)
+              exit 1
+          }
+
+      - name: Upload AOT publish output
+        if: always()
+        uses: actions/upload-artifact@v4
+        env:
+          AOT_OUT: ${{ runner.temp }}/filesync-aot
+        with:
+          name: filesync-aot-publish
+          path: ${{ env.AOT_OUT }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload self-contained publish output
+        if: always()
+        uses: actions/upload-artifact@v4
+        env:
+          SC_OUT: ${{ runner.temp }}/filesync-selfcontained
+        with:
+          name: filesync-selfcontained-publish
+          path: ${{ env.SC_OUT }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: filesync-aot-smoke-logs
+          path: |
+            ${{ runner.temp }}/filesync-smoke-logs
+            ${{ runner.temp }}/package-size-comparison.txt
+          if-no-files-found: warn
+          retention-days: 7
