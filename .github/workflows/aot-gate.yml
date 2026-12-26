@@ -63,7 +63,6 @@ jobs:
         run: dotnet restore FileSync.sln
 
       - name: Publish Native AOT (FileSync.Host)
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
         run: >
           dotnet publish src/FileSync.Host/FileSync.Host.csproj
           --nologo
@@ -73,7 +72,6 @@ jobs:
           --output "${{ env.AOT_OUT }}"
 
       - name: Smoke test the AOT binary
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -162,7 +160,6 @@ jobs:
           Write-Host 'AOT 冒烟全部通过。'
 
       - name: Publish self-contained (comparison baseline)
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_selfcontained) }}
         run: >
           dotnet publish src/FileSync.Host/FileSync.Host.csproj
           --nologo
@@ -172,7 +169,6 @@ jobs:
           --output "${{ env.SC_OUT }}"
 
       - name: Compare package sizes (AOT vs self-contained)
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_selfcontained) && !(github.event_name == 'workflow_dispatch' && inputs.skip_aot) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
