@@ -7357,3 +7357,13 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
   Opt C 完整版（FindData 枚举）本轮未动；Scanning 段 174 MB 的剩余构成（摘要读文件 848 B/次、
   元数据 752 B/次、ScanEntry 221 B/条目）单价没有变化，下一步该攻哪一块等目标线签署后定。
 - 测量目录 `work-optc/` 已删，数字全部在本节。
+
+### 162. 2026-12-26：阶段收口——CI 上的红是 #33 既有 flake（单跑绿），其余两条 workflow 全绿
+
+- `2794e8b`（Opt C-lite）推送后：`memory-gate` ✅（1m35s）、`AOT Gate` ✅（1m56s，修复后连续第三次真跑全绿）、
+  `CI` ❌ —— 失败用例 `HostCliMonitorTests.变化提示会触发一轮同步_把新文件同步过去`
+  **正是待办 #33 登记的既有 flake**（高并发全量下红率 ~1/10–2/10，红点固定在这一个用例；
+  单跑 8/8 全绿，本地复跑确认）。#33 的三条修法仍待拍板（见待办清单）。
+- **本阶段（v3 收尾）到此收口**：main = `2794e8b`，§153–§161 全部落地并推送，
+  上一轮 main 推送（§160）三条 workflow 曾全绿；本条红属于 #33 的已登记偶发，不阻塞收口。
+- 阶段遗留（下一批）：判定段对象瘦身、Opt C 完整版、L5 原型、#33 修法拍板、目标线签署。
