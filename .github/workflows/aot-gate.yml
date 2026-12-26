@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      AOT_OUT: ${{ runner.temp }}/filesync-aot
-      SC_OUT: ${{ runner.temp }}/filesync-selfcontained
+      AOT_OUT: plain-value-aot
+      SC_OUT: plain-value-sc
     steps:
       - name: Probe
         run: echo hi
