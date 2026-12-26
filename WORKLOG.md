@@ -7337,3 +7337,23 @@ cd work-mem-ab/head && dotnet run --project tools/FileSync.Experiments -c Releas
   ScanEntry 解码按需延迟。Scanning 段 174 MB（75%）仍是最大的一块。
 - Scanning 段单价与 §151.3 吻合（本轮 ≈ 8.2 KB/条目 vs 上一轮 8.0 KB，数据集形状不同、单价一致）。
 - 测量目录 `work-optd/` 已删，数字全部在 34 号文档与本节。
+
+### 161. 2026-12-26：Opt C-lite——枚举描述三次系统调用收成一次（分配不变，收益在 SMB 往返次数）
+
+- **改动**（`WindowsFileSystemEndpoint.DescribeAsync`，枚举段每条目的元数据查询）：
+  旧实现 = `File.GetAttributes` + `new FileInfo().Length` + `File.GetLastWriteTimeUtc` **三次系统调用**，
+  且长度与修改时间取自两个不同时刻；新实现 = 一次 `FileInfo`（首次访问属性只发一次
+  `GetFileAttributesEx`，Attributes / Length / LastWriteTimeUtc 是同一次调用的同一份快照）。
+  文件 3 → **1** 次、目录 3 → **2** 次（目录的 `FileInfo.Exists` 恒 false，需一次会抛的复核
+  区分「消失了」与「读不了」——权限不足仍如实报端点错误，绝不静默跳过）。
+- **A/B 实测**（同形状数据集 28,402 条目、进程内稳态第 3 轮）：
+  Scanning Δ分配 **174.1 → 175.2 MB**（±1，无变化——长度/时间本来就没多分配，省的是系统调用）；
+  Scanning 时长 **7.9 → 7.1 s**；WS 峰 86.5 → 83.5 MB（在 §158 记录的 ±7 MB 噪声带内，不作数）。
+- **为什么保留**：本地 NTFS 上系统调用便宜，但 **SMB/UNC 上每一次 stat 都是一次网络往返**——
+  12k 文件的扫描这一刀把往返次数砍掉 2/3，对 NAS 场景是实打实的扫描提速；
+  分配与语义（消失跳过 / 权限报错 / 身份照旧取）全部不变。
+- **门禁**：build 12 项目 0 错 0 警；test 全量 **1979 通过 / 0 失败**（枚举等价性 6 项 + 扫描器全过）；format 干净。
+- **明确没做**：判定段的对象瘦身（SideObservation/BaseEntry 值对象化，34 号文档的下一批）与
+  Opt C 完整版（FindData 枚举）本轮未动；Scanning 段 174 MB 的剩余构成（摘要读文件 848 B/次、
+  元数据 752 B/次、ScanEntry 221 B/条目）单价没有变化，下一步该攻哪一块等目标线签署后定。
+- 测量目录 `work-optc/` 已删，数字全部在本节。

@@ -370,15 +370,29 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
     {
         FileAttributes attributes;
         long length = 0;
+        DateTime lastWriteTimeUtc;
 
         try
         {
-            // FileInfo.Exists 对目录恒为 false，目录必须用属性判断。
-            attributes = File.GetAttributes(absolute);
-
-            if ((attributes & FileAttributes.Directory) == 0)
+            // Opt C-lite（WORKLOG §161）：一次元数据查询拿全。FileInfo 首次访问属性时只发一次
+            // GetFileAttributesEx，Attributes / Length / LastWriteTimeUtc 是同一次调用的同一份快照；
+            // 旧实现是 GetAttributes + new FileInfo().Length + GetLastWriteTimeUtc 三次系统调用，
+            // 且长度与修改时间取自两个不同时刻。枚举段每条目的单价拆解见 §151.3。
+            var file = new FileInfo(absolute);
+            if (file.Exists)
             {
-                length = new FileInfo(absolute).Length;
+                attributes = file.Attributes;
+                length = file.Length;
+                lastWriteTimeUtc = file.LastWriteTimeUtc;
+            }
+            else
+            {
+                // FileInfo.Exists 会把「权限不足」也吞成 false —— 必须用会抛的调用复核一次，
+                // 区分「文件消失了」（正常竞态，跳过）与「读不了」（端点错误，如实上报）。
+                // 复核成功说明条目还活着且 FileInfo.Exists=false 唯一的解释是它是个目录
+                //（FileInfo.Exists 对目录恒为 false）：再取一次目录的修改时间。
+                attributes = File.GetAttributes(absolute);
+                lastWriteTimeUtc = new DirectoryInfo(absolute).LastWriteTimeUtc;
             }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
@@ -404,7 +418,7 @@ public sealed class WindowsFileSystemEndpoint : IFileSystemEndpoint
             Path = relative,
             Kind = isDirectory ? EntryKind.Directory : EntryKind.File,
             Length = length,
-            LastWriteTimeUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(absolute), TimeSpan.Zero),
+            LastWriteTimeUtc = new DateTimeOffset(lastWriteTimeUtc, TimeSpan.Zero),
             Attributes = attributes,
             FileId = fileId,
         };
